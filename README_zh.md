@@ -7,15 +7,29 @@
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Backbone: Qwen3.5 / Qwen4](https://img.shields.io/badge/Backbone-Qwen3.5%20%2F%20Qwen4-5B5FC7?style=flat-square)
 ![Architecture: Full-Duplex Streaming](https://img.shields.io/badge/Architecture-Full--Duplex%20Streaming-0F766E?style=flat-square)
+[![Hugging Face Weights](https://img.shields.io/badge/%F0%9F%A4%97%20Weights-OpenSkydive--Qwen3.5--4B-FFD21E?style=flat-square)](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B)
+[![GGUF](https://img.shields.io/badge/%F0%9F%A4%97%20GGUF-Q4__K__M%20%2F%20Q8__0-F97316?style=flat-square)](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B-GGUF)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](LICENSE)
 
 [English](README.md) · **简体中文**
 
-[实时演示](#实时演示) · [核心能力](#核心能力) · [系统架构](#系统架构) · [快速开始](#快速开始) · [模块与工作流](#模块与工作流)
+[开源权重](#开源权重) · [实时演示](#实时演示) · [核心能力](#核心能力) · [系统架构](#系统架构) · [快速开始](#快速开始) · [模块与工作流](#模块与工作流)
 
 </div>
 
 **SkyDuplex** 是一款面向 Qwen3.5 与 Qwen4 多模态基座的开源 **Open Skydive** 级（`open-skydive`）全双工模型与训练引擎——**将原生全双工视觉流与实时桌面操控直接训练进模型权重，而非借助 Agent Harness、截屏轮询脚本或外挂规划调度器拼装实现**。连续视觉增量感知、自适应静默（`<|wait|>` / `<|sleep|>`）、极速 0-CoT 条件反射与 `<think>` 深度思考切换、思考中实时视觉打断以及原子级 `<|act|>` / `<|say|>` 输出，均由单个未改动的 `lm_head` 原生涌现，零主干手术、零词表扩充。
+
+---
+
+## 开源权重
+
+| 版本 | 权重格式 | OpenSkydive HF | SkyDuplex HF（同权重镜像） | 适用场景 |
+| --- | --- | --- | --- | --- |
+| **Qwen3.5-4B** | 独立 BF16 Safetensors（已合并冻结 ViT） | [`Traly/OpenSkydive-Qwen3.5-4B`](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B) | [`Traly/SkyDuplex-Qwen3.5-4B`](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B) | 原生满血 `1×4` 稀疏 3D M-RoPE 流式推理、`StatefulSessionRunner`、`skyduplex serve` 与 SGLang |
+| **Qwen3.5-4B-GGUF** | `Q4_K_M` / `Q8_0` + `mmproj-F16.gguf` + `Modelfile` | [`Traly/OpenSkydive-Qwen3.5-4B-GGUF`](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B-GGUF) | [`Traly/SkyDuplex-Qwen3.5-4B-GGUF`](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B-GGUF) | Apple Silicon Mac 本地 `llama.cpp`（Metal `llama-server`）或 Ollama 桌面操控 |
+
+> **主分支动态更新 + 不可变 Tag**：Hugging Face `main` 分支持续原地更新至最新验收权重，同时每次发版均打不可变 Git Tag（如 `v0.1`），支持通过 `revision="v0.1"` 精确复现。  
+> **严格原生模板说明**：`OpenSkydive-Qwen3.5-4B` 严格保持 Qwen3.5 原生 `chat_template.jinja`（仅原生 `enable_thinking`，不含非原生 `reasoning_effort` 头）。完整全双工稀疏流式推理（`1×4` 稀疏 3D M-RoPE + Dual-Key Gate + `+16.7ms` Fresh-Frame Guard）由 `StatefulSessionRunner` / `skyduplex serve` 提供；标准 GGUF / `llama.cpp` 运行在兼容单轮/非稀疏流式模式。
 
 ---
 
@@ -130,42 +144,136 @@ flowchart LR
 
 ## 快速开始
 
-### 1. 环境安装
+SkyDuplex 核心包保持**零 PyTorch 依赖**，按用户角色精准拆分安装：Mac 轻客户端 ~30 MB 秒装、开发者本地推理纯 pip 一行安装、完整训练按需加载。
+
+### 1. 开发者本地 Python / CLI 推理
 
 ```bash
 git clone https://github.com/lose4578/skyduplex.git
 cd skyduplex
 
-# 1) 创建 Conda/Mamba 基础环境（Python 3.12、ffmpeg、aria2、无头 Chromium 依赖库）
+# 纯 pip 跨平台本地推理安装（Linux / macOS / Windows，无需 Conda）。
+# 若使用 CUDA GPU，可先按本机 CUDA 驱动版本安装匹配的 PyTorch。
+pip install -e ".[inference]"
+
+# 可选（CUDA 计算节点）：安装线性注意力融合核（缺失时自动回退至 PyTorch SDPA 与纯 PyTorch DeltaNet）：
+#   TORCH_CUDA_ARCH_LIST="8.9" pip install -r requirements-kernels.txt --no-build-isolation
+```
+
+**5 行 Python SDK**（同时支持 Hugging Face 仓库 ID、ModelScope 本地目录或单目录权重）：
+
+```python
+from skydive import SkyDuplex
+
+agent = SkyDuplex.from_pretrained("Traly/OpenSkydive-Qwen3.5-4B")
+
+# 1) 单张截图 GUI 动作预测
+step = agent.step_image("screenshot.png", goal="Click Approve on PR-201")
+print(step.think, step.action_text, step.action)
+
+# 2) 全双工连续流式 GUI 会话（内置 1x4 稀疏 ViT、G3 门控、+16.7ms Guard 与 16K 主动压缩）
+with agent.session(goal="Approve PR-201", mode="gui") as sess:
+    turn = sess.step(frame_pil, timestamp_sec=0.0)
+    if turn.action:
+        guard = sess.verify_and_ack(turn.action, fresh_frame_pil, timestamp_sec=0.25)
+
+# 3) 自然视频流主动监测
+for ev in agent.watch_video("clip.mp4", prompt="Alert when the kettle boils", fps=2.0):
+    if ev.mode == "say":
+        print(f"[{ev.timestamp_s:.1f}s] {ev.text}")
+```
+
+**开箱即用的 `skyduplex` 命令行工具与 [`examples/`](examples/) 示例：**
+
+```bash
+skyduplex image   --model Traly/OpenSkydive-Qwen3.5-4B --image screen.png --goal "Click Approve" --save-overlay out.png
+skyduplex video   --model Traly/OpenSkydive-Qwen3.5-4B --video clip.mp4 --prompt "Alert when done" --fps 2.0
+skyduplex bench   --model Traly/OpenSkydive-Qwen3.5-4B --ticks 200          # 延迟 + 压缩 SLA + 增量 Logits 一致性自检
+skyduplex sandbox --model Traly/OpenSkydive-Qwen3.5-4B --app code_review    # 需先安装: pip install -e ".[sandbox]" && playwright install chromium
+```
+
+### 2. 统一 macOS 桌面客户端（远端 GPU WebSocket / SGLang 或本地 GGUF / Ollama）
+
+macOS 客户端（`skydive.mac`）**100% 零 PyTorch 依赖**（~30 MB 安装），原生适配 macOS 14/15 Sequoia `ScreenCaptureKit` 截屏、`Quartz` `CGEvent` Retina 逻辑点坐标控键鼠（支持中文 Unicode 原生输入），并内置类 Skydive 安全护栏（默认 `--dry-run`、全局 `Esc+Esc` 急停、物理鼠标移动即时接管）。
+
+```bash
+# 安装轻量级 macOS 客户端（零 PyTorch，无需 Conda）
+pip install -e ".[mac]"
+
+# 体检屏幕录制 / 辅助功能 TCC 权限与 Retina 显示器几何
+skyduplex mac --doctor
+```
+
+**模式 A — 服务器 GPU WebSocket 服务端 + Mac 轻客户端** *(支持原生满血 `StatefulSessionRunner` 与 `SGLang` `MambaRadixCache`)*：
+
+```bash
+# GPU 服务器（原生满血 1x4 稀疏 M-RoPE）：
+pip install -e ".[inference,server]"
+skyduplex serve --engine transformers --model Traly/OpenSkydive-Qwen3.5-4B --host 0.0.0.0 --port 8765
+
+# 或 GPU 服务器对接 SGLang（一键打印推荐启动命令，再启 WS 网关）：
+skyduplex serve --print-sglang-cmd --model Traly/OpenSkydive-Qwen3.5-4B
+skyduplex serve --engine sglang --sglang-url http://127.0.0.1:30000 --port 8765
+
+# Mac 端（默认 --dry-run 安全预览，确认无误后加 --execute 派发真实键鼠操作）：
+skyduplex mac --backend ws --ws-url ws://<gpu-host>:8765/ws --goal "打开备忘录并整理今天的待办事项"
+```
+
+**模式 B — Mac 本地 Apple Silicon GGUF（推荐 `llama.cpp` Metal）或 Ollama**：
+
+```bash
+brew install llama.cpp
+
+# 方式一：通过 llama-server 直接从 Hugging Face 一键拉取并启动
+llama-server -hf Traly/OpenSkydive-Qwen3.5-4B-GGUF:Q4_K_M --ctx-size 16384 -ngl -1 --flash-attn on --special --port 8080
+skyduplex mac --backend gguf --llama-url http://127.0.0.1:8080 --goal "打开系统设置并查看显示器分辨率"
+
+# 方式二：使用本地下载好的 GGUF + mmproj，由客户端自动拉起并托管 Metal llama-server
+skyduplex mac --backend gguf \
+  --gguf ./OpenSkydive-Qwen3.5-4B-Q4_K_M.gguf \
+  --mmproj ./mmproj-F16.gguf \
+  --goal "打开系统设置并查看显示器分辨率"
+
+# 方式三：直连 Ollama（`Traly/OpenSkydive-Qwen3.5-4B-GGUF` 内已附带 Modelfile）：
+skyduplex mac --backend ollama --ollama-model openskydive-qwen3.5-4b --goal "打开计算器计算 42 * 17"
+```
+
+### 3. 开源权重导出与验真（Standalone HF 与 GGUF）
+
+训练期 Checkpoint 为节省显存会卸载冻结的 `model.visual`。对外发布至 Hugging Face / ModelScope 前，使用零 GPU 流式导出工具合并冻结 ViT 并自动执行 `--verify` 零缺失校验：
+
+```bash
+# 1) 导出独立 HF / ModelScope 权重（合并冻结 ViT + 修复 generation/tokenizer 配置 + 写入 skyduplex_config.json）
+skyduplex export \
+  --sft-checkpoint ./checkpoints/sft_v2/final \
+  --base-model ./checkpoints/models/Qwen3.5-4B \
+  --output-dir ./exports/OpenSkydive-Qwen3.5-4B
+
+# 2) 可选：经 llama.cpp 导出主模型 GGUF + mmproj-F16.gguf + Ollama Modelfile（可先加 --dry-run 预览命令）
+skyduplex export-gguf \
+  --hf-dir ./exports/OpenSkydive-Qwen3.5-4B \
+  --output-dir ./exports/OpenSkydive-Qwen3.5-4B-GGUF \
+  --quantize Q4_K_M
+```
+
+### 4. 完整训练与集群环境安装
+
+```bash
+# 可选 Conda 环境（提供 ffmpeg、aria2 及 Linux 非 Root 无头 Chromium 所需的 6 个用户态共享库）
 mamba env create -f environment.yml   # 或使用: conda env create -f environment.yml
 conda activate skydive-sft
-
-# 2) 安装核心 ML / VLM / 训练依赖（请确保 PyTorch 版本匹配本机 CUDA 驱动）
 pip install -r requirements.txt
-
-# 3) 可选（GPU 计算节点）：安装线性注意力与融合 CUDA 算子
-export TORCH_CUDA_ARCH_LIST="8.9"     # 按实际 GPU 算力架构调整
-pip install -r requirements-kernels.txt --no-build-isolation
-
-# 4) 以可编辑模式安装本项目并下载 Playwright Chromium 内核
-pip install -e . --no-build-isolation --no-deps
+pip install -e ".[train,eval,dev]" --no-build-isolation --no-deps
 playwright install chromium
+
+cp .env.example .env.local && chmod 600 .env.local
+pytest -q
 ```
 
 **环境兼容性说明：**
-- **`transformers>=5.26.0,<5.27`** — 模型加载器基于 `transformers 5.26.0`（`use_kernels=False`）完成验证，请保持在该次版本区间内（详见 [`requirements.txt`](requirements.txt)）。
-- **`flash-attn` → `sdpa` 自动回退** — [`requirements-kernels.txt`](requirements-kernels.txt) 与 `flash-attn` 均为可选项；未安装时，特征提取、SFT 训练与重标注均会自动回退至 PyTorch 原生 `sdpa`。
-- **非 Root 无头 Chromium 支持** — [`environment.yml`](environment.yml) 已内置 Playwright 无头 Chromium 在 Linux/Slurm 非 Root 节点所需的 6 个用户态 GTK/Mesa/X11 动态库，运行前导出 `export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"` 即可。
-
-### 2. 本地配置与单元测试验证
-
-```bash
-cp .env.example .env.local
-chmod 600 .env.local
-# 编辑 .env.local，配置本地存储目录（SKY_OSS_CKPT、SKY_OSS_DATA）、HF_TOKEN 及可选 Teacher API 密钥
-# 运行完整 CPU 单元测试套件（无需 GPU 或外部 API 密钥）
-pytest -q
-```
+- **`transformers>=5.26.0,<5.27`** — 基于 `transformers 5.26.0` 验证，`skydive.model_loader` 会自动设置 `use_kernels=False` 并关闭 `cudnn_sdp`。
+- **算子自动回退** — [`requirements-kernels.txt`](requirements-kernels.txt)（`fla`、`causal-conv1d`）与 `flash-attn` 均为可选项；未安装时自动回退至 PyTorch 原生 `sdpa` 与纯 PyTorch DeltaNet 实现。
+- **非 Root 无头 Chromium 支持** — 在 Linux/Slurm 无头节点运行沙盒或渲染前导出 `export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"`。
 
 路径映射与集群作业配置模板参见 [`.env.example`](.env.example)、[`configs/paths.example.yaml`](configs/paths.example.yaml) 与 [`scripts/slurm_env.example.sh`](scripts/slurm_env.example.sh)。
 
@@ -175,9 +283,13 @@ pytest -q
 
 | 模块 (`src/skydive/`) | 核心职责 |
 | :--- | :--- |
-| `protocol` | 零词表扩充 8-Token 绑定、坐标无关动作 IR、Mod-4 对齐时间片构造与稀疏 `[4, B, L]` 3D M-RoPE（零 `torch` 导入依赖）。 |
-| `perception` | `128×32` 保纵横比缩放、冻结 `[I_t, I_t]` 静态对 ViT 封装，以及支持光标抑制、加载动画限流与 `1×4` 视觉块打包的 `DualKeyBeliefGate`。 |
-| `runner` | 有状态在线运行时（`StatefulSessionRunner`）、`+16.7 ms` `FreshFrameGuard` 与 `[ack]` 账本、双态静默控制器及 `16K` `SyncCompactor`。 |
+| `protocol` | 零词表扩充 8-Token 绑定、`reasoning_effort`（`off`/`low`/`high`/`xhigh`）、坐标无关动作 IR、Mod-4 对齐时间片与稀疏 `[4, B, L]` 3D M-RoPE（零急加载 `torch` 依赖）。 |
+| `perception` | `128×32` 保纵横比缩放、冻结 `[I_t, I_t]` 静态对 ViT 封装，以及 G3 校准的 `DualKeyBeliefGate`（光标抑制、转圈限流与 `1×4` 四联块打包）。 |
+| `runner` | 有状态在线运行时（`StatefulSessionRunner`）、`+16.7 ms` `FreshFrameGuard` 与 `[ack]` 账本、双态静默控制器及训推对齐的 `16K` `SyncCompactor`。 |
+| `model_loader` / `session` / `cli` | 统一 HF / ModelScope / 本地 / LoRA / dropped-ViT 加载器、5 行 `SkyDuplex` & `StreamSession` 高层 SDK 与 `skyduplex` CLI（`image` / `video` / `sandbox` / `bench` / `serve` / `mac` / `export` / `export-gguf` / `live`）。 |
+| `server` | WebSocket 全双工推理服务端（`skyduplex serve`），同时支持原生 `StatefulSessionRunner`（`--engine transformers`）与 `SGLang`（`--engine sglang` + `MambaRadixCache`）。 |
+| `mac` | 零 PyTorch 统一 macOS 桌面客户端（`ScreenCaptureKit`、Retina 逻辑点 `Quartz` `CGEvent` 与中文输入、`Esc+Esc` 与物理鼠标接管护栏，统一支持 WS / `llama-server` GGUF / Ollama / MPS）。 |
+| `export` / `export_gguf` | 零 GPU 流式 safetensors 导出与 `--verify` 上线门禁，以及 `llama.cpp` GGUF + `mmproj` + Ollama `Modelfile` 导出辅助工具。 |
 | `teacher` | OpenAI 兼容同步/异步 Teacher 客户端，支持多 Key AIMD 负载均衡、SHA-256 SQLite WAL 缓存、密钥脱敏与 Token/费用统计。 |
 | `farm` | 离线确定性 Web 应用回放农场（4 个训练应用 + 2 个留出评测应用、3 道防作弊校验）及“脚本 → 30 FPS 渲染 → 纯像素 CoT”三阶段管线。 |
 | `datasets` | 评测防泄漏去重、`clean/` 与 `research_only/` 物理隔离守卫、多源数据清洗器（`agentnet`、`replay_vqa`、`onestreamer`、`showui_pi`）与混合配比构建器。 |

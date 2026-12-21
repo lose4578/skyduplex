@@ -1,0 +1,22 @@
+# Minimal cross-platform inference dependencies for SkyDuplex (pure pip, no Conda required).
+#
+# Quickstart (Linux / macOS / Windows, Python >= 3.11):
+#   # 1. Install PyTorch matching your CUDA version (skip --index-url for macOS/CPU):
+#   #    pip install torch>=2.6 --index-url https://download.pytorch.org/whl/cu124
+#   # 2. Install inference requirements and SkyDuplex:
+#   pip install -r requirements-inference.txt
+#   pip install -e . --no-deps
+#
+# Optional add-ons:
+#   - Video decoding via PyAV (ffmpeg on PATH also works): pip install "skydive[video]"
+#   - Built-in browser sandbox:                            pip install "skydive[sandbox]" && playwright install chromium
+#   - Live desktop capture / execution:                    pip install "skydive[desktop]"
+#   - Optional CUDA linear-attention speedup kernels:      pip install -r requirements-kernels.txt --no-build-isolation
+
+torch>=2.6
+transformers>=5.26.0,<5.27
+accelerate>=1.0
+safetensors>=0.4
+numpy>=1.26
+pillow>=10.0
+huggingface_hub>=0.27

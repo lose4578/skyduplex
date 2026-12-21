@@ -26,6 +26,7 @@ from typing import Any, List, Optional, Sequence, Tuple
 
 import torch
 
+from skydive.protocol.effort import ModelFamily, ReasoningEffort, build_streaming_system_prefix
 from skydive.protocol.mrope import MRoPECursor, MRoPEMode
 from skydive.protocol.ticks import build_visual_tick, full_grid_quad_coords
 from skydive.protocol.tokens import NOTE_END, NOTE_START, ProtocolTokens
@@ -62,6 +63,13 @@ class CompactionMetrics:
     compaction_count: int = 0
     total_tokens_processed: int = 0
     recomputed_prefix_tokens: int = 0
+
+    def reset(self) -> None:
+        """Reset all compaction counters to zero for a new session."""
+        self.total_ticks = 0
+        self.compaction_count = 0
+        self.total_tokens_processed = 0
+        self.recomputed_prefix_tokens = 0
 
     def record_append_tick(self, num_new_tokens: int) -> None:
         self.total_ticks += 1
@@ -155,6 +163,8 @@ class SyncCompactor:
         mrope_mode: MRoPEMode = "full_canvas",
         unclosed_tail_text: Optional[str] = None,
         reason: str = "soft_safe_point",
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        model_family: ModelFamily = "qwen3_5",
     ) -> CompactedPrefix:
         """Build the deterministic 5-section compacted prefix and reset M-RoPE to `s = 0`.
 
@@ -180,23 +190,29 @@ class SyncCompactor:
         def enc(text: str) -> List[int]:
             return [int(i) for i in tokenizer.encode(text, add_special_tokens=False)]
 
-        # Section 1: Fixed system prompt
-        sec1_ids = enc(system_prompt + "\n")
+        # Section 1: Fixed system prompt (preserving Qwen4-native effort header when active; forbids non-native effort on qwen3_5)
+        sec1_ids = enc(
+            build_streaming_system_prefix(
+                system_prompt,
+                reasoning_effort=reasoning_effort,
+                model_family=model_family,
+            )
+        )
 
-        # Section 2: Verbatim user goal stack
+        # Section 2: Verbatim user goal stack (aligned with training farm/scenarios.py)
         if goal_stack:
             goals_body = "\n".join(f"- {g}" for g in goal_stack)
         else:
-            goals_body = "(none)"
-        sec2_ids = enc(f"[GOAL_STACK]\n{goals_body}\n[/GOAL_STACK]\n")
+            goals_body = "- (none)"
+        sec2_ids = enc(f"[Goal Stack (verbatim)]\n{goals_body}\n")
 
-        # Section 3: Structured action ack ledger
+        # Section 3: Structured action receipt ledger (aligned with training farm/scenarios.py)
         recent = list(ledger_entries)[-self.config.max_ledger_entries :]
         if recent:
             ledger_body = "\n".join(e.format_line() for e in recent)
         else:
-            ledger_body = "(none)"
-        sec3_ids = enc(f"[ACTION_LEDGER]\n{ledger_body}\n[/ACTION_LEDGER]\n")
+            ledger_body = "(no prior actions)"
+        sec3_ids = enc(f"[Action Receipt Ledger]\n{ledger_body}\n")
 
         # Section 4: Past-tense progress summary `<note>...</note>` capped at max_note_tokens
         note_clean = note_text.strip()

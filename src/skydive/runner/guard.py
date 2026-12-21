@@ -47,7 +47,10 @@ class ActionLedgerEntry:
     status: AckStatus
 
     def format_line(self) -> str:
-        return f"<{self.timestamp_sec:.1f} seconds> {self.action_text} -> {format_ack_text(self.ack_id, self.status)}"
+        return (
+            f"{format_ack_text(self.ack_id, self.status)} "
+            f"t={self.timestamp_sec * 1000.0:.0f}ms {self.action_text}"
+        )
 
 
 @dataclass
@@ -109,6 +112,11 @@ class FreshFrameGuard:
     def next_ack_id(self) -> int:
         return self._next_ack_id
 
+    def reset(self) -> None:
+        """Reset ack ID sequence counter and clear action receipt ledger for a new session."""
+        self._next_ack_id = 1
+        self.ledger.clear()
+
     def evaluate(
         self,
         step: ActionStep,
@@ -119,6 +127,9 @@ class FreshFrameGuard:
         pixel_changed_override: Optional[bool] = None,
     ) -> GuardDecision:
         """Verify fresh post-`<|/act|>` frame before OS/browser injection.
+
+        This is the training-aligned 1-ack-per-`<|act|>` default (matching Bucket 1
+        online/offline guard receipts, including compound `click_and_type` actions).
 
         Args:
             step: Parsed `ActionStep` from the closed `<|act|>...<|/act|>` block.
@@ -187,7 +198,11 @@ class FreshFrameGuard:
         fresh_embeds: Optional[torch.Tensor],
         user_input_pending: bool = False,
     ) -> List[GuardDecision]:
-        """Evaluate single or open-loop compound (`click_and_type`) actions, incrementing `#k` per sub-step."""
+        """Backward-compatible helper splitting `click_and_type` into 2 sequential acks.
+
+        Note: Online inference and Bucket 1 training use `evaluate()` (1 ack per `<|act|>` block)
+        as the canonical default. Keep this method only for legacy callers/tests expecting split acks.
+        """
         if step.action_type != ActionType.CLICK_AND_TYPE.value:
             return [
                 self.evaluate(
@@ -256,6 +271,17 @@ class DualSilenceController:
         self._backoff_idx: int = 0
         self.mode: str = "active"  # "active" | "wait" | "sleep"
         self.goal_stack: List[str] = []
+
+    def reset(self) -> None:
+        """Reset backoff schedule, silence mode, and goal stack for a new session."""
+        self._backoff_idx = 0
+        self.mode = "active"
+        self.goal_stack.clear()
+
+    @property
+    def next_wait_delay_sec(self) -> float:
+        """Current scheduled `<|wait|>` backoff interval in seconds."""
+        return float(self.schedule_sec[self._backoff_idx])
 
     def push_goal(self, user_goal: str) -> None:
         """Record a verbatim user goal on the external goal stack and wake from sleep."""

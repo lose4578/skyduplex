@@ -7,15 +7,29 @@
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Backbone: Qwen3.5 / Qwen4](https://img.shields.io/badge/Backbone-Qwen3.5%20%2F%20Qwen4-5B5FC7?style=flat-square)
 ![Architecture: Full-Duplex Streaming](https://img.shields.io/badge/Architecture-Full--Duplex%20Streaming-0F766E?style=flat-square)
+[![Hugging Face Weights](https://img.shields.io/badge/%F0%9F%A4%97%20Weights-OpenSkydive--Qwen3.5--4B-FFD21E?style=flat-square)](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B)
+[![GGUF](https://img.shields.io/badge/%F0%9F%A4%97%20GGUF-Q4__K__M%20%2F%20Q8__0-F97316?style=flat-square)](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B-GGUF)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](LICENSE)
 
 **English** · [简体中文](README_zh.md)
 
-[Demos](#demos) · [Capabilities](#capabilities) · [Architecture](#architecture) · [Quickstart](#quickstart) · [Modules](#modules)
+[Model Weights](#model-weights) · [Demos](#demos) · [Capabilities](#capabilities) · [Architecture](#architecture) · [Quickstart](#quickstart) · [Modules](#modules)
 
 </div>
 
 **SkyDuplex** is an open-source, **Open Skydive-class** (`open-skydive`) model and training engine that trains **true full-duplex visual streaming and real-time computer use directly into Qwen3.5 and Qwen4 weights**—**not** an agent harness, screenshot-polling loop, or external planner-orchestrator wrapper. Continuous visual perception, adaptive silence (`<|wait|>` / `<|sleep|>`), fast 0-CoT reflex vs. `<think>` deliberation, mid-thought visual interruption, and atomic `<|act|>` / `<|say|>` emission are all native capabilities of a single unmodified `lm_head`, with zero backbone surgery and zero vocabulary expansion.
+
+---
+
+## Model Weights
+
+| Release | Format | OpenSkydive HF | SkyDuplex HF (Mirror) | Best For |
+| --- | --- | --- | --- | --- |
+| **Qwen3.5-4B** | Standalone BF16 Safetensors (LM + frozen ViT merged) | [`Traly/OpenSkydive-Qwen3.5-4B`](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B) | [`Traly/SkyDuplex-Qwen3.5-4B`](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B) | Full native `1×4` sparse 3D M-RoPE streaming, `StatefulSessionRunner`, `skyduplex serve`, & SGLang |
+| **Qwen3.5-4B-GGUF** | `Q4_K_M` / `Q8_0` + `mmproj-F16.gguf` + `Modelfile` | [`Traly/OpenSkydive-Qwen3.5-4B-GGUF`](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B-GGUF) | [`Traly/SkyDuplex-Qwen3.5-4B-GGUF`](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B-GGUF) | Local Apple Silicon macOS control via `llama.cpp` (`llama-server` Metal) or Ollama |
+
+> **Rolling `main` + immutable tags**: `main` on Hugging Face always tracks the latest verified checkpoint; every release is also pinned as a Git tag (e.g., `v0.1`) so you can pin `revision="v0.1"` for strict reproducibility.  
+> **Strict native template**: `OpenSkydive-Qwen3.5-4B` strictly preserves stock Qwen3.5 `chat_template.jinja` (`enable_thinking` only; no non-native `reasoning_effort` headers). Full streaming full-duplex (`1×4` sparse 3D M-RoPE + Dual-Key Gate + `+16.7ms` Fresh-Frame Guard) runs via `StatefulSessionRunner` / `skyduplex serve`; standard GGUF / `llama.cpp` runs compatible single-turn / non-sparse streaming mode.
 
 ---
 
@@ -130,44 +144,138 @@ For full protocol invariants, M-RoPE geometry, and systems design rationale, see
 
 ## Quickstart
 
-### 1. Environment Installation
+SkyDuplex keeps its core package **zero-PyTorch** so lightweight Mac clients, SGLang gateways, and GPU inference developers each install only what they need.
+
+### 1. Local Python / CLI Inference (Developers & Weight Users)
 
 ```bash
 git clone https://github.com/lose4578/skyduplex.git
 cd skyduplex
 
-# 1) Create Conda/Mamba base env (Python 3.12, ffmpeg, aria2, headless Chromium libs)
-mamba env create -f environment.yml   # or: conda env create -f environment.yml
-conda activate skydive-sft
+# Pure-pip cross-platform inference (Linux / macOS / Windows, no Conda required).
+# On CUDA GPUs, install PyTorch matching your CUDA driver first if needed.
+pip install -e ".[inference]"
 
-# 2) Install core ML / VLM / training dependencies (match PyTorch wheel to your CUDA version)
-pip install -r requirements.txt
-
-# 3) Optional (GPU nodes): install linear-attention & fused CUDA kernels
-export TORCH_CUDA_ARCH_LIST="8.9"     # adjust to your GPU compute capability
-pip install -r requirements-kernels.txt --no-build-isolation
-
-# 4) Editable package install & Playwright Chromium binary
-pip install -e . --no-build-isolation --no-deps
-playwright install chromium
+# Optional GPU speedup on CUDA nodes (auto-falls back to PyTorch SDPA + pure-PyTorch DeltaNet when absent):
+#   TORCH_CUDA_ARCH_LIST="8.9" pip install -r requirements-kernels.txt --no-build-isolation
 ```
 
-**Compatibility notes:**
-- **`transformers>=5.26.0,<5.27`** — Model loaders are validated against `transformers 5.26.0` (`use_kernels=False`); stay within this minor range (see [`requirements.txt`](requirements.txt)).
-- **Automatic `flash-attn` → `sdpa` fallback** — [`requirements-kernels.txt`](requirements-kernels.txt) and `flash-attn` are optional; when absent, feature extraction, SFT training, and relabeling automatically fall back to PyTorch native `sdpa`.
-- **Non-root headless Chromium** — [`environment.yml`](environment.yml) bundles the 6 user-space GTK/Mesa/X11 shared libraries required by Playwright Chromium on headless Linux/Slurm nodes. Expose them at runtime with `export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"`.
+**5-line Python SDK** (works with Hugging Face repo IDs, ModelScope local dirs, or standalone checkpoints):
 
-### 2. Local Configuration & Verification
+```python
+from skydive import SkyDuplex
+
+agent = SkyDuplex.from_pretrained("Traly/OpenSkydive-Qwen3.5-4B")
+
+# 1) Single screenshot GUI action
+step = agent.step_image("screenshot.png", goal="Click Approve on PR-201")
+print(step.think, step.action_text, step.action)
+
+# 2) Real-time stateful GUI session (1x4 sparse ViT, G3 gate, +16.7ms Guard, 16K compaction)
+with agent.session(goal="Approve PR-201", mode="gui") as sess:
+    turn = sess.step(frame_pil, timestamp_sec=0.0)
+    if turn.action:
+        guard = sess.verify_and_ack(turn.action, fresh_frame_pil, timestamp_sec=0.25)
+
+# 3) Proactive video stream monitoring
+for ev in agent.watch_video("clip.mp4", prompt="Alert when the kettle boils", fps=2.0):
+    if ev.mode == "say":
+        print(f"[{ev.timestamp_s:.1f}s] {ev.text}")
+```
+
+**Built-in `skyduplex` CLI & runnable [`examples/`](examples/):**
 
 ```bash
-cp .env.example .env.local
-chmod 600 .env.local
-# Edit .env.local to set storage roots (SKY_OSS_CKPT, SKY_OSS_DATA), HF_TOKEN, and optional teacher API keys.
-# Run the full CPU unit test suite (no GPU or API keys required)
+skyduplex image   --model Traly/OpenSkydive-Qwen3.5-4B --image screen.png --goal "Click Approve" --save-overlay out.png
+skyduplex video   --model Traly/OpenSkydive-Qwen3.5-4B --video clip.mp4 --prompt "Alert when done" --fps 2.0
+skyduplex bench   --model Traly/OpenSkydive-Qwen3.5-4B --ticks 200          # latency + compaction SLA + logit parity check
+skyduplex sandbox --model Traly/OpenSkydive-Qwen3.5-4B --app code_review    # requires: pip install -e ".[sandbox]" && playwright install chromium
+```
+
+### 2. Unified macOS Desktop Client (Remote GPU WebSocket / SGLang or Local GGUF / Ollama)
+
+The macOS client (`skydive.mac`) has **zero PyTorch dependencies** (~30 MB install) and supports macOS 14/15 Sequoia (`ScreenCaptureKit`), Retina logical-point `Quartz` `CGEvent` control (with native CJK Unicode input), and Skydive-style safety overrides (`--dry-run` default, `Esc+Esc` kill switch, physical mouse takeover).
+
+```bash
+# Install lightweight macOS client (no PyTorch, no Conda)
+pip install -e ".[mac]"
+
+# Check Screen Recording / Accessibility permissions & Retina displays
+skyduplex mac --doctor
+```
+
+**Mode A — Remote GPU WebSocket Server + Mac Thin Client** *(full native `1×4` sparse M-RoPE or SGLang `MambaRadixCache`)*:
+
+```bash
+# On GPU server (full native StatefulSessionRunner):
+pip install -e ".[inference,server]"
+skyduplex serve --engine transformers --model Traly/OpenSkydive-Qwen3.5-4B --host 0.0.0.0 --port 8765
+
+# Or on GPU server via SGLang (print recommended launch command, then run WS gateway):
+skyduplex serve --print-sglang-cmd --model Traly/OpenSkydive-Qwen3.5-4B
+skyduplex serve --engine sglang --sglang-url http://127.0.0.1:30000 --port 8765
+
+# On macOS (dry-run by default; add --execute to dispatch real clicks/typing):
+skyduplex mac --backend ws --ws-url ws://<gpu-host>:8765/ws --goal "Open Notes and summarize today's tasks"
+```
+
+**Mode B — Local Apple Silicon GGUF (`llama.cpp` Metal, recommended) or Ollama**:
+
+```bash
+brew install llama.cpp
+
+# Option 1: One-command download + launch directly from Hugging Face via llama-server
+llama-server -hf Traly/OpenSkydive-Qwen3.5-4B-GGUF:Q4_K_M --ctx-size 16384 -ngl -1 --flash-attn on --special --port 8080
+skyduplex mac --backend gguf --llama-url http://127.0.0.1:8080 --goal "Open System Settings and check Displays"
+
+# Option 2: Auto-manage local Metal llama-server with downloaded GGUF + mmproj files
+skyduplex mac --backend gguf \
+  --gguf ./OpenSkydive-Qwen3.5-4B-Q4_K_M.gguf \
+  --mmproj ./mmproj-F16.gguf \
+  --goal "Open System Settings and check Displays"
+
+# Option 3: Connect to Ollama (`Modelfile` is included in Traly/OpenSkydive-Qwen3.5-4B-GGUF):
+skyduplex mac --backend ollama --ollama-model openskydive-qwen3.5-4b --goal "Open Calculator and compute 42 * 17"
+```
+
+### 3. Exporting Open-Source Weights (Standalone HF & GGUF)
+
+Training checkpoints drop frozen `model.visual` to save VRAM. Before publishing to Hugging Face / ModelScope, merge the frozen ViT into standalone shards and run the built-in `--verify` gate (zero GPU required):
+
+```bash
+# 1) Standalone Hugging Face / ModelScope checkpoint (merges frozen ViT + fixes generation/tokenizer configs + writes skyduplex_config.json)
+skyduplex export \
+  --sft-checkpoint ./checkpoints/sft_v2/final \
+  --base-model ./checkpoints/models/Qwen3.5-4B \
+  --output-dir ./exports/OpenSkydive-Qwen3.5-4B
+
+# 2) Optional: Export GGUF + mmproj-F16.gguf + Ollama Modelfile via llama.cpp (use --dry-run to preview commands)
+skyduplex export-gguf \
+  --hf-dir ./exports/OpenSkydive-Qwen3.5-4B \
+  --output-dir ./exports/OpenSkydive-Qwen3.5-4B-GGUF \
+  --quantize Q4_K_M
+```
+
+### 4. Full Training & Cluster Environment
+
+```bash
+# Optional Conda env (supplies ffmpeg, aria2, and 6 user-space GTK/Mesa/X11 libs for non-root headless Chromium)
+mamba env create -f environment.yml   # or: conda env create -f environment.yml
+conda activate skydive-sft
+pip install -r requirements.txt
+pip install -e ".[train,eval,dev]" --no-build-isolation --no-deps
+playwright install chromium
+
+cp .env.example .env.local && chmod 600 .env.local
 pytest -q
 ```
 
-Configure paths and cluster jobs via [`.env.example`](.env.example), [`configs/paths.example.yaml`](configs/paths.example.yaml), and [`scripts/slurm_env.example.sh`](scripts/slurm_env.example.sh).
+**Compatibility notes:**
+- **`transformers>=5.26.0,<5.27`** — Verified against `transformers 5.26.0`; `skydive.model_loader` automatically enforces `use_kernels=False` and `enable_cudnn_sdp(False)`.
+- **Automatic kernel fallbacks** — [`requirements-kernels.txt`](requirements-kernels.txt) (`fla`, `causal-conv1d`) and `flash-attn` are strictly optional; when absent, inference and training automatically fall back to PyTorch `sdpa` and pure-PyTorch DeltaNet kernels.
+- **Non-root headless Chromium** — Expose Conda user-space libs on headless Linux/Slurm nodes via `export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"`.
+
+Configure cluster paths and jobs via [`.env.example`](.env.example), [`configs/paths.example.yaml`](configs/paths.example.yaml), and [`scripts/slurm_env.example.sh`](scripts/slurm_env.example.sh).
 
 ---
 
@@ -175,9 +283,13 @@ Configure paths and cluster jobs via [`.env.example`](.env.example), [`configs/p
 
 | Module (`src/skydive/`) | Role |
 | :--- | :--- |
-| `protocol` | Zero-vocab-expansion 8-token binding, coordinate-agnostic action IR, Mod-4 aligned tick builders, and sparse `[4, B, L]` 3D M-RoPE (zero `torch` import dependency). |
-| `perception` | `128×32` aspect-preserving resize, frozen `[I_t, I_t]` static-pair ViT wrapper, and `DualKeyBeliefGate` with cursor suppression, spinner throttling, and `1×4` quad packing. |
-| `runner` | Stateful online runtime (`StatefulSessionRunner`), `+16.7 ms` `FreshFrameGuard` & `[ack]` ledger, dual-state silence controller, and `16K` `SyncCompactor`. |
+| `protocol` | Zero-vocab-expansion 8-token binding, `reasoning_effort` (`off`/`low`/`high`/`xhigh`), coordinate-agnostic action IR, Mod-4 aligned ticks, and sparse `[4, B, L]` 3D M-RoPE (zero eager `torch` dependency). |
+| `perception` | `128×32` aspect-preserving resize, frozen `[I_t, I_t]` static-pair ViT wrapper, and G3-calibrated `DualKeyBeliefGate` with cursor suppression, spinner throttling, and `1×4` quad packing. |
+| `runner` | Stateful online runtime (`StatefulSessionRunner`), `+16.7 ms` `FreshFrameGuard` & `[ack]` ledger, dual-state silence controller, and training-aligned `16K` `SyncCompactor`. |
+| `model_loader` / `session` / `cli` | Unified HF / ModelScope / local / LoRA / dropped-ViT loader, 5-line `SkyDuplex` & `StreamSession` SDK, and `skyduplex` CLI (`image`, `video`, `sandbox`, `bench`, `serve`, `mac`, `export`, `export-gguf`, `live`). |
+| `server` | WebSocket streaming inference server (`skyduplex serve`) supporting both native `StatefulSessionRunner` (`--engine transformers`) and `SGLang` (`--engine sglang` + `MambaRadixCache`). |
+| `mac` | Zero-PyTorch unified macOS desktop client (`ScreenCaptureKit`, Retina logical-point `Quartz` `CGEvent` + CJK input, `Esc+Esc` & physical mouse safety override, WS / `llama-server` GGUF / Ollama / MPS backends). |
+| `export` / `export_gguf` | Zero-GPU streaming safetensors export + `--verify` gate for standalone HF/ModelScope releases, plus `llama.cpp` GGUF + `mmproj` + Ollama `Modelfile` export helper. |
 | `teacher` | OpenAI-compatible sync/async teacher client with multi-key AIMD scheduling, SHA-256 SQLite WAL caching, secret redaction, and token/cost accounting. |
 | `farm` | Offline deterministic web-app replay farm (4 training apps + 2 held-out eval apps, 3-gate anti-cheat validator) and 3-phase script → 30 FPS render → pixel-only CoT pipeline. |
 | `datasets` | Evaluation-leakage deduplication, physical `clean/` vs `research_only/` isolation guards, dataset cleaners (`agentnet`, `replay_vqa`, `onestreamer`, `showui_pi`), and mixture builders. |

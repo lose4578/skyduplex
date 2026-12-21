@@ -1,17 +1,18 @@
-# Optional GPU/CUDA linear-attention & fused kernels for SkyDuplex (https://github.com/lose4578/skyduplex).
+# Optional CUDA linear-attention & fused kernels for SkyDuplex (`skydive`).
 #
-# Run on a GPU compute node with matching CUDA toolkit (`nvcc`) and PyTorch already installed:
-#   export TORCH_CUDA_ARCH_LIST="8.9"   # e.g., 8.0 (A100), 8.9 (L20 / RTX 4090), 9.0 (H100)
+# Not required to run inference or training: when absent, Qwen3.5 / Qwen4 layers
+# automatically fall back to PyTorch built-in `sdpa` and pure-PyTorch recurrence.
+#
+# To build on a CUDA GPU machine with matching CUDA toolkit (`nvcc`) and PyTorch installed:
+#   export TORCH_CUDA_ARCH_LIST="8.0;8.9;9.0"  # adjust for your GPU (e.g., A100=8.0, 4090/L40S=8.9, H100=9.0)
 #   export MAX_JOBS=16
 #   pip install -r requirements-kernels.txt --no-build-isolation
 #
 # Notes:
-#   - `ninja` is required by `causal-conv1d` and accelerates CUDA extension compilation.
-#   - `flash-linear-attention` (`fla`) and `causal-conv1d` accelerate Qwen3.5 / Qwen4
-#     Gated DeltaNet layers on GPU.
-#   - `flash-attn` is optional and omitted by default; when absent, `skydive.train.sft_runner`,
-#     `skydive.cache.extractor`, and `skydive.train.relabel_32x32` automatically fall back
-#     from `flash_attention_2` to PyTorch built-in `sdpa`.
+#   - `ninja` is required by `causal-conv1d` and speeds up CUDA extension builds.
+#   - `flash-linear-attention` (`fla`) and `causal-conv1d` accelerate Gated DeltaNet
+#     linear-attention layers on CUDA GPUs.
+#   - `flash-attn` is optional and omitted by default; PyTorch built-in `sdpa` works out of the box.
 
 ninja>=1.11
 flash-linear-attention>=0.6.0

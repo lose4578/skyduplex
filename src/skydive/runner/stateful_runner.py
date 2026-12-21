@@ -17,16 +17,24 @@ Blueprint §4.2, §4.3, §4.4, §7.3 (Stage A):
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from contextlib import nullcontext
+from dataclasses import dataclass, field, fields
 import inspect
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 
 from skydive.perception.gate import DualKeyBeliefGate, DualKeyGateConfig, GateDecision
+from skydive.perception.resize import ResizePreset
 from skydive.perception.vit_wrapper import FrameLike, FrozenStaticPairViT
+from skydive.protocol.effort import (
+    ModelFamily,
+    ReasoningEffort,
+    build_streaming_system_prefix,
+    validate_effort_for_model_family,
+)
 from skydive.protocol.ir import ActionStep, CoordConfig, parse_action_text
 from skydive.protocol.mrope import MRoPECursor, MRoPEMode, compute_sparse_mrope_positions
 from skydive.protocol.ticks import (
@@ -47,28 +55,157 @@ from skydive.runner.guard import DualSilenceController, FreshFrameGuard, GuardDe
 
 CLAUSE_PUNCTUATION = frozenset(".,;!?，。；！？\n")
 
+# Exact training-aligned system prompts & inference modes
+GUI_SYSTEM_PROMPT: str = "You are Skydive, a real-time full-duplex GUI agent."
+S4_GUI_SYSTEM_PROMPT: str = "You are a real-time full-duplex GUI agent."
+VIDEO_SYSTEM_PROMPT: str = "You are Skydive, a real-time full-duplex proactive visual assistant."
+InferenceMode = Literal["gui", "video"]
+
 
 @dataclass
 class RunnerConfig:
     """Configuration for `StatefulSessionRunner`."""
 
+    mode: InferenceMode = "gui"
+    system_prompt: str = GUI_SYSTEM_PROMPT
     grid_hw: Tuple[int, int] = (22, 40)
+    auto_sync_grid_hw: bool = True
     mrope_mode: MRoPEMode = "full_canvas"
     soft_budget_min: int = 12
     soft_budget_max: int = 16
     hard_act_budget: int = 28
     max_uninterrupted_tokens: int = 128
-    system_prompt: str = (
-        "You are Skydive, a real-time full-duplex visual agent. "
-        "Emit <|wait|> when idle with active goals, <|sleep|> only when all goals are done, "
-        "<|act|>...<|/act|> for atomic actions, and <|say|>...<|/say|> to speak."
-    )
     coord_config: CoordConfig = field(default_factory=CoordConfig)
     gate_config: DualKeyGateConfig = field(default_factory=DualKeyGateConfig)
     compaction_config: CompactionConfig = field(default_factory=CompactionConfig)
     tau_target_changed: float = 0.06
     is_qwen4: bool = False
+    model_family: ModelFamily = "qwen3_5"
+    reasoning_effort: Optional[ReasoningEffort] = None
     temperature: float = 0.0  # greedy default for deterministic evals
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("gui", "video"):
+            raise ValueError(f"Unsupported mode {self.mode!r}; expected 'gui' or 'video'")
+        if self.is_qwen4 and self.model_family != "qwen4":
+            self.model_family = "qwen4"
+        elif self.model_family == "qwen4" and not self.is_qwen4:
+            self.is_qwen4 = True
+        self.reasoning_effort = validate_effort_for_model_family(
+            self.reasoning_effort,
+            self.model_family,
+        )
+        self.grid_hw = (int(self.grid_hw[0]), int(self.grid_hw[1]))
+
+    @classmethod
+    def for_mode(
+        cls,
+        mode: InferenceMode = "gui",
+        *,
+        reasoning_effort: Optional[ReasoningEffort] = None,
+        model_family: ModelFamily = "qwen3_5",
+        fps: Optional[float] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        **overrides: Any,
+    ) -> "RunnerConfig":
+        """Build a mode-calibrated `RunnerConfig` (`"gui"` or `"video"`), optionally seeded from checkpoint metadata."""
+        if mode not in ("gui", "video"):
+            raise ValueError(f"Unsupported mode {mode!r}; expected 'gui' or 'video'")
+
+        meta: Optional[Dict[str, Any]] = None
+        if metadata is not None:
+            meta = metadata.to_dict() if hasattr(metadata, "to_dict") else dict(metadata)
+
+        if mode == "gui":
+            grid_hw: Tuple[int, int] = (22, 40)
+            system_prompt = GUI_SYSTEM_PROMPT
+            mode_fps = 30.0
+            gate_kwargs: Dict[str, Any] = {"tau_sem_floor": 0.0274}
+            comp_kwargs: Dict[str, Any] = {}
+            mode_max_tokens: Optional[int] = None
+        else:
+            grid_hw = (11, 20)
+            system_prompt = VIDEO_SYSTEM_PROMPT
+            mode_fps = 2.0
+            gate_kwargs = {"tau_sem_floor": 0.0274}
+            comp_kwargs = {
+                "max_stale_keyframes": 0,
+                "compact_on_goal_switch_after_stale": 0,
+            }
+            mode_max_tokens = 32
+
+        resolved_family: ModelFamily = model_family
+        resolved_mrope: MRoPEMode = "full_canvas"
+        resolved_coord = CoordConfig()
+        resolved_effort: Optional[ReasoningEffort] = reasoning_effort
+
+        gate_field_names = {f.name for f in fields(DualKeyGateConfig)}
+        comp_field_names = {f.name for f in fields(CompactionConfig)}
+
+        if meta is not None:
+            meta_family = meta.get("model_family")
+            if meta_family in ("qwen3_5", "qwen4") and model_family == "qwen3_5":
+                resolved_family = meta_family
+            if meta.get("mrope_mode") is not None:
+                resolved_mrope = meta["mrope_mode"]
+            meta_coord = meta.get("coord_config")
+            if isinstance(meta_coord, CoordConfig):
+                resolved_coord = meta_coord
+            elif isinstance(meta_coord, dict):
+                resolved_coord = CoordConfig.from_dict(meta_coord)
+            meta_gate = meta.get("gate_config")
+            if isinstance(meta_gate, DualKeyGateConfig):
+                gate_kwargs.update({k: getattr(meta_gate, k) for k in gate_field_names})
+            elif isinstance(meta_gate, dict):
+                for k, v in meta_gate.items():
+                    if k in gate_field_names:
+                        gate_kwargs[k] = v
+            if resolved_effort is None and meta.get("default_reasoning_effort") is not None:
+                resolved_effort = meta["default_reasoning_effort"]
+
+            modes_meta = meta.get("modes")
+            if isinstance(modes_meta, dict) and isinstance(modes_meta.get(mode), dict):
+                mm = modes_meta[mode]
+                if mm.get("grid_hw") is not None:
+                    ghw = mm["grid_hw"]
+                    grid_hw = (int(ghw[0]), int(ghw[1]))
+                if mm.get("system_prompt") is not None:
+                    system_prompt = str(mm["system_prompt"])
+                if mm.get("fps") is not None:
+                    mode_fps = float(mm["fps"])
+                if mm.get("max_uninterrupted_tokens") is not None:
+                    mode_max_tokens = int(mm["max_uninterrupted_tokens"])
+                for k in comp_field_names:
+                    if k in mm and mm[k] is not None:
+                        comp_kwargs[k] = mm[k]
+                if isinstance(mm.get("compaction_config"), dict):
+                    for k, v in mm["compaction_config"].items():
+                        if k in comp_field_names:
+                            comp_kwargs[k] = v
+
+        resolved_fps = float(fps) if fps is not None else mode_fps
+        gate_kwargs["fps"] = resolved_fps
+
+        if mode_max_tokens is None:
+            mode_max_tokens = 256 if resolved_effort in ("high", "xhigh") else 128
+
+        cfg_kwargs: Dict[str, Any] = {
+            "mode": mode,
+            "system_prompt": system_prompt,
+            "grid_hw": grid_hw,
+            "mrope_mode": resolved_mrope,
+            "max_uninterrupted_tokens": mode_max_tokens,
+            "coord_config": resolved_coord,
+            "gate_config": DualKeyGateConfig(**gate_kwargs),
+            "compaction_config": CompactionConfig(**comp_kwargs),
+            "is_qwen4": resolved_family == "qwen4",
+            "model_family": resolved_family,
+            "reasoning_effort": resolved_effort,
+        }
+        if "is_qwen4" in overrides and "model_family" not in overrides:
+            cfg_kwargs["model_family"] = "qwen4" if overrides["is_qwen4"] else "qwen3_5"
+        cfg_kwargs.update(overrides)
+        return cls(**cfg_kwargs)
 
 
 @dataclass
@@ -78,12 +215,22 @@ class MicroTurnOutput:
     generated_ids: List[int]
     generated_text: str
     stop_reason: str  # "wait" | "sleep" | "act_closed" | "act_hard_cap" | "clause_yield" | "closed_block" | "eos" | "max_tokens"
-    mode: str  # "wait" | "sleep" | "think" | "say" | "act" | "text"
+    mode: str  # "wait" | "sleep" | "think" | "say" | "act" | "note" | "text"
     parsed_action: Optional[ActionStep] = None
     silence_transition: Optional[SilenceTransition] = None
     prefill_ms: float = 0.0
     decode_ms: float = 0.0
     compacted: bool = False
+    compaction_ms: float = 0.0
+
+
+def _model_declares_kwarg(model: nn.Module, kwarg: str) -> bool:
+    """Return True iff `model.forward` explicitly declares `kwarg` (NOT merely `**kwargs`)."""
+    try:
+        sig = inspect.signature(model.forward)
+        return kwarg in sig.parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _model_accepts_kwarg(model: nn.Module, kwarg: str) -> bool:
@@ -94,6 +241,33 @@ def _model_accepts_kwarg(model: nn.Module, kwarg: str) -> bool:
         return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     except (TypeError, ValueError):
         return False
+
+
+def _model_accepts_ple(target: nn.Module) -> bool:
+    """Return True iff `target` genuinely supports `ple_input_ids` (explicit param or PLE module)."""
+    return (
+        _model_declares_kwarg(target, "ple_input_ids")
+        or hasattr(target, "ple_embed")
+        or hasattr(target, "ple_embedding")
+    )
+
+
+def _unwrap_peft_model(model: nn.Module) -> nn.Module:
+    """Unwrap PEFT wrapper(s) cleanly to the underlying Hugging Face / PyTorch causal LM."""
+    cur: Any = model
+    seen: set[int] = set()
+    while id(cur) not in seen:
+        seen.add(id(cur))
+        if hasattr(cur, "get_base_model") and callable(cur.get_base_model):
+            try:
+                base = cur.get_base_model()
+                if isinstance(base, nn.Module) and base is not cur:
+                    cur = base
+                    continue
+            except Exception:
+                pass
+        break
+    return cur
 
 
 def _scatter_visual_embeds(
@@ -135,25 +309,27 @@ def _forward_lm_with_embeds(
     use_cache: bool = True,
     last_token_only: bool = False,
 ) -> Tuple[torch.Tensor, Any]:
-    """Run causal LM forward cleanly on Qwen3.5 / Qwen4 (transformers>=5.26) or plain/mock LMs.
+    """Run causal LM forward cleanly on Qwen3.5 / Qwen4 (transformers>=5.26), PEFT wrappers, or plain/mock LMs.
 
-    Routes directly through `model.model.language_model` + `model.lm_head` when available so that:
+    Unwraps PEFT wrappers safely (while keeping PEFT forward hooks active and in-place LoRA layers intact)
+    and routes directly through `base.model.language_model` + `base.lm_head` when available so that:
     1. `[4, B, L]` sparse 3D M-RoPE `position_ids` reach `Qwen3_5TextModel` / `Qwen4MoeTextModel`
        directly without `get_rope_index` / `compute_3d_position_ids` interference.
-    2. `ple_input_ids` is passed straight into `Qwen4MoeTextModel` without triggering
-       `Qwen4MoeModel.forward`'s `reverse_embedding()` + duplicate-kwarg `TypeError`.
-    3. Uses `cache=` when supported by `transformers>=5.26` (avoiding deprecation warnings),
-       falling back to `past_key_values=` on older/mock modules.
+    2. `ple_input_ids` is passed ONLY to targets that explicitly declare `ple_input_ids` or own a
+       PLE embedding module (preventing invalid kwargs on Qwen3.5 and duplicate-kwarg errors on Qwen4).
+    3. `last_token_only=True` slices hidden states BEFORE `lm_head` even under `PeftModel`.
+    4. Uses `cache=` when explicitly declared by `transformers>=5.26`, falling back to `past_key_values=`.
     """
-    inner = getattr(model, "model", None)
+    base = _unwrap_peft_model(model)
+    inner = getattr(base, "model", None)
     lang_model = getattr(inner, "language_model", None) if inner is not None else None
-    lm_head = getattr(model, "lm_head", None)
+    lm_head = getattr(base, "lm_head", None)
 
     if lang_model is not None and lm_head is not None:
         target = lang_model
         use_split_head = True
     else:
-        target = model
+        target = base
         use_split_head = False
 
     kwargs: Dict[str, Any] = {
@@ -161,29 +337,35 @@ def _forward_lm_with_embeds(
         "attention_mask": attention_mask,
         "use_cache": use_cache,
     }
-    if _model_accepts_kwarg(target, "cache"):
+    if _model_declares_kwarg(target, "cache"):
         kwargs["cache"] = cache
     else:
         kwargs["past_key_values"] = cache
 
     if position_ids is not None and _model_accepts_kwarg(target, "position_ids"):
         kwargs["position_ids"] = position_ids
-    if ple_input_ids is not None and _model_accepts_kwarg(target, "ple_input_ids"):
+    if ple_input_ids is not None and _model_accepts_ple(target):
         kwargs["ple_input_ids"] = ple_input_ids
 
-    out = target(**kwargs)
-    next_cache = getattr(out, "cache", None)
-    if next_cache is None:
-        next_cache = getattr(out, "past_key_values", None)
+    peft_ctx = (
+        model._enable_peft_forward_hooks()
+        if hasattr(model, "_enable_peft_forward_hooks") and callable(model._enable_peft_forward_hooks)
+        else nullcontext()
+    )
+    with peft_ctx:
+        out = target(**kwargs)
+        next_cache = getattr(out, "cache", None)
+        if next_cache is None:
+            next_cache = getattr(out, "past_key_values", None)
 
-    if use_split_head:
-        hidden = out.last_hidden_state[:, -1:, :] if last_token_only else out.last_hidden_state
-        lm_head_param = next(lm_head.parameters(), None)
-        if lm_head_param is not None and hidden.device != lm_head_param.device:
-            hidden = hidden.to(lm_head_param.device)
-        logits = lm_head(hidden)
-    else:
-        logits = out.logits[:, -1:, :] if last_token_only else out.logits
+        if use_split_head:
+            hidden = out.last_hidden_state[:, -1:, :] if last_token_only else out.last_hidden_state
+            lm_head_param = next(lm_head.parameters(), None)
+            if lm_head_param is not None and hidden.device != lm_head_param.device:
+                hidden = hidden.to(lm_head_param.device)
+            logits = lm_head(hidden)
+        else:
+            logits = out.logits[:, -1:, :] if last_token_only else out.logits
     return logits, next_cache
 
 
@@ -211,13 +393,11 @@ class StatefulSessionRunner:
             torch.backends.cuda.enable_cudnn_sdp(False)
             torch.backends.cuda.enable_flash_sdp(True)
             torch.backends.cuda.enable_mem_efficient_sdp(True)
-        embed_layer = self._get_embed_layer() if hasattr(self.model, "get_input_embeddings") else None
+        embed_layer = self._get_embed_layer() if hasattr(self.model, "get_input_embeddings") or hasattr(_unwrap_peft_model(self.model), "get_input_embeddings") else None
         embed_param = next(embed_layer.parameters(), None) if embed_layer is not None else None
         first_param = embed_param if embed_param is not None else next(self.model.parameters(), None)
         self.device = first_param.device if first_param is not None else torch.device("cpu")
         self.dtype = first_param.dtype if first_param is not None else torch.float32
-        self._accepts_ple = _model_accepts_kwarg(self.model, "ple_input_ids")
-        self._accepts_pos = _model_accepts_kwarg(self.model, "position_ids")
 
         self.gate = DualKeyBeliefGate(self.config.gate_config)
         self.cursor = MRoPECursor(grid_hw=self.config.grid_hw, mode=self.config.mrope_mode)
@@ -234,8 +414,9 @@ class StatefulSessionRunner:
         self.seq_len: int = 0
         self.has_active_keyframe: bool = False
         self.stale_keyframes: int = 0
-        self.open_block: Optional[str] = None  # None | "think" | "say" | "act"
+        self.open_block: Optional[str] = None  # None | "think" | "say" | "act" | "note"
         self.unclosed_buffer: str = ""
+        self._note_buffer: str = ""
         self.last_seen_frame_embeds: Optional[torch.Tensor] = None
         self.last_timestamp_sec: float = 0.0
         self.last_note: str = ""
@@ -243,6 +424,9 @@ class StatefulSessionRunner:
     def _get_embed_layer(self) -> nn.Module:
         if hasattr(self.model, "get_input_embeddings"):
             return self.model.get_input_embeddings()
+        base = _unwrap_peft_model(self.model)
+        if hasattr(base, "get_input_embeddings"):
+            return base.get_input_embeddings()
         raise AttributeError(f"Model {type(self.model)} does not implement get_input_embeddings()")
 
     @torch.inference_mode()
@@ -295,8 +479,9 @@ class StatefulSessionRunner:
         initial_frame: Optional[FrameLike] = None,
         timestamp_sec: float = 0.0,
         user_goal: Optional[str] = None,
+        preset: Optional[ResizePreset] = None,
     ) -> None:
-        """Initialize a fresh session with system prompt, optional goal, and first full keyframe."""
+        """Initialize a fresh session with full state reset, system prompt, optional goal, and first full keyframe."""
         self.past_key_values = None
         self.last_logits = None
         self.seq_len = 0
@@ -304,11 +489,49 @@ class StatefulSessionRunner:
         self.stale_keyframes = 0
         self.open_block = None
         self.unclosed_buffer = ""
+        self._note_buffer = ""
+        self.last_seen_frame_embeds = None
+        self.last_note = ""
         self.last_timestamp_sec = float(timestamp_sec)
         self.cursor.reset()
         self.gate.reset()
+        self.silence.reset()
+        self.guard.reset()
+        self.compactor.metrics.reset()
 
-        sys_ids = [int(i) for i in self.tokenizer.encode(self.config.system_prompt + "\n", add_special_tokens=False)]
+        if initial_frame_embeds is None and initial_frame is not None:
+            if self.vit is None:
+                raise ValueError("vit must be provided when passing raw initial_frame")
+            eff_preset: ResizePreset = (
+                preset if preset is not None else ("low_res" if self.config.mode == "video" else "default")
+            )
+            target_size = (
+                None
+                if self.config.auto_sync_grid_hw
+                else (self.config.grid_hw[1] * 32, self.config.grid_hw[0] * 32)
+            )
+            initial_frame_embeds = self.vit.encode_frame(
+                initial_frame,
+                preset=eff_preset,
+                target_size=target_size,
+            )
+
+        if initial_frame_embeds is not None:
+            if initial_frame_embeds.ndim != 3:
+                raise ValueError(
+                    f"Expected initial_frame_embeds [H, W, D], got shape {tuple(initial_frame_embeds.shape)}"
+                )
+            frame_hw = (int(initial_frame_embeds.shape[0]), int(initial_frame_embeds.shape[1]))
+            if self.config.auto_sync_grid_hw:
+                self.config.grid_hw = frame_hw
+                self.cursor.grid_hw = frame_hw
+
+        sys_prefix = build_streaming_system_prefix(
+            self.config.system_prompt,
+            reasoning_effort=self.config.reasoning_effort,
+            model_family=self.config.model_family,
+        )
+        sys_ids = [int(i) for i in self.tokenizer.encode(sys_prefix, add_special_tokens=False)]
         if user_goal:
             self.silence.push_goal(user_goal)
             usr_tick = build_user_input_tick(timestamp_sec, user_goal, self.tokenizer)
@@ -317,11 +540,6 @@ class StatefulSessionRunner:
         res = self.cursor.step(sys_ids)
         self._forward_chunk(sys_ids, res.position_ids, res.ple_input_ids.tolist(), reset_cache=True)
         self.compactor.metrics.record_append_tick(len(sys_ids))
-
-        if initial_frame_embeds is None and initial_frame is not None:
-            if self.vit is None:
-                raise ValueError("vit must be provided when passing raw initial_frame")
-            initial_frame_embeds = self.vit.encode_frame(initial_frame)
 
         if initial_frame_embeds is not None:
             self.ingest_frame_embeds(initial_frame_embeds, timestamp_sec=timestamp_sec, force_keyframe=True)
@@ -344,7 +562,7 @@ class StatefulSessionRunner:
             is_safe_point=self.is_safe_point,
             incoming_keyframe=incoming_keyframe,
             stale_keyframes=self.stale_keyframes,
-            is_qwen4=self.config.is_qwen4,
+            is_qwen4=bool(self.config.is_qwen4 or self.config.model_family == "qwen4"),
             goal_switched=goal_switched,
         )
         if not should:
@@ -363,6 +581,8 @@ class StatefulSessionRunner:
             mrope_mode=self.config.mrope_mode,
             unclosed_tail_text=unclosed,
             reason=reason,
+            reasoning_effort=self.config.reasoning_effort,
+            model_family=self.config.model_family,
         )
         # Reset M-RoPE cursor & belief_ref synchronously and single-step Prefill the rebuilt prefix.
         self.cursor.cursor = prefix.next_cursor
@@ -412,6 +632,18 @@ class StatefulSessionRunner:
         force_keyframe: bool = False,
     ) -> Tuple[GateDecision, Optional[TickSegment], bool]:
         """Gate full-frame ViT embeddings, compact if needed, and append visual tick if dirty."""
+        if frame_embeds.ndim != 3:
+            raise ValueError(f"Expected frame_embeds [H, W, D], got shape {tuple(frame_embeds.shape)}")
+        frame_hw = (int(frame_embeds.shape[0]), int(frame_embeds.shape[1]))
+        if self.config.auto_sync_grid_hw and not self.has_active_keyframe:
+            self.config.grid_hw = frame_hw
+            self.cursor.grid_hw = frame_hw
+        elif frame_hw != self.cursor.grid_hw:
+            raise ValueError(
+                f"Frame embedding grid {frame_hw} does not match active session grid_hw={self.cursor.grid_hw}. "
+                "Resize to (grid_hw[1]*32, grid_hw[0]*32) or start a new session."
+            )
+
         self.last_timestamp_sec = float(timestamp_sec)
         decision = self.gate.step(
             frame_embeds=frame_embeds,
@@ -434,7 +666,15 @@ class StatefulSessionRunner:
                 incoming_keyframe=True,
             )
             if compacted is not None:
-                return (decision, None, True)
+                compacted_tick = TickSegment(
+                    tick_type="compaction_keyframe",
+                    timestamp_sec=timestamp_sec,
+                    token_ids=list(compacted.token_ids),
+                    ple_input_ids=list(compacted.ple_input_ids),
+                    visual_coords=list(compacted.visual_coords),
+                    is_keyframe=True,
+                )
+                return (decision, compacted_tick, True)
 
         tick = build_visual_tick(
             l_before=self.seq_len,
@@ -446,6 +686,41 @@ class StatefulSessionRunner:
         )
         self.ingest_tick(tick, visual_embeds=decision.visual_embeds)
         return (decision, tick, False)
+
+    def ingest_frame(
+        self,
+        frame: FrameLike,
+        timestamp_sec: float,
+        *,
+        preset: Optional[ResizePreset] = None,
+        target_size: Optional[Tuple[int, int]] = None,
+        is_gop_keyframe: bool = False,
+        force_keyframe: bool = False,
+        emit_heartbeat_if_clean: bool = True,
+    ) -> Tuple[GateDecision, Optional[TickSegment], bool]:
+        """Encode a raw RGB frame via frozen static-pair ViT, gate, compact if needed, and optionally heartbeat."""
+        if self.vit is None:
+            raise ValueError("vit must be provided to call ingest_frame() with raw images")
+        eff_target_size = target_size
+        if eff_target_size is None and (self.has_active_keyframe or not self.config.auto_sync_grid_hw):
+            eff_target_size = (self.cursor.grid_hw[1] * 32, self.cursor.grid_hw[0] * 32)
+        eff_preset: ResizePreset = (
+            preset if preset is not None else ("low_res" if self.config.mode == "video" else "default")
+        )
+        frame_embeds = self.vit.encode_frame(
+            frame,
+            preset=eff_preset,
+            target_size=eff_target_size,
+        )
+        decision, tick, compacted = self.ingest_frame_embeds(
+            frame_embeds=frame_embeds,
+            timestamp_sec=timestamp_sec,
+            is_gop_keyframe=is_gop_keyframe,
+            force_keyframe=force_keyframe,
+        )
+        if not decision.has_visual_update and not compacted and emit_heartbeat_if_clean:
+            tick = self.ingest_wait_heartbeat(timestamp_sec)
+        return (decision, tick, compacted)
 
     def ingest_wait_heartbeat(self, timestamp_sec: float) -> TickSegment:
         """Append an empty `<t.t seconds>` wait-backoff heartbeat tick (0 visual jump)."""
@@ -485,8 +760,13 @@ class StatefulSessionRunner:
         quad_coords: Optional[Sequence[Tuple[int, int]]] = None,
         visual_embeds: Optional[torch.Tensor] = None,
         user_text: Optional[str] = None,
+        is_keyframe: bool = False,
+        fresh_embeds: Optional[torch.Tensor] = None,
     ) -> TickSegment:
         """Append deterministic action ack tick (plus optional co-occurring visual delta / user input)."""
+        self.last_timestamp_sec = float(timestamp_sec)
+        if fresh_embeds is not None:
+            self.last_seen_frame_embeds = fresh_embeds.detach().clone()
         self.silence.on_real_event()
         tick = build_ack_tick(
             timestamp_sec=timestamp_sec,
@@ -497,9 +777,67 @@ class StatefulSessionRunner:
             quad_coords=quad_coords,
             user_text=user_text,
             protocol_tokens=self.pt,
+            is_keyframe=is_keyframe,
         )
         self.ingest_tick(tick, visual_embeds=visual_embeds)
         return tick
+
+    def verify_and_ack(
+        self,
+        step: ActionStep,
+        timestamp_sec: float,
+        *,
+        fresh_frame: Optional[FrameLike] = None,
+        fresh_embeds: Optional[torch.Tensor] = None,
+        pre_act_embeds: Optional[torch.Tensor] = None,
+        user_input_pending: bool = False,
+    ) -> Tuple[GuardDecision, Optional[GateDecision]]:
+        """Run `+16.7ms` fresh-frame guard, register gate exemption or compute rejection delta, and ingest ack."""
+        if fresh_embeds is None and fresh_frame is not None:
+            if self.vit is None:
+                raise ValueError("vit must be provided when passing raw fresh_frame to verify_and_ack()")
+            locked_size = (self.cursor.grid_hw[1] * 32, self.cursor.grid_hw[0] * 32)
+            fresh_embeds = self.vit.encode_frame(fresh_frame, target_size=locked_size)
+
+        ref_pre_act = pre_act_embeds if pre_act_embeds is not None else self.last_seen_frame_embeds
+        gdec = self.guard.evaluate(
+            step=step,
+            timestamp_sec=timestamp_sec,
+            pre_act_embeds=ref_pre_act,
+            fresh_embeds=fresh_embeds,
+            user_input_pending=user_input_pending,
+        )
+        gate_dec: Optional[GateDecision] = None
+        if gdec.dispatched:
+            if step.bbox is not None or step.has_point:
+                self.gate.register_action_target(
+                    timestamp_ms=float(timestamp_sec) * 1000.0,
+                    norm_xy=(float(step.x), float(step.y)) if step.has_point else None,
+                    norm_bbox=step.bbox,
+                )
+            self.ingest_action_ack(
+                timestamp_sec=timestamp_sec,
+                guard_decision=gdec,
+                fresh_embeds=fresh_embeds,
+            )
+        else:
+            if fresh_embeds is not None:
+                gate_dec = self.gate.step(fresh_embeds, timestamp_sec=timestamp_sec)
+                has_vis = bool(gate_dec.quad_coords)
+                self.ingest_action_ack(
+                    timestamp_sec=timestamp_sec,
+                    guard_decision=gdec,
+                    quad_coords=gate_dec.quad_coords if has_vis else None,
+                    visual_embeds=gate_dec.visual_embeds if has_vis else None,
+                    is_keyframe=gate_dec.is_keyframe if has_vis else False,
+                    fresh_embeds=fresh_embeds,
+                )
+            else:
+                self.ingest_action_ack(
+                    timestamp_sec=timestamp_sec,
+                    guard_decision=gdec,
+                )
+        return (gdec, gate_dec)
 
     @torch.inference_mode()
     def decode_micro_turn(
@@ -511,8 +849,10 @@ class StatefulSessionRunner:
     ) -> MicroTurnOutput:
         """Run dual-watermark autoregressive decoding from the single `lm_head`.
 
-        - `<|wait|>` / `<|sleep|>`: 1-token immediate stop.
-        - `<|act|>`: atomic protection up to `B_hard = 28` tokens ignoring mid-action interrupts.
+        - `<|wait|>` / `<|sleep|>`: 1-token immediate stop (never wrapped in `<think>`).
+        - `<|act|>`: atomic protection up to `B_hard = 28` tokens ignoring mid-action interrupts
+          and never truncated mid-block by `max_uninterrupted_tokens`.
+        - `<note>...</note>`: captures summary text into `self.last_note` for 16K compaction Section 4.
         - `<think>` / `<|say|>`: soft clause safe-point (`B_soft = 12..16` tokens) when
           `external_event_pending()` returns True (zero artificial yield token inserted!).
         """
@@ -521,7 +861,18 @@ class StatefulSessionRunner:
 
         t0 = time.perf_counter()
         temp = self.config.temperature if temperature is None else float(temperature)
-        eos_id = getattr(self.tokenizer, "eos_token_id", None)
+        raw_eos = getattr(self.tokenizer, "eos_token_id", None)
+        if raw_eos is None:
+            eos_ids: set[int] = set()
+        elif isinstance(raw_eos, (list, tuple, set)):
+            eos_ids = {int(x) for x in raw_eos if x is not None}
+        else:
+            eos_ids = {int(raw_eos)}
+
+        def _decode_piece(tid: int) -> str:
+            if hasattr(self.tokenizer, "decode"):
+                return self.tokenizer.decode([tid], skip_special_tokens=False)
+            return self.tokenizer.convert_ids_to_tokens(tid)
 
         generated_ids: List[int] = []
         generated_pieces: List[str] = []
@@ -532,11 +883,27 @@ class StatefulSessionRunner:
         silence_transition: Optional[SilenceTransition] = None
 
         max_steps = self.config.max_uninterrupted_tokens
+        steps_taken = 0
 
-        for _ in range(max_steps):
+        while True:
+            if steps_taken >= max_steps and self.open_block != "act":
+                break
+            if self.open_block == "act" and act_tokens_in_block >= self.config.hard_act_budget:
+                self.open_block = None
+                stop_reason = "act_hard_cap"
+                break
+
             next_id = _sample_next_token(self.last_logits[0], temperature=temp)
+
+            # Check EOS BEFORE advancing persistent KV / DeltaNet cache so EOS never pollutes live state!
+            if next_id in eos_ids:
+                self.open_block = None
+                self.unclosed_buffer = ""
+                stop_reason = "eos"
+                break
+
             generated_ids.append(next_id)
-            piece = self.tokenizer.decode([next_id], skip_special_tokens=False) if hasattr(self.tokenizer, "decode") else self.tokenizer.convert_ids_to_tokens(next_id)
+            piece = _decode_piece(next_id)
             generated_pieces.append(piece)
             if on_token is not None:
                 on_token(next_id, piece, time.monotonic())
@@ -544,9 +911,10 @@ class StatefulSessionRunner:
             # Advance persistent KV + DeltaNet cache by 1 token.
             res = self.cursor.step([next_id])
             self._forward_chunk([next_id], res.position_ids, res.ple_input_ids.tolist())
+            steps_taken += 1
 
-            # 1. Immediate 1-token silence tokens (when not inside <|act|>).
-            if self.open_block != "act":
+            # 1. Immediate 1-token silence tokens (when not inside <|act|> or <note>).
+            if self.open_block not in ("act", "note"):
                 if next_id == self.pt.wait_id:
                     silence_transition = self.silence.on_wait_emitted()
                     stop_reason = "wait"
@@ -561,7 +929,7 @@ class StatefulSessionRunner:
                     break
 
             # 2. Block openers / closers.
-            if next_id == self.pt.act_start_id:
+            if next_id == self.pt.act_start_id and self.open_block != "note":
                 self.open_block = "act"
                 mode = "act"
                 act_tokens_in_block = 1
@@ -581,32 +949,82 @@ class StatefulSessionRunner:
                 # Atomic protection: ignore external_event_pending inside <|act|>!
                 continue
 
+            if next_id == self.pt.note_start_id and self.open_block != "note":
+                self.open_block = "note"
+                mode = "note"
+                self._note_buffer = ""
+                self.unclosed_buffer = piece
+                self.silence.on_real_event()
+                continue
+
+            if self.open_block == "note":
+                if next_id == self.pt.note_end_id:
+                    self.last_note = self._note_buffer.strip()
+                    self._note_buffer = ""
+                    self.open_block = None
+                    self.unclosed_buffer = ""
+                    stop_reason = "closed_block"
+                    mode = "note"
+                    break
+                self._note_buffer += piece
+                self.unclosed_buffer += piece
+                continue
+
             if next_id == self.pt.say_start_id:
                 self.open_block = "say"
                 mode = "say"
+                soft_tokens_in_turn = 0
                 self.silence.on_real_event()
             elif self.pt.think_start_id is not None and next_id == self.pt.think_start_id:
+                self.silence.on_real_event()
+                if self.config.reasoning_effort == "off" and self.pt.think_end_id is not None:
+                    # Short-circuit <think> immediately under reasoning_effort="off"
+                    # without ever wrapping <|wait|> / <|sleep|>.
+                    if self.config.model_family == "qwen4" or self.config.is_qwen4:
+                        close_ids = [self.pt.think_end_id]
+                    else:
+                        nl_ids = [int(i) for i in self.tokenizer.encode("\n\n", add_special_tokens=False)]
+                        close_ids = nl_ids + [self.pt.think_end_id]
+                    for cid in close_ids:
+                        generated_ids.append(cid)
+                        cpiece = _decode_piece(cid)
+                        generated_pieces.append(cpiece)
+                        if on_token is not None:
+                            on_token(cid, cpiece, time.monotonic())
+                    res_close = self.cursor.step(close_ids)
+                    self._forward_chunk(close_ids, res_close.position_ids, res_close.ple_input_ids.tolist())
+                    steps_taken += len(close_ids)
+                    self.open_block = None
+                    self.unclosed_buffer = ""
+                    soft_tokens_in_turn = 0
+                    mode = "think"
+                    if external_event_pending is not None and external_event_pending():
+                        stop_reason = "clause_yield"
+                        break
+                    continue
                 self.open_block = "think"
                 mode = "think"
-                self.silence.on_real_event()
+                soft_tokens_in_turn = 0
             elif next_id == self.pt.say_end_id and self.open_block == "say":
                 self.open_block = None
                 self.unclosed_buffer = ""
                 stop_reason = "closed_block"
                 break
-            elif self.pt.think_end_id is not None and next_id == self.pt.think_end_id and self.open_block == "think":
+            elif (
+                self.pt.think_end_id is not None
+                and next_id == self.pt.think_end_id
+                and self.open_block == "think"
+            ):
                 self.open_block = None
                 self.unclosed_buffer = ""
+                soft_tokens_in_turn = 0
                 if external_event_pending is not None and external_event_pending():
                     stop_reason = "clause_yield"
                     break
                 # Continue smoothly if think closed and no external event arrived (e.g., straight into <|act|>)
                 continue
-
-            if eos_id is not None and next_id == eos_id:
-                self.open_block = None
-                stop_reason = "eos"
-                break
+            elif self.open_block is None and mode == "think" and piece.strip():
+                mode = "text"
 
             # 3. Soft clause safe-point yielding for <think> / <|say|> (12..16 tokens + punctuation).
             soft_tokens_in_turn += 1
@@ -618,6 +1036,10 @@ class StatefulSessionRunner:
                     if at_punct or soft_tokens_in_turn >= self.config.soft_budget_max:
                         stop_reason = "clause_yield"
                         break
+
+        # Never leave open_block stuck in "act" on exit.
+        if self.open_block == "act":
+            self.open_block = None
 
         gen_text = "".join(generated_pieces)
         parsed_action: Optional[ActionStep] = None
@@ -636,12 +1058,17 @@ class StatefulSessionRunner:
         if generated_ids:
             self.compactor.metrics.record_append_tick(len(generated_ids))
 
+        # Measure decode_ms strictly BEFORE post-turn 16K compaction.
+        decode_ms = (time.perf_counter() - t0) * 1000.0
+
         compacted_now = False
+        compaction_ms = 0.0
         if (
             stop_reason in ("wait", "sleep")
             and self.is_safe_point
             and self.last_seen_frame_embeds is not None
         ):
+            t_comp = time.perf_counter()
             with torch.inference_mode(False):
                 compacted_now = (
                     self.maybe_compact(
@@ -650,8 +1077,9 @@ class StatefulSessionRunner:
                     )
                     is not None
                 )
+            if compacted_now:
+                compaction_ms = (time.perf_counter() - t_comp) * 1000.0
 
-        decode_ms = (time.perf_counter() - t0) * 1000.0
         return MicroTurnOutput(
             generated_ids=generated_ids,
             generated_text=gen_text,
@@ -661,6 +1089,7 @@ class StatefulSessionRunner:
             silence_transition=silence_transition,
             decode_ms=decode_ms,
             compacted=compacted_now,
+            compaction_ms=compaction_ms,
         )
 
 
@@ -680,12 +1109,14 @@ def verify_incremental_logit_parity(
     Required by Blueprint §4.2 & Stage 0 verification (catches M-RoPE / DeltaNet / Qwen4 PLE cache drift).
     """
     model.eval()
-    embed_layer = model.get_input_embeddings()
+    embed_layer = (
+        model.get_input_embeddings()
+        if hasattr(model, "get_input_embeddings")
+        else _unwrap_peft_model(model).get_input_embeddings()
+    )
     embed_param = next(embed_layer.parameters(), None)
     first_param = embed_param if embed_param is not None else next(model.parameters(), None)
     device = first_param.device if first_param is not None else torch.device("cpu")
-    accepts_ple = _model_accepts_kwarg(model, "ple_input_ids")
-    accepts_pos = _model_accepts_kwarg(model, "position_ids")
 
     # 1. Single full-sequence forward pass
     full_ids: List[int] = []

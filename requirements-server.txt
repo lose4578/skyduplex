@@ -1,0 +1,15 @@
+# WebSocket streaming inference server & SGLang gateway dependencies for SkyDuplex.
+#
+# - SGLang gateway mode (zero PyTorch required on gateway host):
+#     pip install -e ".[server]"
+#     skyduplex serve --engine sglang --sglang-url http://127.0.0.1:30000
+# - Native full-duplex StatefulSessionRunner GPU server mode:
+#     pip install -e ".[inference,server]"
+#     skyduplex serve --engine transformers --model Traly/OpenSkydive-Qwen3.5-4B
+
+numpy>=1.26
+pillow>=10.0
+safetensors>=0.4
+huggingface_hub>=0.27
+websockets>=13.0
+httpx>=0.27

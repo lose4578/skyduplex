@@ -1118,9 +1118,11 @@ def test_regressions_52_agentnet_holdout_schema_and_stale_keyframes(tmp_path) ->
     assert compacted3 is False
     assert runner.stale_keyframes == 2
 
-    # 4th keyframe sees stale_keyframes == 2 -> compacts synchronously and resets stale_keyframes to 0!
-    _, _, compacted4 = runner.ingest_frame_embeds(-base, timestamp_sec=3.0, force_keyframe=True)
+    # 4th keyframe sees stale_keyframes == 2 -> compacts synchronously, returns non-None TickSegment, and resets stale_keyframes to 0!
+    _, tick4, compacted4 = runner.ingest_frame_embeds(-base, timestamp_sec=3.0, force_keyframe=True)
     assert compacted4 is True
+    assert tick4 is not None and tick4.tick_type == "compaction_keyframe" and tick4.is_keyframe is True
+    assert len(tick4.visual_coords) == grid_hw[0] * grid_hw[1]
     assert runner.stale_keyframes == 0
     assert runner.has_active_keyframe is True
 
@@ -1265,6 +1267,478 @@ def test_qwen35_stale_keyframes_and_goal_switch_compaction() -> None:
     # Subsequent frame ingest triggers _dirty_wait_ticks.zero_() outside inference_mode — must succeed!
     dec_after, _, _ = runner.ingest_frame_embeds(-base, timestamp_sec=10.0)
     assert dec_after.is_keyframe is True
+
+
+# ---------------------------------------------------------------------------
+# 9. OSS Release P0/P1 Runtime, Gate, IR, Guard & Compaction Regression Suite
+# ---------------------------------------------------------------------------
+
+
+def test_p0_gate_default_tau_and_fps_window_scaling() -> None:
+    cfg_default = DualKeyGateConfig()
+    assert cfg_default.tau_sem_floor == pytest.approx(0.0274)
+
+    cfg_legacy = DualKeyGateConfig(
+        tau_sem_floor=0.0274,
+        k_sigma=3.0,
+        k_sigma_lossy=1.82,
+        keyframe_dirty_ratio=0.40,
+        keyframe_max_dirty_quads=None,
+    )
+    assert cfg_legacy.params_hash() == "7a762ba4d3ba6e19"
+
+    # Low-FPS (2.0 FPS video) noise window respects fps cleanly (4.0s * 2.0 = 8 frames, not 120!)
+    gate_2fps = DualKeyBeliefGate(DualKeyGateConfig(fps=2.0, noise_window_sec=4.0))
+    assert gate_2fps._adj_history.maxlen == 8
+    gate_1fps = DualKeyBeliefGate(DualKeyGateConfig(fps=1.0, noise_window_sec=4.0, min_noise_samples=5))
+    assert gate_1fps._adj_history.maxlen == 5  # never < min_noise_samples
+
+
+def test_p1_ir_single_quote_fallback_whitespace_and_static_tool_call() -> None:
+    from skydive.protocol.ir import parse_static_tool_call
+
+    cfg = CoordConfig(CoordFormat.NORM_1000, CoordOrder.XY)
+
+    # Single-quoted Python string literals & whitespace/newlines in parse_action_text
+    t_step = parse_action_text("<|act|>\n  type( 'hello, world!' )\n<|/act|>", coord_config=cfg)
+    assert t_step.action_type == "type" and t_step.params["text"] == "hello, world!"
+
+    k_step = parse_action_text("key('Enter')", coord_config=cfg)
+    assert k_step.action_type == "key" and k_step.params["key"] == "Enter"
+
+    hk_step = parse_action_text("hotkey('ctrl+shift+p')", coord_config=cfg)
+    assert hk_step.action_type == "hotkey" and hk_step.params["keys"] == ["ctrl", "shift", "p"]
+
+    sel_step = parse_action_text("select( 400 , 500 , 'Enterprise' )", coord_config=cfg)
+    assert sel_step.action_type == "select" and sel_step.params["value"] == "Enterprise"
+    assert abs((sel_step.x or 0.0) - 0.4) < 1e-4
+
+    term_step = parse_action_text("<|act|>terminate('success')<|/act|>", coord_config=cfg)
+    assert term_step.action_type == "terminate" and term_step.params["status"] == "success"
+
+    cat_step = parse_action_text("click(500, 300) ; type('search query')", coord_config=cfg)
+    assert cat_step.action_type == "click_and_type"
+    assert cat_step.params["text"] == "search query"
+    assert abs((cat_step.x or 0.0) - 0.5) < 1e-4 and abs((cat_step.y or 0.0) - 0.3) < 1e-4
+
+    # Bucket 3 static <tool_call> round-trip + aliases + single-quoted payload + <think> prefix
+    orig = ActionStep(
+        action_type=ActionType.DRAG,
+        width=1280,
+        height=704,
+        x=0.2,
+        y=0.3,
+        end_x=0.7,
+        end_y=0.8,
+    )
+    rendered_tc = orig.render_static_tool_call(cfg)
+    parsed_tc = parse_static_tool_call(f"<think>dragging</think>\n{rendered_tc}", width=1280, height=704, coord_config=cfg)
+    assert parsed_tc.action_type == "drag"
+    assert abs((parsed_tc.x or 0.0) - 0.2) < 0.002
+    assert abs((parsed_tc.end_y or 0.0) - 0.8) < 0.002
+
+    # Qwen alias + single quotes
+    alias_tc = "<tool_call>{'name': 'computer_use', 'arguments': {'action': 'left_click', 'coordinate': [250, 750]}}</tool_call>"
+    parsed_alias = parse_static_tool_call(alias_tc, coord_config=cfg)
+    assert parsed_alias.action_type == "click"
+    assert abs((parsed_alias.x or 0.0) - 0.25) < 1e-4
+    assert abs((parsed_alias.y or 0.0) - 0.75) < 1e-4
+
+    # YX coordinate order
+    cfg_yx = CoordConfig(CoordFormat.NORM_1000, CoordOrder.YX)
+    yx_tc = '<tool_call>{"name": "computer_use", "arguments": {"action": "click", "coordinate": [300, 600]}}</tool_call>'
+    parsed_yx = parse_static_tool_call(yx_tc, coord_config=cfg_yx)
+    assert abs((parsed_yx.x or 0.0) - 0.6) < 1e-4 and abs((parsed_yx.y or 0.0) - 0.3) < 1e-4
+
+
+def test_p0_peft_wrapper_routing_and_ple_guard() -> None:
+    from contextlib import contextmanager
+    from skydive.runner.stateful_runner import _forward_lm_with_embeds
+
+    class _FakeTextOut:
+        def __init__(self, last_hidden_state: torch.Tensor, cache: Any) -> None:
+            self.last_hidden_state = last_hidden_state
+            self.cache = cache
+
+    class _FakeQwen35LangModel(torch.nn.Module):
+        """Mimics Qwen3_5TextModel: declares `cache` + `**kwargs`, NO `ple_input_ids`, NO `ple_embed`."""
+
+        def __init__(self, d: int = 8) -> None:
+            super().__init__()
+            self.proj = torch.nn.Linear(d, d, bias=False)
+            self.seen_kwargs: Dict[str, Any] = {}
+
+        def forward(
+            self,
+            inputs_embeds: torch.Tensor,
+            attention_mask: torch.Tensor,
+            position_ids: torch.Tensor | None = None,
+            cache: Any = None,
+            use_cache: bool = True,
+            **kwargs: Any,
+        ) -> _FakeTextOut:
+            self.seen_kwargs = dict(kwargs)
+            self.seen_kwargs["_used_cache_kw"] = True
+            return _FakeTextOut(self.proj(inputs_embeds), cache="next_cache")
+
+    class _FakeQwen4LangModel(torch.nn.Module):
+        """Mimics Qwen4MoeTextModel: explicitly declares `ple_input_ids`."""
+
+        def __init__(self, d: int = 8) -> None:
+            super().__init__()
+            self.proj = torch.nn.Linear(d, d, bias=False)
+            self.seen_ple: torch.Tensor | None = None
+
+        def forward(
+            self,
+            inputs_embeds: torch.Tensor,
+            attention_mask: torch.Tensor,
+            position_ids: torch.Tensor | None = None,
+            ple_input_ids: torch.Tensor | None = None,
+            cache: Any = None,
+            use_cache: bool = True,
+        ) -> _FakeTextOut:
+            self.seen_ple = ple_input_ids
+            return _FakeTextOut(self.proj(inputs_embeds), cache="q4_cache")
+
+    class _FakeInner(torch.nn.Module):
+        def __init__(self, lang: torch.nn.Module) -> None:
+            super().__init__()
+            self.language_model = lang
+
+    class _TrackedHead(torch.nn.Module):
+        def __init__(self, d: int = 8, vocab: int = 32) -> None:
+            super().__init__()
+            self.linear = torch.nn.Linear(d, vocab, bias=False)
+            self.seen_seq_lens: List[int] = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.seen_seq_lens.append(int(x.shape[1]))
+            return self.linear(x)
+
+    class _FakeVLM(torch.nn.Module):
+        def __init__(self, lang: torch.nn.Module, head: _TrackedHead) -> None:
+            super().__init__()
+            self.model = _FakeInner(lang)
+            self.lm_head = head
+
+        def forward(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("Should route via language_model + lm_head, NOT top-level VLM.forward!")
+
+    class _FakePeftWrapper(torch.nn.Module):
+        def __init__(self, base: torch.nn.Module) -> None:
+            super().__init__()
+            self.model = base  # mimics PeftModel where `.model` is the VLM (no `.language_model`)!
+            self.hooks_entered = 0
+
+        def get_base_model(self) -> torch.nn.Module:
+            return self.model
+
+        @contextmanager
+        def _enable_peft_forward_hooks(self, *args: Any, **kwargs: Any):
+            self.hooks_entered += 1
+            yield
+
+    lang35 = _FakeQwen35LangModel(d=8)
+    head35 = _TrackedHead(d=8, vocab=32)
+    vlm35 = _FakeVLM(lang35, head35)
+    peft35 = _FakePeftWrapper(vlm35)
+
+    emb = torch.randn(1, 16, 8)
+    mask = torch.ones(1, 16, dtype=torch.long)
+    pos = torch.zeros(4, 1, 16, dtype=torch.long)
+    ple = torch.ones(1, 16, dtype=torch.long)
+
+    logits35, cache35 = _forward_lm_with_embeds(
+        model=peft35,
+        inputs_embeds=emb,
+        attention_mask=mask,
+        position_ids=pos,
+        ple_input_ids=ple,
+        last_token_only=True,
+    )
+    assert peft35.hooks_entered == 1
+    assert cache35 == "next_cache"
+    assert logits35.shape == (1, 1, 32)
+    assert head35.seen_seq_lens == [1]  # sliced BEFORE lm_head!
+    assert "ple_input_ids" not in lang35.seen_kwargs  # NOT passed despite **kwargs!
+
+    # Qwen4 PEFT wrapper DOES receive ple_input_ids
+    lang4 = _FakeQwen4LangModel(d=8)
+    head4 = _TrackedHead(d=8, vocab=32)
+    vlm4 = _FakeVLM(lang4, head4)
+    peft4 = _FakePeftWrapper(vlm4)
+    logits4, cache4 = _forward_lm_with_embeds(
+        model=peft4,
+        inputs_embeds=emb,
+        attention_mask=mask,
+        position_ids=pos,
+        ple_input_ids=ple,
+        last_token_only=True,
+    )
+    assert peft4.hooks_entered == 1
+    assert cache4 == "q4_cache"
+    assert lang4.seen_ple is not None and torch.equal(lang4.seen_ple, ple)
+    assert logits4.shape == (1, 1, 32)
+
+
+def test_p0_p1_grid_hw_autosync_ingest_frame_and_verify_and_ack() -> None:
+    from skydive.runner import RunnerConfig, StatefulSessionRunner
+
+    tok = DummyQwenTokenizer()
+    pt = bind_protocol_tokens(tok)
+    model = _MockCausalMROPEModel(vocab_size=DEFAULT_QWEN_VOCAB_SIZE, hidden_dim=16)
+    vit = FrozenStaticPairViT(MockVisualEncoder(hidden_size=16), model_id="mock-vit")
+
+    # 1. Auto-sync grid_hw on 16:10 (1440x900 -> 25x40), 4:3 (1024x768 -> 24x32), and video low-res (1920x1080 -> 11x20)
+    for mode, (w, h), expected_hw in [
+        ("gui", (1440, 900), (25, 40)),
+        ("gui", (1024, 768), (24, 32)),
+        ("video", (1920, 1080), (11, 20)),
+    ]:
+        runner = StatefulSessionRunner(
+            model,
+            tok,
+            pt,
+            vit=vit,
+            config=RunnerConfig.for_mode(mode),  # type: ignore[arg-type]
+        )
+        img = Image.fromarray(np.zeros((h, w, 3), dtype=np.uint8))
+        runner.start_session(initial_frame=img, timestamp_sec=0.0, user_goal="Test")
+        assert runner.config.grid_hw == expected_hw
+        assert runner.cursor.grid_hw == expected_hw
+        assert runner.has_active_keyframe is True
+
+    # 2. Raw ingest_frame locks resolution to active session grid_hw + emits wait heartbeat if clean
+    runner = StatefulSessionRunner(model, tok, pt, vit=vit, config=RunnerConfig.for_mode("video"))
+    img0 = Image.fromarray(np.full((360, 640, 3), 20, dtype=np.uint8))
+    runner.start_session(initial_frame=img0, timestamp_sec=0.0, user_goal="Watch screen")
+    assert runner.cursor.grid_hw == (11, 20)
+
+    # Identical frame -> clean -> emits wait_heartbeat automatically!
+    dec_clean, tick_clean, comp_clean = runner.ingest_frame(img0, timestamp_sec=0.5)
+    assert dec_clean.has_visual_update is False
+    assert comp_clean is False
+    assert tick_clean is not None and tick_clean.tick_type == "wait_heartbeat"
+
+    # Mismatched raw embeds raise ValueError cleanly
+    with pytest.raises(ValueError, match="does not match active session grid_hw"):
+        runner.ingest_frame_embeds(torch.zeros((4, 8, 16)), timestamp_sec=1.0)
+
+    # 3. verify_and_ack: dispatched path vs rejected path (updating last_seen_frame_embeds & is_keyframe)
+    step = ActionStep(action_type=ActionType.CLICK, width=640, height=352, x=0.5, y=0.5)
+    gdec_ok, gate_ok = runner.verify_and_ack(step, timestamp_sec=1.2, fresh_frame=img0)
+    assert gdec_ok.dispatched is True
+    assert gate_ok is None
+    assert runner.last_timestamp_sec == pytest.approx(1.2)
+    assert len(runner.guard.ledger) == 1
+
+    # Layout shift on fresh frame -> rejected: target_changed + keyframe visual update + stale_keyframes += 1!
+    pre_emb = runner.last_seen_frame_embeds
+    assert pre_emb is not None
+    shifted_emb = -pre_emb
+    stale_before = runner.stale_keyframes
+    gdec_rej, gate_rej = runner.verify_and_ack(
+        step,
+        timestamp_sec=1.5,
+        fresh_embeds=shifted_emb,
+        pre_act_embeds=pre_emb,
+    )
+    assert gdec_rej.dispatched is False
+    assert gdec_rej.status == AckStatus.REJECTED_TARGET_CHANGED
+    assert gate_rej is not None and gate_rej.is_keyframe is True
+    assert runner.stale_keyframes == stale_before + 1
+    assert runner.last_timestamp_sec == pytest.approx(1.5)
+    assert runner.last_seen_frame_embeds is not None
+    assert torch.allclose(runner.last_seen_frame_embeds, shifted_emb)
+
+
+def test_p0_p1_atomic_act_eos_note_reset_and_s4_compaction_format() -> None:
+    from skydive.runner import (
+        ActionLedgerEntry,
+        CompactionConfig,
+        DualSilenceController,
+        RunnerConfig,
+        StatefulSessionRunner,
+        SyncCompactor,
+    )
+
+    tok = DummyQwenTokenizer()
+    tok.eos_token_id = 151643
+    tok._tok2id["<|endoftext|>"] = 151643
+    tok._id2tok[151643] = "<|endoftext|>"
+    pt = bind_protocol_tokens(tok)
+    model = _MockCausalMROPEModel(vocab_size=DEFAULT_QWEN_VOCAB_SIZE, hidden_dim=16)
+    grid_hw = (4, 8)
+    base = _make_base_grid(4, 8, 16)
+
+    def _prime(runner: StatefulSessionRunner, ids_to_emit: List[int]) -> None:
+        assert runner.last_logits is not None
+        logits = torch.full_like(runner.last_logits.clone(), -10.0)
+        logits[:, ids_to_emit[0]] = 10.0
+        runner.last_logits = logits
+        model.forced_next_ids = ids_to_emit[1:]
+        model._step_ptr = 0
+
+    # 1. Atomic <|act|> protection past max_uninterrupted_tokens (never truncates mid-act, never leaves open_block="act")
+    runner = StatefulSessionRunner(
+        model,
+        tok,
+        pt,
+        config=RunnerConfig(grid_hw=grid_hw, max_uninterrupted_tokens=10, hard_act_budget=28),
+    )
+    runner.start_session(initial_frame_embeds=base, timestamp_sec=0.0, user_goal="Submit form")
+    think_and_act = (
+        [pt.think_start_id]  # type: ignore[list-item]
+        + tok.encode("ok", add_special_tokens=False)  # <think>ok</think> = 4 tokens; <|act|> opens on token 5!
+        + [pt.think_end_id]  # type: ignore[list-item]
+        + tok.encode("<|act|>click(500,300)<|/act|>", add_special_tokens=False)
+    )
+    assert len(think_and_act) > 10  # enters <|act|> at token 5, finishes at token 20 > max_uninterrupted_tokens=10!
+    _prime(runner, think_and_act)
+    out_act = runner.decode_micro_turn(external_event_pending=lambda: runner.open_block == "act")
+    assert out_act.stop_reason == "act_closed"
+    assert out_act.parsed_action is not None and out_act.parsed_action.action_type == "click"
+    assert runner.open_block is None
+
+    # Unclosed <|act|> hits hard_act_budget and cleanly resets open_block=None
+    unclosed_act = [pt.act_start_id] + tok.encode("x" * 40, add_special_tokens=False)
+    _prime(runner, unclosed_act)
+    out_cap = runner.decode_micro_turn()
+    assert out_cap.stop_reason == "act_hard_cap"
+    assert len(out_cap.generated_ids) == 28
+    assert runner.open_block is None
+
+    # 2. EOS token does NOT pollute persistent KV cache (seq_len & cursor.seq_pos unchanged on EOS!)
+    seq_before_eos = runner.seq_len
+    pos_before_eos = runner.cursor.seq_pos
+    _prime(runner, [tok.eos_token_id])
+    out_eos = runner.decode_micro_turn()
+    assert out_eos.stop_reason == "eos"
+    assert out_eos.generated_ids == []
+    assert runner.seq_len == seq_before_eos
+    assert runner.cursor.seq_pos == pos_before_eos
+
+    # 3. <note>...</note> captured into runner.last_note and carried into Section 4 of compaction
+    runner_note = StatefulSessionRunner(
+        model,
+        tok,
+        pt,
+        config=RunnerConfig(grid_hw=grid_hw, max_uninterrupted_tokens=64),
+    )
+    runner_note.start_session(initial_frame_embeds=base, timestamp_sec=0.0, user_goal="Edit settings")
+    note_ids = [pt.note_start_id] + tok.encode("Opened settings tab.", add_special_tokens=False) + [pt.note_end_id]
+    _prime(runner_note, note_ids)
+    out_note = runner_note.decode_micro_turn()
+    assert out_note.stop_reason == "closed_block"
+    assert out_note.mode == "note"
+    assert runner_note.last_note == "Opened settings tab."
+    assert runner_note.open_block is None
+
+    # 4. soft_tokens_in_turn resets after </think> AND plain text after </think> updates mode to "text"
+    think_then_say = (
+        [pt.think_start_id]  # type: ignore[list-item]
+        + tok.encode("abcdefghijklmnop", add_special_tokens=False)  # 16 tokens in think
+        + [pt.think_end_id]  # type: ignore[list-item]
+        + [pt.say_start_id]
+        + tok.encode("Done.", add_special_tokens=False)
+        + [pt.say_end_id]
+    )
+    # Only trigger external_event AFTER </think> (so say gets full soft budget and closes cleanly on "Done.")
+    call_count = 0
+
+    def _event_only_in_say() -> bool:
+        nonlocal call_count
+        call_count += 1
+        return runner_note.open_block == "say"
+
+    _prime(runner_note, think_then_say)
+    out_say = runner_note.decode_micro_turn(external_event_pending=_event_only_in_say)
+    assert out_say.stop_reason == "closed_block"  # did NOT prematurely yield on token 1 of <|say|>!
+    assert out_say.mode == "say"
+
+    # Plain text after </think> transitions mode from "think" -> "text"
+    think_then_plain = (
+        [pt.think_start_id]  # type: ignore[list-item]
+        + tok.encode("plan", add_special_tokens=False)
+        + [pt.think_end_id]  # type: ignore[list-item]
+        + tok.encode("hello", add_special_tokens=False)
+        + [tok.eos_token_id]
+    )
+    _prime(runner_note, think_then_plain)
+    out_plain = runner_note.decode_micro_turn()
+    assert out_plain.stop_reason == "eos"
+    assert out_plain.mode == "text"
+
+    # 5. S4 compaction format aligned with training farm/scenarios.py + ActionLedgerEntry.format_line()
+    entry = ActionLedgerEntry(1, 1.2, "click(500,300)", AckStatus.DISPATCHED)
+    assert entry.format_line() == "[ack #1: dispatched] t=1200ms click(500,300)"
+
+    comp = SyncCompactor(CompactionConfig())
+    pref_empty = comp.build_prefix(
+        system_prompt="SYS",
+        goal_stack=[],
+        ledger_entries=[],
+        note_text=runner_note.last_note,
+        latest_keyframe_embeds=base,
+        timestamp_sec=5.0,
+        tokenizer=tok,
+        protocol_tokens=pt,
+    )
+    dec_empty = "".join(tok.convert_ids_to_tokens(i) for i in pref_empty.token_ids)
+    assert "[Goal Stack (verbatim)]\n- (none)\n" in dec_empty
+    assert "[Action Receipt Ledger]\n(no prior actions)\n" in dec_empty
+    assert "<note>Opened settings tab.</note>" in dec_empty
+
+    pref_filled = comp.build_prefix(
+        system_prompt="SYS",
+        goal_stack=["Ship OSS release"],
+        ledger_entries=[entry],
+        note_text="Step 1 done.",
+        latest_keyframe_embeds=base,
+        timestamp_sec=6.0,
+        tokenizer=tok,
+        protocol_tokens=pt,
+    )
+    dec_filled = "".join(tok.convert_ids_to_tokens(i) for i in pref_filled.token_ids)
+    assert "[Goal Stack (verbatim)]\n- Ship OSS release\n" in dec_filled
+    assert "[Action Receipt Ledger]\n[ack #1: dispatched] t=1200ms click(500,300)\n" in dec_filled
+
+    # 6. DualSilenceController.next_wait_delay_sec + start_session() full state reset + compaction_ms telemetry
+    sil = DualSilenceController()
+    assert sil.next_wait_delay_sec == pytest.approx(0.25)
+    sil.on_wait_emitted()
+    assert sil.next_wait_delay_sec == pytest.approx(0.5)
+    sil.push_goal("G1")
+    sil.reset()
+    assert sil.goal_stack == [] and sil.next_wait_delay_sec == pytest.approx(0.25) and sil.mode == "active"
+
+    # Trigger compaction inside decode_micro_turn() to verify compaction_ms > 0 while decode_ms excludes compaction
+    runner_note.ingest_frame_embeds(-base, timestamp_sec=1.0, force_keyframe=True)
+    runner_note.ingest_frame_embeds(base, timestamp_sec=2.0, force_keyframe=True)
+    runner_note.ingest_frame_embeds(-base, timestamp_sec=3.0, force_keyframe=True)
+    runner_note.guard.evaluate(
+        ActionStep(action_type=ActionType.KEY, params={"key": "Enter"}),
+        timestamp_sec=3.1,
+        pre_act_embeds=None,
+        fresh_embeds=None,
+    )
+    _prime(runner_note, [pt.wait_id])
+    out_comp = runner_note.decode_micro_turn()
+    assert out_comp.compacted is True
+    assert out_comp.compaction_ms > 0.0
+    assert out_comp.decode_ms >= 0.0
+
+    # Re-calling start_session() wipes EVERY stateful subcomponent cleanly
+    runner_note.start_session(initial_frame_embeds=base, timestamp_sec=0.0)
+    assert runner_note.silence.goal_stack == []
+    assert runner_note.silence.next_wait_delay_sec == pytest.approx(0.25)
+    assert runner_note.guard.next_ack_id == 1
+    assert runner_note.guard.ledger == []
+    assert runner_note.compactor.metrics.compaction_count == 0
+    assert runner_note.last_note == ""
+    assert runner_note.open_block is None
+    assert runner_note.stale_keyframes == 0
 
 
 

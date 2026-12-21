@@ -32,7 +32,7 @@ import torch.nn.functional as F
 class DualKeyGateConfig:
     """Hyperparameters for `DualKeyBeliefGate` (calibrated by Stage 0 Gate G3)."""
 
-    tau_sem_floor: float = 0.04
+    tau_sem_floor: float = 0.0274
     k_sigma: float = 3.0
     k_sigma_lossy: float = 1.82
     noise_window_sec: float = 4.0
@@ -137,7 +137,11 @@ class DualKeyBeliefGate:
         self.grid_hw: Optional[Tuple[int, int]] = None
 
         self._adj_history: Deque[torch.Tensor] = deque(
-            maxlen=max(3, int(round(self.config.noise_window_sec * self.config.fps)))
+            maxlen=max(
+                self.config.min_noise_samples,
+                3,
+                int(round(self.config.noise_window_sec * max(self.config.fps, 0.1))),
+            )
         )
         self._pending_lossy_dirty: Optional[torch.Tensor] = None  # [H, W] bool
         self._dirty_wait_ticks: Optional[torch.Tensor] = None  # [H, Q] int64
@@ -312,7 +316,7 @@ class DualKeyBeliefGate:
                 t1, t2, t3 = times[-3], times[-2], times[-1]
                 dt1 = t2 - t1
                 dt2 = t3 - t2
-                frame_tol = cfg.cursor_interval_tol_frames / max(cfg.fps, 1.0)
+                frame_tol = cfg.cursor_interval_tol_frames / max(cfg.fps, 0.1)
                 if (
                     0.0 < dt1 <= cfg.cursor_max_period_sec
                     and 0.0 < dt2 <= cfg.cursor_max_period_sec

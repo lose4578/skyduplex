@@ -1,0 +1,1856 @@
+"""Unified inference backends for the SkyDuplex macOS desktop client.
+
+Zero top-level ``torch`` or ``transformers`` imports:
+- :class:`WebSocketBackend`: connects to remote GPU ``skyduplex serve`` (supporting
+  both native ``StatefulSessionRunner`` and ``SGLang`` engines) over the shared
+  JSON WebSocket wire protocol, preferring ``websockets`` when installed with a
+  complete RFC 6455 stdlib TCP/TLS fallback.
+- :class:`LocalGGUFBackend`: runs local Apple Silicon Metal inference via an
+  external or auto-supervised ``llama-server`` (``slot_id=0``, ``cache_prompt=True``,
+  ``--mmproj``) OR an external ``ollama`` server (``provider="ollama"`` /
+  :class:`OllamaBackend`), with pure-NumPy ``GridPixelGate`` heartbeat skipping,
+  local ``+16.7ms`` Fresh-Frame Guard, verbatim goal stack + action ledger, and
+  5-section proactive compaction.
+- :class:`LocalPyTorchBackend`: strictly lazy-imports ``skydive.session.SkyDuplex``
+  inside :meth:`connect` so ``skydive.mac`` stays 100% torch-free unless selected.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import base64
+from dataclasses import dataclass
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import time
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from PIL import Image
+
+from skydive.mac.capture import DEFAULT_TARGET_SIZE, GridPixelGate, resize_to_grid, validate_target_size
+from skydive.protocol.effort import (
+    ModelFamily,
+    ReasoningEffort,
+    build_streaming_system_prefix,
+    normalize_reasoning_effort,
+    validate_effort_for_model_family,
+)
+from skydive.protocol.ir import ActionStep, CoordConfig, parse_action_text
+from skydive.protocol.ticks import AckStatus, format_ack_text, format_timestamp
+from skydive.protocol.tokens import (
+    ACT_END,
+    ACT_START,
+    NOTE_END,
+    NOTE_START,
+    SAY_END,
+    SAY_START,
+    SLEEP_TOKEN,
+    THINK_END_TOKEN,
+    THINK_START_TOKEN,
+    WAIT_TOKEN,
+)
+
+GUI_SYSTEM_PROMPT: str = "You are Skydive, a real-time full-duplex GUI agent."
+VIDEO_SYSTEM_PROMPT: str = "You are Skydive, a real-time full-duplex proactive visual assistant."
+
+SKYDUPLEX_STOP_SEQUENCES: Tuple[str, ...] = (
+    ACT_END,
+    SAY_END,
+    WAIT_TOKEN,
+    SLEEP_TOKEN,
+    NOTE_END,
+    "<|im_end|>",
+)
+
+BACKOFF_SCHEDULE_SEC: Tuple[float, ...] = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+_SAY_RE = re.compile(r"<\|say\|>(.*?)<\|/say\|>", re.DOTALL)
+_ACT_RE = re.compile(r"<\|act\|>(.*?)<\|/act\|>", re.DOTALL)
+_NOTE_RE = re.compile(r"<note>(.*?)</note>", re.DOTALL)
+_PROTOCOL_TAG_RE = re.compile(
+    "|".join(
+        re.escape(tok)
+        for tok in (
+            THINK_START_TOKEN,
+            THINK_END_TOKEN,
+            SAY_START,
+            SAY_END,
+            ACT_START,
+            ACT_END,
+            NOTE_START,
+            NOTE_END,
+            WAIT_TOKEN,
+            SLEEP_TOKEN,
+            "<|im_end|>",
+        )
+    )
+)
+
+
+@dataclass
+class BackendTurn:
+    """Unified turn result returned by all macOS agent backends."""
+
+    timestamp_s: float
+    mode: str
+    stop_reason: str
+    think: str
+    text: str
+    raw_text: str
+    action: Optional[ActionStep]
+    action_text: Optional[str]
+    action_seq: Optional[int]
+    needs_fresh_frame: bool
+    compacted: bool
+    vis_tokens_fed: int
+    vis_tokens_dense: int
+    kv_len: int
+    decode_ms: float
+    next_wait_sec: float
+    compaction_ms: float = 0.0
+
+
+@dataclass
+class BackendGuardResult:
+    """Unified ``+16.7ms`` Fresh-Frame Guard decision across all backends."""
+
+    ack_id: int
+    status: str
+    dispatched: bool
+    max_target_cos_dist: float
+
+
+@dataclass
+class _LedgerEntry:
+    ack_id: int
+    timestamp_s: float
+    action_text: str
+    status: AckStatus
+
+    def format_line(self) -> str:
+        return (
+            f"{format_ack_text(self.ack_id, self.status)} "
+            f"t={self.timestamp_s * 1000.0:.0f}ms {self.action_text}"
+        )
+
+
+def encode_frame_jpeg_b64(
+    image: Image.Image,
+    *,
+    target_size: Tuple[int, int] = DEFAULT_TARGET_SIZE,
+    quality: int = 80,
+) -> str:
+    """Pure-scale resize image to ``target_size`` and base64-encode as JPEG."""
+    resized = resize_to_grid(image, target_size=target_size)
+    buf = io.BytesIO()
+    resized.save(buf, format="JPEG", quality=int(quality))
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _parse_model_turn(
+    raw_text: str,
+    *,
+    stopping_word: str = "",
+    width: int = 1280,
+    height: int = 704,
+    coord_config: CoordConfig = CoordConfig(),
+) -> Tuple[str, str, str, str, Optional[ActionStep], Optional[str], Optional[str]]:
+    """Parse raw model output into ``(mode, stop_reason, think, text, action, action_text, note_text)``."""
+    full_text = raw_text
+    if stopping_word and not full_text.endswith(stopping_word):
+        full_text = full_text + stopping_word
+
+    # 1. Extract <think>...</think>
+    m_think = _THINK_RE.search(full_text)
+    if m_think is not None:
+        think = m_think.group(1).strip()
+        without_think = _THINK_RE.sub("", full_text).strip()
+    elif THINK_START_TOKEN in full_text:
+        before, after = full_text.split(THINK_START_TOKEN, 1)
+        think = after.strip()
+        without_think = before.strip()
+    else:
+        think = ""
+        without_think = full_text.strip()
+
+    # 2. Extract <|act|>...<|/act|>
+    action: Optional[ActionStep] = None
+    action_text: Optional[str] = None
+    note_text: Optional[str] = None
+
+    m_act = _ACT_RE.search(without_think)
+    if m_act is not None or ACT_START in without_think or stopping_word == ACT_END:
+        if m_act is not None:
+            action_text = m_act.group(1).strip()
+        elif ACT_START in without_think:
+            action_text = without_think.split(ACT_START, 1)[1].replace(ACT_END, "").strip()
+        else:
+            action_text = without_think.replace(ACT_END, "").strip()
+        try:
+            action = parse_action_text(
+                f"{ACT_START}{action_text}{ACT_END}",
+                width=width,
+                height=height,
+                coord_config=coord_config,
+            )
+        except ValueError:
+            action = None
+        stop_reason = "act_closed" if (ACT_END in full_text or stopping_word == ACT_END) else "act_hard_cap"
+        return ("act", stop_reason, think, action_text or "", action, action_text, None)
+
+    # 3. Extract <|say|>...<|/say|>
+    m_say = _SAY_RE.search(without_think)
+    if m_say is not None or SAY_START in without_think or stopping_word == SAY_END:
+        if m_say is not None:
+            say_body = m_say.group(1).strip()
+        elif SAY_START in without_think:
+            say_body = without_think.split(SAY_START, 1)[1].replace(SAY_END, "").strip()
+        else:
+            say_body = without_think.replace(SAY_END, "").strip()
+        return ("say", "closed_block", think, say_body, None, None, None)
+
+    # 4. Extract <note>...</note>
+    m_note = _NOTE_RE.search(without_think)
+    if m_note is not None or NOTE_START in without_think or stopping_word == NOTE_END:
+        if m_note is not None:
+            note_text = m_note.group(1).strip()
+        elif NOTE_START in without_think:
+            note_text = without_think.split(NOTE_START, 1)[1].replace(NOTE_END, "").strip()
+        else:
+            note_text = without_think.replace(NOTE_END, "").strip()
+        return ("note", "closed_block", think, note_text, None, None, note_text)
+
+    # 5. <|wait|> / <|sleep|>
+    if WAIT_TOKEN in without_think or stopping_word == WAIT_TOKEN:
+        return ("wait", "wait", think, "", None, None, None)
+    if SLEEP_TOKEN in without_think or stopping_word == SLEEP_TOKEN:
+        return ("sleep", "sleep", think, "", None, None, None)
+
+    # 6. Plain text / EOS fallback
+    clean = _PROTOCOL_TAG_RE.sub("", without_think).strip()
+    stop_reason = "eos" if stopping_word == "<|im_end|>" else "max_tokens"
+    mode = "think" if (think and not clean) else "text"
+    return (mode, stop_reason, think, clean, None, None, None)
+
+
+class MacAgentBackend(ABC):
+    """Abstract interface shared by WebSocket, Local GGUF/Ollama, and Local PyTorch backends."""
+
+    @abstractmethod
+    def connect(
+        self,
+        goal: Optional[str],
+        mode: str = "gui",
+        screen_info: Optional[Dict[str, Any]] = None,
+        reasoning_effort: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Initialize the backend session and return handshake metadata."""
+
+    @abstractmethod
+    def step_frame(
+        self,
+        image: Image.Image,
+        timestamp_s: float,
+        *,
+        force_keyframe: bool = False,
+        on_token: Optional[Callable[[str, str], None]] = None,
+    ) -> BackendTurn:
+        """Ingest one frame and return the resulting model micro-turn."""
+
+    @abstractmethod
+    def verify_action(
+        self,
+        action: ActionStep,
+        action_seq: int,
+        pre_image: Optional[Image.Image],
+        fresh_image: Image.Image,
+        timestamp_s: float,
+        *,
+        user_input_pending: bool = False,
+    ) -> BackendGuardResult:
+        """Run the ``+16.7ms`` Fresh-Frame Guard before OS action execution."""
+
+    @abstractmethod
+    def send_user_input(self, text: str, timestamp_s: float) -> None:
+        """Inject a streaming follow-up user goal or message mid-session."""
+
+    @abstractmethod
+    def report_action_result(
+        self,
+        action_seq: int,
+        timestamp_s: float,
+        dispatched: bool,
+        error: Optional[str] = None,
+    ) -> None:
+        """Report local OS execution result back to the session backend."""
+
+    @abstractmethod
+    def compact(self) -> None:
+        """Trigger immediate 5-section context compaction."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """Cleanly close the backend connection or supervised local server."""
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib RFC 6455 synchronous WebSocket client fallback (zero extra deps)
+# ---------------------------------------------------------------------------
+
+
+class _StdlibSyncWebSocketClient:
+    """Minimal, RFC 6455-compliant synchronous WebSocket client using Python stdlib only."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        timeout_s: float = 30.0,
+    ) -> None:
+        self.url = url
+        self.timeout_s = float(timeout_s)
+        self._sock: Optional[socket.socket] = None
+        self._buf = bytearray()
+        self._closed = False
+        self._handshake(url, headers or {})
+
+    def _handshake(self, url: str, extra_headers: Dict[str, str]) -> None:
+        parsed = urllib.parse.urlparse(url)
+        scheme = (parsed.scheme or "ws").lower()
+        if scheme not in ("ws", "wss"):
+            raise ValueError(f"Unsupported WebSocket scheme in {url!r}; expected ws:// or wss://")
+
+        host = parsed.hostname
+        if not host:
+            raise ValueError(f"Missing hostname in WebSocket URL: {url!r}")
+        port = parsed.port or (443 if scheme == "wss" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        raw_sock = socket.create_connection((host, port), timeout=self.timeout_s)
+        if scheme == "wss":
+            ctx = ssl.create_default_context()
+            sock: socket.socket = ctx.wrap_socket(raw_sock, server_hostname=host)
+        else:
+            sock = raw_sock
+        sock.settimeout(self.timeout_s)
+        self._sock = sock
+
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        host_header = host if parsed.port is None else f"{host}:{port}"
+        req_headers = {
+            "Host": host_header,
+            "Upgrade": "websocket",
+            "Connection": "Upgrade",
+            "Sec-WebSocket-Key": ws_key,
+            "Sec-WebSocket-Version": "13",
+        }
+        req_headers.update(extra_headers)
+        lines = [f"GET {path} HTTP/1.1"] + [f"{k}: {v}" for k, v in req_headers.items()]
+        raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+        sock.sendall(raw_req)
+
+        # Read HTTP response headers while keeping any trailing WebSocket frame bytes in self._buf
+        header_end = -1
+        while header_end == -1:
+            chunk = sock.recv(4096)
+            if not chunk:
+                self.close()
+                raise ConnectionError("WebSocket server closed connection during HTTP handshake.")
+            self._buf.extend(chunk)
+            header_end = self._buf.find(b"\r\n\r\n")
+            if len(self._buf) > 65536 and header_end == -1:
+                self.close()
+                raise ConnectionError("WebSocket handshake HTTP response headers too large.")
+
+        header_bytes = bytes(self._buf[:header_end])
+        del self._buf[: header_end + 4]
+
+        header_lines = header_bytes.decode("iso-8859-1", errors="replace").split("\r\n")
+        status_line = header_lines[0] if header_lines else ""
+        parts = status_line.split(" ", 2)
+        if len(parts) < 2 or parts[1] != "101":
+            self.close()
+            raise ConnectionError(f"WebSocket handshake rejected: {status_line!r}")
+
+        resp_headers: Dict[str, str] = {}
+        for line in header_lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_headers[k.strip().lower()] = v.strip()
+
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        got_accept = resp_headers.get("sec-websocket-accept", "")
+        if got_accept != expected_accept:
+            self.close()
+            raise ConnectionError(
+                f"Invalid Sec-WebSocket-Accept header: got {got_accept!r}, expected {expected_accept!r}"
+            )
+
+    def _read_exact(self, n: int) -> bytes:
+        assert self._sock is not None
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise ConnectionError("WebSocket connection closed unexpectedly.")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        if self._closed or self._sock is None:
+            raise ConnectionError("WebSocket connection is closed.")
+        fin_op = 0x80 | (opcode & 0x0F)
+        length = len(payload)
+        mask_key = os.urandom(4)
+
+        header = bytearray([fin_op])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < (1 << 16):
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask_key)
+
+        masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def send(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv(self) -> str:
+        """Receive one complete text message (handling fragmentation and ping/pong)."""
+        fragments: List[bytes] = []
+        message_opcode: Optional[int] = None
+
+        while True:
+            b1, b2 = self._read_exact(2)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+
+            mask_key = self._read_exact(4) if masked else b""
+            payload = self._read_exact(length) if length > 0 else b""
+            if masked:
+                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+
+            if opcode == 0x9:  # PING -> reply PONG
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:  # PONG
+                continue
+            if opcode == 0x8:  # CLOSE
+                try:
+                    self._send_frame(0x8, payload[:2])
+                except Exception:
+                    pass
+                self.close()
+                raise ConnectionError("WebSocket server closed the connection.")
+
+            if opcode in (0x1, 0x2):
+                message_opcode = opcode
+                fragments = [payload]
+            elif opcode == 0x0:
+                fragments.append(payload)
+            else:
+                continue
+
+            if fin and message_opcode is not None:
+                data = b"".join(fragments)
+                return data.decode("utf-8", errors="replace")
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._sock is not None:
+            try:
+                self._send_frame(0x8, struct.pack("!H", 1000))
+            except Exception:
+                pass
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+            self._sock = None
+
+
+class WebSocketBackend(MacAgentBackend):
+    """Remote GPU streaming backend over the shared SkyDuplex WebSocket wire protocol.
+
+    Prefers ``websockets.sync.client`` when installed and falls back automatically
+    to :class:`_StdlibSyncWebSocketClient` (pure Python stdlib RFC 6455).
+    """
+
+    def __init__(
+        self,
+        url: str = "ws://127.0.0.1:8765/ws",
+        *,
+        api_key: Optional[str] = None,
+        target_size: Tuple[int, int] = DEFAULT_TARGET_SIZE,
+        jpeg_quality: int = 80,
+        temperature: float = 0.0,
+        timeout_s: float = 30.0,
+        prefer_stdlib_ws: bool = False,
+    ) -> None:
+        self.url = url
+        self.api_key = api_key
+        self.target_size = validate_target_size(target_size)
+        self.grid_hw: Tuple[int, int] = (self.target_size[1] // 32, self.target_size[0] // 32)
+        self.jpeg_quality = int(jpeg_quality)
+        self.temperature = float(temperature)
+        self.timeout_s = float(timeout_s)
+        self.prefer_stdlib_ws = bool(prefer_stdlib_ws)
+
+        self._ws: Optional[Any] = None
+        self._seq: int = 0
+        self.session_info: Dict[str, Any] = {}
+        self.last_status: Dict[str, Any] = {}
+
+    def _open_socket(self) -> Any:
+        headers: Dict[str, str] = {}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        if not self.prefer_stdlib_ws:
+            try:
+                from websockets.sync.client import connect as ws_connect  # type: ignore[import-not-found]
+
+                return ws_connect(
+                    self.url,
+                    additional_headers=headers or None,
+                    open_timeout=self.timeout_s,
+                    close_timeout=5.0,
+                    max_size=16 * 1024 * 1024,
+                )
+            except ImportError:
+                pass
+
+        return _StdlibSyncWebSocketClient(
+            self.url,
+            headers=headers,
+            timeout_s=self.timeout_s,
+        )
+
+    def _send_json(self, payload: Dict[str, Any]) -> None:
+        if self._ws is None:
+            raise RuntimeError("WebSocketBackend is not connected; call connect() first.")
+        self._ws.send(json.dumps(payload, ensure_ascii=False))
+
+    def _recv_json(self) -> Dict[str, Any]:
+        if self._ws is None:
+            raise RuntimeError("WebSocketBackend is not connected; call connect() first.")
+        raw = self._ws.recv()
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        msg = json.loads(raw)
+        if not isinstance(msg, dict):
+            raise ValueError(f"Expected JSON object from WebSocket server, got {type(msg).__name__}")
+        return msg
+
+    def connect(
+        self,
+        goal: Optional[str],
+        mode: str = "gui",
+        screen_info: Optional[Dict[str, Any]] = None,
+        reasoning_effort: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        self.close()
+        self._seq = 0
+        self._ws = self._open_socket()
+
+        if reasoning_effort is not None:
+            reasoning_effort = normalize_reasoning_effort(reasoning_effort)
+
+        grid_hw = [self.grid_hw[0], self.grid_hw[1]]
+        self._send_json(
+            {
+                "type": "session_start",
+                "goal": goal,
+                "mode": mode,
+                "grid_hw": grid_hw,
+                "reasoning_effort": reasoning_effort,
+                "temperature": self.temperature,
+                "screen_info": screen_info or {},
+            }
+        )
+
+        while True:
+            msg = self._recv_json()
+            mtype = msg.get("type")
+            if mtype == "session_ready":
+                self.session_info = msg
+                rec_size = msg.get("recommended_size")
+                if isinstance(rec_size, (list, tuple)) and len(rec_size) == 2:
+                    try:
+                        self.target_size = validate_target_size((int(rec_size[0]), int(rec_size[1])))
+                        self.grid_hw = (self.target_size[1] // 32, self.target_size[0] // 32)
+                    except ValueError:
+                        pass
+                elif isinstance(msg.get("grid_hw"), (list, tuple)) and len(msg["grid_hw"]) == 2:
+                    gh, gw = int(msg["grid_hw"][0]), int(msg["grid_hw"][1])
+                    if gh > 0 and gw > 0 and gw % 4 == 0:
+                        self.grid_hw = (gh, gw)
+                        self.target_size = (gw * 32, gh * 32)
+                return msg
+            if mtype == "error":
+                raise RuntimeError(
+                    f"Server rejected session_start [{msg.get('code')}]: {msg.get('message')}"
+                )
+            if mtype == "status":
+                self.last_status = msg
+
+    def step_frame(
+        self,
+        image: Image.Image,
+        timestamp_s: float,
+        *,
+        force_keyframe: bool = False,
+        on_token: Optional[Callable[[str, str], None]] = None,
+        is_gop_keyframe: bool = False,
+    ) -> BackendTurn:
+        self._seq += 1
+        seq = self._seq
+        data_b64 = encode_frame_jpeg_b64(
+            image,
+            target_size=self.target_size,
+            quality=self.jpeg_quality,
+        )
+        self._send_json(
+            {
+                "type": "frame",
+                "seq": seq,
+                "timestamp_s": float(timestamp_s),
+                "data_b64": data_b64,
+                "format": "jpeg",
+                "force_keyframe": bool(force_keyframe),
+                "is_gop_keyframe": bool(is_gop_keyframe),
+            }
+        )
+
+        while True:
+            msg = self._recv_json()
+            mtype = msg.get("type")
+            if mtype == "token":
+                if on_token is not None:
+                    on_token(str(msg.get("piece", "")), str(msg.get("mode", "text")))
+                continue
+            if mtype == "status":
+                self.last_status = msg
+                continue
+            if mtype == "pong":
+                continue
+            if mtype == "error":
+                raise RuntimeError(
+                    f"Server error during frame seq={seq} [{msg.get('code')}]: {msg.get('message')}"
+                )
+            if mtype == "turn":
+                action_obj: Optional[ActionStep] = None
+                raw_action = msg.get("action")
+                if isinstance(raw_action, dict):
+                    action_obj = ActionStep.from_dict(raw_action)
+                elif msg.get("action_text"):
+                    try:
+                        action_obj = parse_action_text(
+                            str(msg["action_text"]),
+                            width=self.target_size[0],
+                            height=self.target_size[1],
+                        )
+                    except ValueError:
+                        action_obj = None
+
+                action_seq_raw = msg.get("action_seq")
+                action_seq = int(action_seq_raw) if action_seq_raw is not None else (
+                    seq if action_obj is not None else None
+                )
+                return BackendTurn(
+                    timestamp_s=float(msg.get("timestamp_s", timestamp_s)),
+                    mode=str(msg.get("mode", "wait")),
+                    stop_reason=str(msg.get("stop_reason", "")),
+                    think=str(msg.get("think", "")),
+                    text=str(msg.get("text", "")),
+                    raw_text=str(msg.get("raw_text", "")),
+                    action=action_obj,
+                    action_text=msg.get("action_text"),
+                    action_seq=action_seq,
+                    needs_fresh_frame=bool(msg.get("needs_fresh_frame", action_obj is not None)),
+                    compacted=bool(msg.get("compacted", False)),
+                    vis_tokens_fed=int(msg.get("vis_tokens_fed", 0)),
+                    vis_tokens_dense=int(msg.get("vis_tokens_dense", self.grid_hw[0] * self.grid_hw[1])),
+                    kv_len=int(msg.get("kv_len", 0)),
+                    decode_ms=float(msg.get("decode_ms", 0.0)),
+                    next_wait_sec=float(msg.get("next_wait_sec", 0.25)),
+                    compaction_ms=float(msg.get("compaction_ms", 0.0)),
+                )
+
+    def verify_action(
+        self,
+        action: ActionStep,
+        action_seq: int,
+        pre_image: Optional[Image.Image],
+        fresh_image: Image.Image,
+        timestamp_s: float,
+        *,
+        user_input_pending: bool = False,
+    ) -> BackendGuardResult:
+        del action, pre_image  # Server holds authoritative pre-action ViT/pixel reference
+        data_b64 = encode_frame_jpeg_b64(
+            fresh_image,
+            target_size=self.target_size,
+            quality=self.jpeg_quality,
+        )
+        self._send_json(
+            {
+                "type": "fresh_frame",
+                "action_seq": int(action_seq),
+                "timestamp_s": float(timestamp_s),
+                "data_b64": data_b64,
+                "format": "jpeg",
+                "user_input_pending": bool(user_input_pending),
+            }
+        )
+
+        while True:
+            msg = self._recv_json()
+            mtype = msg.get("type")
+            if mtype == "guard_decision":
+                return BackendGuardResult(
+                    ack_id=int(msg.get("ack_id", action_seq)),
+                    status=str(msg.get("status", AckStatus.DISPATCHED.value)),
+                    dispatched=bool(msg.get("dispatched", False)),
+                    max_target_cos_dist=float(msg.get("max_target_cos_dist", 0.0)),
+                )
+            if mtype == "status":
+                self.last_status = msg
+                continue
+            if mtype == "error":
+                raise RuntimeError(
+                    f"Server guard error [{msg.get('code')}]: {msg.get('message')}"
+                )
+
+    def send_user_input(self, text: str, timestamp_s: float) -> None:
+        self._send_json(
+            {
+                "type": "user_input",
+                "timestamp_s": float(timestamp_s),
+                "text": str(text),
+            }
+        )
+
+    def report_action_result(
+        self,
+        action_seq: int,
+        timestamp_s: float,
+        dispatched: bool,
+        error: Optional[str] = None,
+    ) -> None:
+        self._send_json(
+            {
+                "type": "action_result",
+                "action_seq": int(action_seq),
+                "timestamp_s": float(timestamp_s),
+                "dispatched": bool(dispatched),
+                "error": error,
+            }
+        )
+
+    def send_control(self, cmd: Literal["pause", "resume", "stop", "reset", "compact"]) -> None:
+        self._send_json({"type": "control", "cmd": cmd})
+
+    def ping(self) -> float:
+        t0 = time.monotonic()
+        self._send_json({"type": "ping", "t": t0})
+        while True:
+            msg = self._recv_json()
+            if msg.get("type") == "pong":
+                return time.monotonic() - t0
+            if msg.get("type") == "status":
+                self.last_status = msg
+
+    def compact(self) -> None:
+        self.send_control("compact")
+
+    def close(self) -> None:
+        if self._ws is not None:
+            try:
+                self._send_json({"type": "control", "cmd": "stop"})
+            except Exception:
+                pass
+            try:
+                self._ws.close()
+            except Exception:
+                pass
+            self._ws = None
+
+
+# ---------------------------------------------------------------------------
+# HTTP JSON helper (prefers httpx, falls back cleanly to stdlib urllib)
+# ---------------------------------------------------------------------------
+
+
+def _http_request_json(
+    method: str,
+    url: str,
+    payload: Optional[Dict[str, Any]] = None,
+    *,
+    timeout_s: float = 60.0,
+) -> Tuple[int, Dict[str, Any]]:
+    """Send an HTTP GET/POST JSON request using ``httpx`` if installed, else ``urllib.request``."""
+    try:
+        import httpx  # type: ignore[import-not-found]
+    except ImportError:
+        httpx = None
+
+    if httpx is not None:
+        with httpx.Client(timeout=timeout_s) as client:
+            if method.upper() == "GET":
+                resp = client.get(url)
+            else:
+                resp = client.post(url, json=payload)
+            try:
+                body = resp.json() if resp.content else {}
+            except Exception:
+                body = {"raw": resp.text}
+            if not isinstance(body, dict):
+                body = {"data": body}
+            return resp.status_code, body
+
+    data_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if payload is not None else {}
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            status_code = int(resp.status)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        status_code = int(exc.code)
+    try:
+        body = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        body = {"raw": raw}
+    if not isinstance(body, dict):
+        body = {"data": body}
+    return status_code, body
+
+
+def _pick_free_port(host: str = "127.0.0.1") -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
+
+
+# ---------------------------------------------------------------------------
+# Local GGUF Backend (llama-server default + optional Ollama provider)
+# ---------------------------------------------------------------------------
+
+
+class LocalGGUFBackend(MacAgentBackend):
+    """Local Apple Silicon Metal GGUF inference backend (``llama-server`` default, or ``ollama``).
+
+    Features:
+    - Connects to an external ``llama_url`` OR auto-launches & supervises ``llama-server``
+      with ``-m <gguf> --mmproj <mmproj> --ctx-size <ctx> -ngl <ngl> --flash-attn on``.
+    - Calls ``/completion`` with ``slot_id=0`` and ``cache_prompt=True`` (or ``/v1/chat/completions``
+      when ``api_mode="openai"``, or Ollama ``/api/generate`` when ``provider="ollama"``).
+    - Uses :class:`GridPixelGate` to skip unchanged frames (pure ``<t.t seconds>`` text
+      heartbeat with zero ``image_data`` -> maximum KV reuse).
+    - Runs local pixel ``+16.7ms`` Fresh-Frame Guard over the target ``3x3`` grid neighborhood.
+    - Maintains verbatim ``goal_stack``, ``[Action Receipt Ledger]``, and proactive 5-section
+      compaction when estimated tokens >= ``75%`` of ``ctx_size`` or ``stale_keyframes >= max_stale_keyframes``.
+    """
+
+    def __init__(
+        self,
+        *,
+        llama_url: Optional[str] = None,
+        gguf_path: Optional[str] = None,
+        mmproj_path: Optional[str] = None,
+        provider: Literal["llama_cpp", "ollama"] = "llama_cpp",
+        ollama_model: str = "skyduplex",
+        api_mode: Literal["completion", "openai"] = "completion",
+        llama_server_bin: str = "llama-server",
+        host: str = "127.0.0.1",
+        port: int = 8080,
+        ctx_size: int = 16384,
+        n_gpu_layers: int = -1,
+        target_size: Tuple[int, int] = DEFAULT_TARGET_SIZE,
+        jpeg_quality: int = 80,
+        temperature: float = 0.0,
+        max_tokens: int = 128,
+        soft_watermark_ratio: float = 0.75,
+        max_stale_keyframes: int = 3,
+        max_ledger_entries: int = 32,
+        tau_target_changed: float = 0.06,
+        tau_cell_l1: float = 0.03,
+        tau_cell_cos: float = 0.015,
+        keyframe_dirty_ratio: float = 0.40,
+        coord_config: CoordConfig = CoordConfig(),
+        startup_timeout_s: float = 120.0,
+        request_timeout_s: float = 60.0,
+        keep_alive: str = "10m",
+        system_prompt: Optional[str] = None,
+        model_family: ModelFamily = "qwen3_5",
+    ) -> None:
+        if provider not in ("llama_cpp", "ollama"):
+            raise ValueError(f"Unsupported provider {provider!r}; expected 'llama_cpp' or 'ollama'")
+        if api_mode not in ("completion", "openai"):
+            raise ValueError(f"Unsupported api_mode {api_mode!r}; expected 'completion' or 'openai'")
+
+        self.provider: Literal["llama_cpp", "ollama"] = provider
+        self.ollama_model = ollama_model
+        self.api_mode: Literal["completion", "openai"] = api_mode
+        self.llama_server_bin = llama_server_bin
+        self.gguf_path = gguf_path
+        self.mmproj_path = mmproj_path
+        self.host = host
+        self.port = int(port)
+        self.ctx_size = int(ctx_size)
+        self.n_gpu_layers = int(n_gpu_layers)
+        self.target_size = validate_target_size(target_size)
+        self.grid_hw: Tuple[int, int] = (self.target_size[1] // 32, self.target_size[0] // 32)
+        self.jpeg_quality = int(jpeg_quality)
+        self.temperature = float(temperature)
+        self.max_tokens = int(max_tokens)
+        self.soft_watermark_ratio = float(soft_watermark_ratio)
+        self.max_stale_keyframes = int(max_stale_keyframes)
+        self.max_ledger_entries = int(max_ledger_entries)
+        self.tau_target_changed = float(tau_target_changed)
+        self.coord_config = coord_config
+        self.startup_timeout_s = float(startup_timeout_s)
+        self.request_timeout_s = float(request_timeout_s)
+        self.keep_alive = str(keep_alive)
+        self._custom_system_prompt = system_prompt
+        self.model_family: ModelFamily = model_family
+
+        if llama_url is not None:
+            self.base_url = llama_url.rstrip("/")
+        elif provider == "ollama":
+            self.base_url = "http://127.0.0.1:11434"
+        else:
+            self.base_url = f"http://{self.host}:{self.port}"
+        self._explicit_url = llama_url is not None
+
+        self.gate = GridPixelGate(
+            grid_hw=self.grid_hw,
+            tau_cell_l1=tau_cell_l1,
+            tau_cell_cos=tau_cell_cos,
+            keyframe_dirty_ratio=keyframe_dirty_ratio,
+            tau_target_changed=tau_target_changed,
+        )
+
+        # Managed subprocess state
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+
+        # Stateful session fields
+        self.mode: str = "gui"
+        self.system_prompt: str = system_prompt or GUI_SYSTEM_PROMPT
+        self.reasoning_effort: Optional[ReasoningEffort] = None
+        self.goal_stack: List[str] = []
+        self.action_ledger: List[_LedgerEntry] = []
+        self._progress_note: str = "Session started."
+        self._prompt_history: str = ""
+        self._multimodal_data: List[str] = []
+        self._media_marker: str = "<__media__>"
+        self._openai_messages: List[Dict[str, Any]] = []
+        self._next_img_id: int = 1
+        self._next_action_seq: int = 1
+        self._next_ack_id: int = 1
+        self._estimated_tokens: int = 0
+        self._stale_keyframes: int = 0
+        self._keyframes_since_compact: int = 0
+        self.compaction_count: int = 0
+        self._backoff_idx: int = 0
+        self._last_image: Optional[Image.Image] = None
+        self._last_timestamp_s: float = 0.0
+        self._pending_compaction_image: Optional[Image.Image] = None
+
+    def build_llama_server_command(self) -> List[str]:
+        """Build the Apple Silicon Metal ``llama-server`` launch command."""
+        if not self.gguf_path:
+            raise ValueError("gguf_path must be set to launch a managed llama-server subprocess.")
+        cmd = [
+            self.llama_server_bin,
+            "-m",
+            str(self.gguf_path),
+        ]
+        if self.mmproj_path:
+            cmd.extend(["--mmproj", str(self.mmproj_path)])
+        cmd.extend(
+            [
+                "--ctx-size",
+                str(self.ctx_size),
+                "-ngl",
+                str(self.n_gpu_layers),
+                "--flash-attn",
+                "on",
+                "--special",
+                "--host",
+                self.host,
+                "--port",
+                str(self.port),
+            ]
+        )
+        return cmd
+
+    def _wait_until_healthy(self) -> None:
+        health_url = (
+            f"{self.base_url}/api/tags"
+            if self.provider == "ollama"
+            else f"{self.base_url}/health"
+        )
+        deadline = time.monotonic() + self.startup_timeout_s
+        last_err: str = ""
+        while time.monotonic() < deadline:
+            if self._proc is not None:
+                ret = self._proc.poll()
+                if ret is not None:
+                    stderr_txt = ""
+                    if self._proc.stderr is not None:
+                        try:
+                            stderr_txt = self._proc.stderr.read().decode("utf-8", errors="replace")[-1000:]
+                        except Exception:
+                            pass
+                    raise RuntimeError(
+                        f"Managed llama-server exited early with code {ret}: {stderr_txt}"
+                    )
+            try:
+                status_code, body = _http_request_json("GET", health_url, timeout_s=2.0)
+                if status_code == 200:
+                    st = str(body.get("status", "ok")).lower()
+                    if st not in ("loading", "loading model"):
+                        return
+                last_err = f"HTTP {status_code}: {body}"
+            except Exception as exc:
+                last_err = str(exc)
+            time.sleep(0.25)
+        raise TimeoutError(
+            f"Timed out waiting for {self.provider} server at {health_url} ({last_err})"
+        )
+
+    def _maybe_launch_server(self) -> None:
+        if self.provider != "llama_cpp" or self._explicit_url or not self.gguf_path:
+            return
+        if self.port == 0:
+            self.port = _pick_free_port(self.host)
+        self.base_url = f"http://{self.host}:{self.port}"
+
+        bin_resolved = shutil.which(self.llama_server_bin) or self.llama_server_bin
+        if not os.path.isfile(bin_resolved) and shutil.which(bin_resolved) is None:
+            raise FileNotFoundError(
+                f"llama-server executable not found ({self.llama_server_bin!r}). "
+                "Install llama.cpp (e.g. 'brew install llama.cpp') or pass --llama-url."
+            )
+        cmd = self.build_llama_server_command()
+        cmd[0] = bin_resolved
+        self._proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+    @property
+    def _soft_watermark_tokens(self) -> int:
+        return int(self.ctx_size * self.soft_watermark_ratio)
+
+    def _reset_backoff(self) -> None:
+        self._backoff_idx = 0
+
+    def _advance_backoff(self) -> float:
+        delay = BACKOFF_SCHEDULE_SEC[self._backoff_idx]
+        if self._backoff_idx < len(BACKOFF_SCHEDULE_SEC) - 1:
+            self._backoff_idx += 1
+        return delay
+
+    def _estimate_text_tokens(self, text: str) -> int:
+        return max(1, (len(text) + 3) // 4) if text else 0
+
+    def _build_initial_prompt(self) -> str:
+        prefix = build_streaming_system_prefix(
+            self.system_prompt,
+            reasoning_effort=self.reasoning_effort,
+            model_family=self.model_family,
+        )
+        if self.goal_stack:
+            ts0 = format_timestamp(0.0)
+            for g in self.goal_stack:
+                prefix += f"{ts0}{g}\n"
+        return prefix
+
+    def _build_5_section_prefix(self, timestamp_s: float, *, include_media_marker: bool) -> str:
+        """Build deterministic 5-section compacted prefix matching ``SyncCompactor``."""
+        sec1 = build_streaming_system_prefix(
+            self.system_prompt,
+            reasoning_effort=self.reasoning_effort,
+            model_family=self.model_family,
+        )
+        goals_body = "\n".join(f"- {g}" for g in self.goal_stack) if self.goal_stack else "- (none)"
+        sec2 = f"[Goal Stack (verbatim)]\n{goals_body}\n"
+
+        recent = self.action_ledger[-self.max_ledger_entries :]
+        ledger_body = "\n".join(e.format_line() for e in recent) if recent else "(no prior actions)"
+        sec3 = f"[Action Receipt Ledger]\n{ledger_body}\n"
+
+        note_clean = self._progress_note.strip()
+        if note_clean.startswith(NOTE_START):
+            note_clean = note_clean[len(NOTE_START) :]
+        if note_clean.endswith(NOTE_END):
+            note_clean = note_clean[: -len(NOTE_END)]
+        sec4 = f"{NOTE_START}{note_clean.strip()}{NOTE_END}\n"
+
+        ts_str = format_timestamp(timestamp_s)
+        if include_media_marker:
+            sec5 = f"{ts_str}{self._media_marker}"
+        else:
+            sec5 = f"{ts_str}"
+        return sec1 + sec2 + sec3 + sec4 + sec5
+
+    def _perform_compaction(
+        self,
+        anchor_image: Optional[Image.Image],
+        timestamp_s: float,
+    ) -> Tuple[Optional[str], Optional[int]]:
+        """Rebuild the 5-section prefix around ``anchor_image`` and sync ``GridPixelGate``."""
+        self.compaction_count += 1
+        self._stale_keyframes = 0
+        self._keyframes_since_compact = 1 if anchor_image is not None else 0
+
+        b64_jpeg: Optional[str] = None
+        img_id: Optional[int] = None
+        use_media_marker = False
+        self._multimodal_data = []
+        if anchor_image is not None:
+            self.gate.update(anchor_image, force_keyframe=True)
+            b64_jpeg = encode_frame_jpeg_b64(
+                anchor_image,
+                target_size=self.target_size,
+                quality=self.jpeg_quality,
+            )
+            if self.provider == "llama_cpp" and self.api_mode == "completion":
+                img_id = self._next_img_id
+                self._next_img_id += 1
+                self._multimodal_data = [b64_jpeg]
+                use_media_marker = True
+
+        prefix = self._build_5_section_prefix(timestamp_s, include_media_marker=use_media_marker)
+        self._prompt_history = prefix
+        self._openai_messages = [{"role": "system", "content": prefix}]
+
+        dense_vis = self.grid_hw[0] * self.grid_hw[1]
+        self._estimated_tokens = self._estimate_text_tokens(prefix) + (dense_vis if b64_jpeg else 0)
+        return b64_jpeg, img_id
+
+    def connect(
+        self,
+        goal: Optional[str],
+        mode: str = "gui",
+        screen_info: Optional[Dict[str, Any]] = None,
+        reasoning_effort: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        del screen_info
+        self.mode = mode
+        self.system_prompt = (
+            self._custom_system_prompt
+            if self._custom_system_prompt is not None
+            else (VIDEO_SYSTEM_PROMPT if mode == "video" else GUI_SYSTEM_PROMPT)
+        )
+        self.reasoning_effort = validate_effort_for_model_family(
+            reasoning_effort, self.model_family
+        )
+
+        self.gate.reset()
+        self.goal_stack = [goal] if goal else []
+        self.action_ledger.clear()
+        self._progress_note = "Session started."
+        self._next_img_id = 1
+        self._next_action_seq = 1
+        self._next_ack_id = 1
+        self._stale_keyframes = 0
+        self._keyframes_since_compact = 0
+        self.compaction_count = 0
+        self._backoff_idx = 0
+        self._last_image = None
+        self._last_timestamp_s = 0.0
+
+        self._prompt_history = self._build_initial_prompt()
+        self._multimodal_data = []
+        self._openai_messages = [{"role": "system", "content": self._prompt_history}]
+        self._estimated_tokens = self._estimate_text_tokens(self._prompt_history)
+
+        self._maybe_launch_server()
+        self._wait_until_healthy()
+        self._media_marker = self._discover_media_marker()
+
+        return {
+            "provider": self.provider,
+            "api_mode": self.api_mode,
+            "base_url": self.base_url,
+            "grid_hw": list(self.grid_hw),
+            "recommended_size": list(self.target_size),
+            "ctx_size": self.ctx_size,
+            "media_marker": self._media_marker,
+        }
+
+    def _discover_media_marker(self) -> str:
+        """Query llama-server ``GET /props`` for its active ``mtmd`` ``media_marker`` (fallback: ``<__media__>``)."""
+        if self.provider != "llama_cpp":
+            return "<__media__>"
+        try:
+            status_code, body = _http_request_json("GET", f"{self.base_url}/props", None, timeout_s=5.0)
+            if status_code == 200 and isinstance(body, dict):
+                marker = body.get("media_marker")
+                if isinstance(marker, str) and marker.strip():
+                    return marker
+        except Exception:
+            pass
+        return "<__media__>"
+
+    def _infer_llama_completion(
+        self,
+        prompt: str,
+        *,
+        b64_jpeg: Optional[str],
+        img_id: Optional[int],
+    ) -> Tuple[str, str, int, float]:
+        del b64_jpeg, img_id
+        prompt_field: Any = (
+            {
+                "prompt_string": prompt,
+                "multimodal_data": list(self._multimodal_data),
+            }
+            if self._multimodal_data
+            else prompt
+        )
+        payload: Dict[str, Any] = {
+            "prompt": prompt_field,
+            "id_slot": 0,
+            "cache_prompt": True,
+            "n_predict": self.max_tokens,
+            "temperature": self.temperature,
+            "stop": list(SKYDUPLEX_STOP_SEQUENCES),
+        }
+
+        t0 = time.perf_counter()
+        status_code, body = _http_request_json(
+            "POST",
+            f"{self.base_url}/completion",
+            payload,
+            timeout_s=self.request_timeout_s,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if status_code != 200:
+            raise RuntimeError(f"llama-server /completion failed ({status_code}): {body}")
+
+        content = str(body.get("content", ""))
+        stopping_word = str(body.get("stopping_word", "") or "")
+        tokens_eval = int(body.get("tokens_evaluated", 0) or 0)
+        tokens_pred = int(body.get("tokens_predicted", 0) or 0)
+        kv_len = tokens_eval + tokens_pred if (tokens_eval or tokens_pred) else self._estimated_tokens
+        timings = body.get("timings") if isinstance(body.get("timings"), dict) else {}
+        decode_ms = float(timings.get("predicted_ms", elapsed_ms))
+        return content, stopping_word, kv_len, decode_ms
+
+    def _infer_openai_chat(
+        self,
+        timestamp_s: float,
+        *,
+        b64_jpeg: Optional[str],
+    ) -> Tuple[str, str, int, float]:
+        ts_str = format_timestamp(timestamp_s)
+        if b64_jpeg is not None:
+            self._openai_messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": ts_str},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{b64_jpeg}"},
+                        },
+                    ],
+                }
+            )
+        else:
+            self._openai_messages.append({"role": "user", "content": ts_str})
+
+        payload: Dict[str, Any] = {
+            "model": self.ollama_model if self.provider == "ollama" else "skyduplex",
+            "messages": self._openai_messages,
+            "max_tokens": self.max_tokens,
+            "temperature": self.temperature,
+            "stop": list(SKYDUPLEX_STOP_SEQUENCES),
+            "cache_prompt": True,
+            "id_slot": 0,
+        }
+        t0 = time.perf_counter()
+        status_code, body = _http_request_json(
+            "POST",
+            f"{self.base_url}/v1/chat/completions",
+            payload,
+            timeout_s=self.request_timeout_s,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if status_code != 200:
+            raise RuntimeError(f"/v1/chat/completions failed ({status_code}): {body}")
+
+        choices = body.get("choices") or [{}]
+        first = choices[0] if isinstance(choices[0], dict) else {}
+        msg = first.get("message") if isinstance(first.get("message"), dict) else {}
+        content = str(msg.get("content", ""))
+        stopping_word = str(first.get("stopping_word") or body.get("stopping_word") or "")
+        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        kv_len = int(usage.get("total_tokens", 0) or self._estimated_tokens)
+        return content, stopping_word, kv_len, elapsed_ms
+
+    def _infer_ollama_generate(
+        self,
+        prompt: str,
+        *,
+        b64_jpeg: Optional[str],
+    ) -> Tuple[str, str, int, float]:
+        payload: Dict[str, Any] = {
+            "model": self.ollama_model,
+            "prompt": prompt,
+            "raw": True,
+            "stream": False,
+            "keep_alive": self.keep_alive,
+            "options": {
+                "num_ctx": self.ctx_size,
+                "num_predict": self.max_tokens,
+                "temperature": self.temperature,
+                "stop": list(SKYDUPLEX_STOP_SEQUENCES),
+            },
+        }
+        if b64_jpeg is not None:
+            payload["images"] = [b64_jpeg]
+
+        t0 = time.perf_counter()
+        status_code, body = _http_request_json(
+            "POST",
+            f"{self.base_url}/api/generate",
+            payload,
+            timeout_s=self.request_timeout_s,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if status_code != 200:
+            raise RuntimeError(f"Ollama /api/generate failed ({status_code}): {body}")
+
+        content = str(body.get("response", ""))
+        stopping_word = str(body.get("stopping_word", "") or "")
+        # Ollama strips matched stop sequences without returning stopping_word; restore closing tag if open
+        if not stopping_word and body.get("done_reason") == "stop":
+            if ACT_START in content and ACT_END not in content:
+                stopping_word = ACT_END
+            elif SAY_START in content and SAY_END not in content:
+                stopping_word = SAY_END
+            elif NOTE_START in content and NOTE_END not in content:
+                stopping_word = NOTE_END
+            elif not content.strip():
+                stopping_word = WAIT_TOKEN
+
+        p_eval = int(body.get("prompt_eval_count", 0) or 0)
+        e_cnt = int(body.get("eval_count", 0) or 0)
+        kv_len = (p_eval + e_cnt) if (p_eval or e_cnt) else self._estimated_tokens
+        eval_ns = body.get("eval_duration")
+        decode_ms = (float(eval_ns) / 1e6) if eval_ns else elapsed_ms
+        return content, stopping_word, kv_len, decode_ms
+
+    def step_frame(
+        self,
+        image: Image.Image,
+        timestamp_s: float,
+        *,
+        force_keyframe: bool = False,
+        on_token: Optional[Callable[[str, str], None]] = None,
+    ) -> BackendTurn:
+        resized = resize_to_grid(image, target_size=self.target_size)
+        self._last_image = resized
+        self._last_timestamp_s = float(timestamp_s)
+
+        dense_vis = self.grid_hw[0] * self.grid_hw[1]
+        compacted = False
+        compaction_ms = 0.0
+        b64_jpeg: Optional[str] = None
+        img_id: Optional[int] = None
+        vis_tokens_fed = 0
+
+        # Check proactive 5-section compaction triggers BEFORE ingesting frame
+        should_compact = (
+            self._estimated_tokens >= self._soft_watermark_tokens
+            or (self.max_stale_keyframes > 0 and self._stale_keyframes >= self.max_stale_keyframes)
+        )
+
+        if should_compact:
+            t_comp = time.perf_counter()
+            b64_jpeg, img_id = self._perform_compaction(resized, timestamp_s)
+            compaction_ms = (time.perf_counter() - t_comp) * 1000.0
+            compacted = True
+            vis_tokens_fed = dense_vis
+            self._reset_backoff()
+        else:
+            gate_res = self.gate.update(resized, force_keyframe=force_keyframe)
+            ts_str = format_timestamp(timestamp_s)
+            if gate_res.is_clean:
+                # Pure text heartbeat: ZERO new media markers -> 100% KV prefix reuse!
+                self._prompt_history += f"{ts_str}"
+                self._estimated_tokens += self._estimate_text_tokens(ts_str) + 1
+                vis_tokens_fed = 0
+            else:
+                b64_jpeg = encode_frame_jpeg_b64(
+                    resized,
+                    target_size=self.target_size,
+                    quality=self.jpeg_quality,
+                )
+                if self.provider == "llama_cpp" and self.api_mode == "completion":
+                    img_id = self._next_img_id
+                    self._next_img_id += 1
+                    self._multimodal_data.append(b64_jpeg)
+                    self._prompt_history += f"{ts_str}{self._media_marker}"
+                else:
+                    self._prompt_history += f"{ts_str}"
+                vis_tokens_fed = dense_vis
+                self._estimated_tokens += self._estimate_text_tokens(ts_str) + dense_vis
+                self._reset_backoff()
+                if gate_res.is_keyframe:
+                    if self._keyframes_since_compact >= 1:
+                        self._stale_keyframes += 1
+                    self._keyframes_since_compact += 1
+
+        # Invoke local GGUF / Ollama server
+        if self.provider == "ollama":
+            content, stopping_word, kv_len, decode_ms = self._infer_ollama_generate(
+                self._prompt_history,
+                b64_jpeg=b64_jpeg,
+            )
+        elif self.api_mode == "openai":
+            content, stopping_word, kv_len, decode_ms = self._infer_openai_chat(
+                timestamp_s,
+                b64_jpeg=b64_jpeg,
+            )
+        else:
+            content, stopping_word, kv_len, decode_ms = self._infer_llama_completion(
+                self._prompt_history,
+                b64_jpeg=b64_jpeg,
+                img_id=img_id,
+            )
+
+        raw_text = content + stopping_word if (stopping_word and not content.endswith(stopping_word)) else content
+        mode, stop_reason, think, text, action, action_text, note_text = _parse_model_turn(
+            content,
+            stopping_word=stopping_word,
+            width=self.target_size[0],
+            height=self.target_size[1],
+            coord_config=self.coord_config,
+        )
+
+        # Anti-deadlock dual-silence rule: override <|sleep|> -> 30s <|wait|> when goals remain
+        if mode == "wait":
+            next_wait_sec = self._advance_backoff()
+        elif mode == "sleep":
+            if self.goal_stack:
+                mode = "wait"
+                self._backoff_idx = len(BACKOFF_SCHEDULE_SEC) - 1
+                next_wait_sec = BACKOFF_SCHEDULE_SEC[-1]
+            else:
+                self._backoff_idx = 0
+                next_wait_sec = 0.0
+        else:
+            self._reset_backoff()
+            next_wait_sec = BACKOFF_SCHEDULE_SEC[0]
+
+        if note_text:
+            self._progress_note = note_text
+
+        # Keep prompt history continuous for KV prefix reuse
+        if raw_text:
+            self._prompt_history += raw_text
+            if self.api_mode == "openai":
+                self._openai_messages.append({"role": "assistant", "content": raw_text})
+        self._estimated_tokens = max(
+            kv_len,
+            self._estimated_tokens + self._estimate_text_tokens(raw_text),
+        )
+
+        if on_token is not None and raw_text:
+            on_token(raw_text, mode)
+
+        action_seq: Optional[int] = None
+        if action is not None:
+            action_seq = self._next_action_seq
+            self._next_action_seq += 1
+
+        return BackendTurn(
+            timestamp_s=float(timestamp_s),
+            mode=mode,
+            stop_reason=stop_reason,
+            think=think,
+            text=text,
+            raw_text=raw_text,
+            action=action,
+            action_text=action_text,
+            action_seq=action_seq,
+            needs_fresh_frame=(action is not None),
+            compacted=compacted,
+            vis_tokens_fed=vis_tokens_fed,
+            vis_tokens_dense=dense_vis,
+            kv_len=int(self._estimated_tokens),
+            decode_ms=float(decode_ms),
+            next_wait_sec=float(next_wait_sec),
+            compaction_ms=float(compaction_ms),
+        )
+
+    def verify_action(
+        self,
+        action: ActionStep,
+        action_seq: int,
+        pre_image: Optional[Image.Image],
+        fresh_image: Image.Image,
+        timestamp_s: float,
+        *,
+        user_input_pending: bool = False,
+    ) -> BackendGuardResult:
+        del action_seq
+        ack_id = self._next_ack_id
+        self._next_ack_id += 1
+
+        ref_img = pre_image if pre_image is not None else self._last_image
+        max_drift = 0.0
+        if user_input_pending:
+            status = AckStatus.REJECTED_USER_INPUT_PENDING
+        elif ref_img is not None and (action.has_point or action.bbox is not None):
+            changed, max_drift = self.gate.check_target_changed(
+                ref_img,
+                fresh_image,
+                action,
+                tau=self.tau_target_changed,
+            )
+            status = AckStatus.REJECTED_TARGET_CHANGED if changed else AckStatus.DISPATCHED
+        else:
+            status = AckStatus.DISPATCHED
+
+        action_text = action.render_action_text(self.coord_config, wrap_tags=False)
+        self.action_ledger.append(
+            _LedgerEntry(
+                ack_id=ack_id,
+                timestamp_s=float(timestamp_s),
+                action_text=action_text,
+                status=status,
+            )
+        )
+        if len(self.action_ledger) > self.max_ledger_entries:
+            self.action_ledger = self.action_ledger[-self.max_ledger_entries :]
+
+        ack_line = f"{format_timestamp(timestamp_s)}{format_ack_text(ack_id, status)}\n"
+        self._prompt_history += ack_line
+        self._estimated_tokens += self._estimate_text_tokens(ack_line)
+        if self.api_mode == "openai":
+            self._openai_messages.append({"role": "user", "content": ack_line.strip()})
+        self._reset_backoff()
+
+        if status == AckStatus.REJECTED_TARGET_CHANGED:
+            # Update gate reference to fresh screen so next turn sees post-shift state cleanly
+            self._last_image = resize_to_grid(fresh_image, target_size=self.target_size)
+
+        return BackendGuardResult(
+            ack_id=ack_id,
+            status=status.value,
+            dispatched=(status == AckStatus.DISPATCHED),
+            max_target_cos_dist=float(max_drift),
+        )
+
+    def send_user_input(self, text: str, timestamp_s: float) -> None:
+        cleaned = str(text).strip()
+        if not cleaned:
+            return
+        self.goal_stack.append(cleaned)
+        line = f"{format_timestamp(timestamp_s)}{cleaned}\n"
+        self._prompt_history += line
+        self._estimated_tokens += self._estimate_text_tokens(line)
+        if self.api_mode == "openai":
+            self._openai_messages.append({"role": "user", "content": line.strip()})
+        self._reset_backoff()
+
+    def report_action_result(
+        self,
+        action_seq: int,
+        timestamp_s: float,
+        dispatched: bool,
+        error: Optional[str] = None,
+    ) -> None:
+        del action_seq
+        if error and not dispatched:
+            note_line = f"{format_timestamp(timestamp_s)}[exec_error: {error}]\n"
+            self._prompt_history += note_line
+            self._estimated_tokens += self._estimate_text_tokens(note_line)
+
+    def compact(self) -> None:
+        """Immediately rebuild the deterministic 5-section prefix around the latest screen."""
+        self._perform_compaction(self._last_image, self._last_timestamp_s)
+
+    def close(self) -> None:
+        if self._proc is not None:
+            proc = self._proc
+            self._proc = None
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3.0)
+                    except Exception:
+                        pass
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except Exception:
+                    pass
+
+
+class OllamaBackend(LocalGGUFBackend):
+    """Thin Ollama wrapper targeting ``/api/generate`` (``raw=True``, ``images=[b64]``).
+
+    For persistent ``slot_id=0`` + ``cache_prompt=True`` KV reuse on Apple Silicon,
+    ``LocalGGUFBackend(provider="llama_cpp")`` with ``llama-server`` remains recommended.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: str = "skyduplex",
+        ollama_url: str = "http://127.0.0.1:11434",
+        **kwargs: Any,
+    ) -> None:
+        kwargs.pop("provider", None)
+        kwargs.pop("llama_url", None)
+        kwargs.pop("ollama_model", None)
+        super().__init__(
+            llama_url=ollama_url,
+            provider="ollama",
+            ollama_model=model,
+            **kwargs,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Optional Local PyTorch / MPS Backend (strictly lazy torch/transformers import)
+# ---------------------------------------------------------------------------
+
+
+class LocalPyTorchBackend(MacAgentBackend):
+    """Optional local PyTorch/MPS/CUDA backend with strictly lazy ``SkyDuplex`` import.
+
+    ``torch`` and ``transformers`` are NEVER imported unless :meth:`connect` is called.
+    """
+
+    def __init__(
+        self,
+        model_path: Optional[str] = None,
+        *,
+        base_model: Optional[str] = None,
+        device: str = "auto",
+        dtype: str = "auto",
+        temperature: float = 0.0,
+        target_size: Tuple[int, int] = DEFAULT_TARGET_SIZE,
+        agent: Optional[Any] = None,
+    ) -> None:
+        self.model_path = model_path
+        self.base_model = base_model
+        self.device = device
+        self.dtype = dtype
+        self.temperature = float(temperature)
+        self.target_size = validate_target_size(target_size)
+        self.grid_hw: Tuple[int, int] = (self.target_size[1] // 32, self.target_size[0] // 32)
+        self._agent: Optional[Any] = agent
+        self._session: Optional[Any] = None
+        self._next_action_seq: int = 1
+
+    def connect(
+        self,
+        goal: Optional[str],
+        mode: str = "gui",
+        screen_info: Optional[Dict[str, Any]] = None,
+        reasoning_effort: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        del screen_info
+        # Strictly lazy import so skydive.mac never imports torch/transformers unless selected
+        if self._agent is None:
+            if not self.model_path:
+                raise ValueError("model_path is required for LocalPyTorchBackend when no agent is provided.")
+            from skydive.session import SkyDuplex
+
+            self._agent = SkyDuplex.from_pretrained(
+                self.model_path,
+                base_model=self.base_model,
+                device=self.device,
+                dtype=self.dtype,
+                reasoning_effort=reasoning_effort,  # type: ignore[arg-type]
+            )
+
+        self._session = self._agent.session(
+            goal=goal,
+            mode=mode,
+            reasoning_effort=reasoning_effort,
+            grid_hw=self.grid_hw,
+            temperature=self.temperature,
+        )
+        self._session.__enter__()
+        self._next_action_seq = 1
+        return {
+            "engine": "local_pytorch",
+            "grid_hw": list(self.grid_hw),
+            "recommended_size": list(self.target_size),
+        }
+
+    def step_frame(
+        self,
+        image: Image.Image,
+        timestamp_s: float,
+        *,
+        force_keyframe: bool = False,
+        on_token: Optional[Callable[[str, str], None]] = None,
+    ) -> BackendTurn:
+        if self._session is None:
+            raise RuntimeError("LocalPyTorchBackend is not connected; call connect() first.")
+
+        prev_fed = int(self._session.cum_vis_fed)
+        prev_dense = int(self._session.cum_vis_dense)
+
+        tok_cb = None
+        if on_token is not None:
+
+            def _wrapped_cb(_tok_id: int, piece: str, _elapsed: float) -> None:
+                on_token(piece, "text")
+
+            tok_cb = _wrapped_cb
+
+        res = self._session.step(
+            image,
+            timestamp_sec=float(timestamp_s),
+            force_keyframe=force_keyframe,
+            on_token=tok_cb,
+        )
+
+        action_seq: Optional[int] = None
+        if res.action is not None:
+            action_seq = self._next_action_seq
+            self._next_action_seq += 1
+
+        return BackendTurn(
+            timestamp_s=float(res.timestamp_sec),
+            mode=str(res.mode),
+            stop_reason=str(res.stop_reason),
+            think=str(res.think),
+            text=str(res.text),
+            raw_text=str(res.raw_text),
+            action=res.action,
+            action_text=res.action_text,
+            action_seq=action_seq,
+            needs_fresh_frame=(res.action is not None),
+            compacted=bool(res.compacted),
+            vis_tokens_fed=int(self._session.cum_vis_fed) - prev_fed,
+            vis_tokens_dense=int(self._session.cum_vis_dense) - prev_dense,
+            kv_len=int(res.kv_len),
+            decode_ms=float(res.decode_ms),
+            next_wait_sec=float(res.next_wait_sec),
+            compaction_ms=float(res.compaction_ms),
+        )
+
+    def verify_action(
+        self,
+        action: ActionStep,
+        action_seq: int,
+        pre_image: Optional[Image.Image],
+        fresh_image: Image.Image,
+        timestamp_s: float,
+        *,
+        user_input_pending: bool = False,
+    ) -> BackendGuardResult:
+        del action_seq, pre_image
+        if self._session is None:
+            raise RuntimeError("LocalPyTorchBackend is not connected; call connect() first.")
+        gdec = self._session.verify_and_ack(
+            action,
+            fresh_image,
+            timestamp_sec=float(timestamp_s),
+            user_input_pending=user_input_pending,
+        )
+        return BackendGuardResult(
+            ack_id=int(gdec.ack_id),
+            status=str(gdec.status.value if hasattr(gdec.status, "value") else gdec.status),
+            dispatched=bool(gdec.dispatched),
+            max_target_cos_dist=float(gdec.max_target_cos_dist),
+        )
+
+    def send_user_input(self, text: str, timestamp_s: float) -> None:
+        if self._session is None:
+            raise RuntimeError("LocalPyTorchBackend is not connected; call connect() first.")
+        self._session.push_user_input(text, timestamp_sec=float(timestamp_s))
+
+    def report_action_result(
+        self,
+        action_seq: int,
+        timestamp_s: float,
+        dispatched: bool,
+        error: Optional[str] = None,
+    ) -> None:
+        del action_seq, timestamp_s, dispatched, error
+
+    def compact(self) -> None:
+        if self._session is not None and hasattr(self._session, "runner"):
+            runner = self._session.runner
+            if hasattr(runner, "compact_now"):
+                runner.compact_now()
+
+    def close(self) -> None:
+        if self._session is not None:
+            try:
+                self._session.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._session = None
+
+
+__all__ = [
+    "BACKOFF_SCHEDULE_SEC",
+    "BackendGuardResult",
+    "BackendTurn",
+    "GUI_SYSTEM_PROMPT",
+    "LocalGGUFBackend",
+    "LocalPyTorchBackend",
+    "MacAgentBackend",
+    "OllamaBackend",
+    "SKYDUPLEX_STOP_SEQUENCES",
+    "VIDEO_SYSTEM_PROMPT",
+    "WebSocketBackend",
+    "encode_frame_jpeg_b64",
+]

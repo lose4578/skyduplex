@@ -81,7 +81,7 @@ pip install -U torch torchvision "${TORCH_PIP_ARGS[@]}" || \
     pip install -U torch torchvision --index-url "$PIP_FALLBACK_INDEX_URL"
 
 # Cap transformers below 5.27 (model loaders enforce use_kernels=False verified on 5.26.0)
-pip install -U "transformers>=5.26.0,<5.27" accelerate peft datasets safetensors pillow numpy scipy einops av "qwen-vl-utils>=0.0.14" ms-swift playwright
+pip install -U "transformers>=5.26.0,<5.27" accelerate peft safetensors pillow numpy av websockets ms-swift playwright
 
 # PRIORITY 3: Optional/compiled linear-attention & attention kernels (adjust TORCH_CUDA_ARCH_LIST for your GPU)
 export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-8.9}"

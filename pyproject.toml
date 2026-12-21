@@ -4,22 +4,18 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skydive"
-version = "0.1.0"
+version = "0.2.0"
 description = "SkyDuplex — open-source native full-duplex Skydive-class visual streaming & real-time GUI agent engine for Qwen"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
+# Ultra-light zero-PyTorch core so Mac thin clients, SGLang gateways, and GGUF tools
+# install in seconds without touching or overwriting a user's CUDA PyTorch stack.
 dependencies = [
-    "pyyaml>=6.0",
     "numpy>=1.26",
     "pillow>=10.0",
     "safetensors>=0.4",
-    "httpx>=0.27",
-    "pyarrow>=15.0",
-    "tokenizers>=0.21",
-    "tiktoken>=0.8",
     "huggingface_hub>=0.27",
-    "modelscope>=1.20",
 ]
 
 [project.urls]
@@ -28,31 +24,86 @@ Repository = "https://github.com/lose4578/skyduplex"
 Issues = "https://github.com/lose4578/skyduplex/issues"
 
 [project.optional-dependencies]
-# Note: full CPU unit test suite requires `[ml,dev]` (for `torch` and `av`).
+# Local PyTorch / GPU / MPS inference (developers & standalone weight users)
+inference = [
+    "torch>=2.6",
+    "transformers>=5.26.0,<5.27",
+    "accelerate>=1.0",
+]
+# Lightweight zero-PyTorch macOS desktop client (WS / local llama-server GGUF / Ollama)
+mac = [
+    "websockets>=13.0",
+    "httpx>=0.27",
+    "pyobjc-framework-Quartz>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
+    "pyobjc-framework-ScreenCaptureKit>=10.0; sys_platform == 'darwin'",
+]
+# Remote WebSocket inference server & SGLang gateway
+# (combine with `[inference,server]` for native StatefulSessionRunner GPU serving)
+server = [
+    "websockets>=13.0",
+    "httpx>=0.27",
+]
+qwen4 = [
+    "tiktoken>=0.8",
+    "tokenizers>=0.21",
+]
+video = [
+    "av>=12.0",
+]
+sandbox = [
+    "playwright>=1.45",
+]
+desktop = [
+    "mss>=9.0",
+    "pyautogui>=0.9.54",
+]
+eval = [
+    "torch>=2.6",
+    "transformers>=5.26.0,<5.27",
+    "accelerate>=1.0",
+    "playwright>=1.45",
+    "peft>=0.14",
+]
+train = [
+    "torch>=2.6",
+    "transformers>=5.26.0,<5.27",
+    "accelerate>=1.0",
+    "pyyaml>=6.0",
+    "peft>=0.14",
+    "pyarrow>=15.0",
+    "av>=12.0",
+    "httpx>=0.27",
+    "modelscope>=1.20",
+    "ms-swift>=3.0",
+]
 dev = [
     "pytest>=8.0",
 ]
-ml = [
+all = [
     "torch>=2.6",
-    "torchvision>=0.21",
     "transformers>=5.26.0,<5.27",
     "accelerate>=1.0",
-    "peft>=0.14",
-    "datasets>=3.0",
-    "scipy>=1.12",
-    "einops>=0.8",
+    "websockets>=13.0",
+    "httpx>=0.27",
+    "tiktoken>=0.8",
+    "tokenizers>=0.21",
     "av>=12.0",
-    "qwen-vl-utils>=0.0.14",
-    "ms-swift>=3.0",
     "playwright>=1.45",
+    "mss>=9.0",
+    "pyautogui>=0.9.54",
+    "peft>=0.14",
+    "pyyaml>=6.0",
+    "pyarrow>=15.0",
+    "modelscope>=1.20",
+    "ms-swift>=3.0",
+    "pytest>=8.0",
 ]
-kernels = [
-    "ninja>=1.11",
-    "flash-linear-attention>=0.6.0",
-    "causal-conv1d>=1.5.0",
-    # Optional FlashAttention-2 (auto-falls back to PyTorch SDPA when absent):
-    # "flash-attn>=2.7.0",
-]
+
+[project.scripts]
+skyduplex = "skydive.cli:main"
+skydive = "skydive.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

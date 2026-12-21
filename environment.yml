@@ -1,27 +1,29 @@
-# Portable Conda / Mamba environment specification for SkyDuplex (https://github.com/lose4578/skyduplex).
+# OPTIONAL Linux / cluster Conda environment for headless Chromium sandbox eval & training.
 #
-# Quickstart:
+# Inference-only users do NOT need Conda! Install directly with pip on Linux, macOS, or Windows:
+#   pip install -r requirements-inference.txt && pip install -e . --no-deps
+#
+# Linux headless Chromium / training quickstart:
 #   mamba env create -f environment.yml
-#   conda activate skydive-sft
+#   conda activate skydive
 #   pip install -r requirements.txt
-#   # Optional (on a CUDA GPU compute node for linear-attention / fused kernels):
-#   #   TORCH_CUDA_ARCH_LIST="8.9" MAX_JOBS=16 pip install -r requirements-kernels.txt --no-build-isolation
+#   # Optional CUDA speedup kernels (requires nvcc):
+#   #   pip install -r requirements-kernels.txt --no-build-isolation
 #   pip install -e . --no-build-isolation --no-deps
 #   playwright install chromium
 #
-# Headless Chromium note (non-root Linux / Slurm compute nodes):
-#   The 6 GTK/Mesa/X11 packages below supply user-space shared libraries required by
-#   Playwright Chromium without system root access. Expose them at runtime via:
+# Non-root Linux compute node note:
+#   The 6 GTK/Mesa/X11 packages below provide user-space shared libraries required by
+#   Playwright Chromium without system root privileges. Expose them at runtime via:
 #     export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"
-name: skydive-sft
+name: skydive
 channels:
   - conda-forge
 dependencies:
   - python=3.12
   - pip
-  - aria2
   - ffmpeg
-  # User-space shared libraries for Playwright headless Chromium on non-root Linux nodes
+  # User-space shared libraries for Playwright headless Chromium on non-root Linux hosts
   - atk-1.0
   - at-spi2-atk
   - at-spi2-core

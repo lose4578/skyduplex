@@ -1,0 +1,660 @@
+"""Unified macOS desktop streaming agent orchestrator (``ws`` / ``gguf`` / ``local``).
+
+Zero ``torch`` / ``transformers`` imports: composes :class:`MacScreenCapturer`,
+:class:`MacInputController`, :class:`HumanSafetyMonitor`, and any
+:class:`MacAgentBackend` into a safe, real-time full-duplex desktop control loop.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import io
+import select
+import sys
+import time
+from typing import Any, Callable, List, Literal, Optional, Sequence, Tuple
+
+from skydive.mac.backends import (
+    BackendGuardResult,
+    BackendTurn,
+    LocalGGUFBackend,
+    LocalPyTorchBackend,
+    MacAgentBackend,
+    OllamaBackend,
+    WebSocketBackend,
+)
+from skydive.mac.capture import DEFAULT_TARGET_SIZE, MacScreenCapturer
+from skydive.mac.input_control import (
+    HumanSafetyMonitor,
+    MacInputController,
+    is_high_risk_action,
+)
+from skydive.mac.permissions import (
+    DisplayInfo,
+    PermissionStatus,
+    check_macos_permissions,
+    format_doctor_report,
+)
+from skydive.protocol.ir import ActionStep, ActionType
+
+
+@dataclass
+class MacClientConfig:
+    """Configuration for :class:`MacDesktopAgent` across all 3 backends."""
+
+    backend: Literal["ws", "gguf", "ollama", "local"] = "ws"
+    mode: Literal["gui", "video"] = "gui"
+    fps: float = 2.0
+    max_wait_s: float = 5.0
+    target_size: Tuple[int, int] = DEFAULT_TARGET_SIZE
+    capture_backend: str = "auto"
+    display_index: int = 0
+    dry_run: bool = True
+    confirm_risky: bool = True
+    reasoning_effort: Optional[str] = None
+    temperature: float = 0.0
+    fresh_frame_delay_s: float = 0.017
+    esc_window_s: float = 1.0
+    mouse_override_threshold_pt: float = 48.0
+    enable_global_hotkey_monitor: bool = True
+
+    # WebSocket backend options
+    ws_url: str = "ws://127.0.0.1:8765/ws"
+    api_key: Optional[str] = None
+    jpeg_quality: int = 80
+
+    # Local GGUF / Ollama backend options
+    gguf_provider: Literal["llama_cpp", "ollama"] = "llama_cpp"
+    llama_url: Optional[str] = None
+    gguf_path: Optional[str] = None
+    mmproj_path: Optional[str] = None
+    ollama_model: str = "skyduplex"
+    llama_api_mode: Literal["completion", "openai"] = "completion"
+    ctx_size: int = 16384
+    n_gpu_layers: int = -1
+
+    # Optional local PyTorch/MPS backend options
+    model_path: Optional[str] = None
+    base_model: Optional[str] = None
+    device: str = "auto"
+    dtype: str = "auto"
+
+
+@dataclass
+class TickTelemetry:
+    """Structured telemetry record produced for every streaming agent tick."""
+
+    tick: int
+    timestamp_s: float
+    mode: str
+    stop_reason: str
+    think: str
+    text: str
+    action_text: Optional[str]
+    logical_point: Optional[Tuple[float, float]]
+    guard_status: Optional[str]
+    dispatched: bool
+    dry_run: bool
+    kv_len: int
+    decode_ms: float
+    compacted: bool
+    next_wait_sec: float
+
+
+def _fallback_display() -> DisplayInfo:
+    return DisplayInfo(
+        display_id=0,
+        origin_x_pt=0.0,
+        origin_y_pt=0.0,
+        width_pt=1440.0,
+        height_pt=900.0,
+        pixel_width=2880,
+        pixel_height=1800,
+        scale_factor=2.0,
+        is_main=True,
+    )
+
+
+def _select_display(status: PermissionStatus, display_index: int) -> DisplayInfo:
+    if not status.displays:
+        return _fallback_display()
+    idx = min(max(0, int(display_index)), len(status.displays) - 1)
+    return status.displays[idx]
+
+
+def _default_log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def _default_confirm_risky(step: ActionStep) -> bool:
+    try:
+        ans = input(
+            f"[CONFIRM RISKY ACTION] {step.action_type} {step.params or ''} — execute? [y/N]: "
+        )
+        return ans.strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+class MacDesktopAgent:
+    """Unified real-time macOS desktop agent supporting WS, Local GGUF/Ollama, and PyTorch."""
+
+    def __init__(
+        self,
+        config: Optional[MacClientConfig] = None,
+        *,
+        backend: Optional[MacAgentBackend] = None,
+        capturer: Optional[Any] = None,
+        controller: Optional[MacInputController] = None,
+        safety_monitor: Optional[HumanSafetyMonitor] = None,
+        permission_checker: Callable[..., PermissionStatus] = check_macos_permissions,
+        confirm_callback: Optional[Callable[[ActionStep], bool]] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+        log_fn: Callable[[str], None] = _default_log,
+    ) -> None:
+        self.config = config or MacClientConfig()
+        self._permission_checker = permission_checker
+        self._confirm_callback = confirm_callback or _default_confirm_risky
+        self._sleep = sleep_fn
+        self._clock = clock_fn
+        self._log = log_fn
+
+        self.safety_monitor = safety_monitor or HumanSafetyMonitor(
+            esc_window_s=self.config.esc_window_s,
+            mouse_override_threshold_pt=self.config.mouse_override_threshold_pt,
+            clock_fn=clock_fn,
+        )
+        self.backend: MacAgentBackend = backend or self._build_backend(self.config)
+        self._capturer: Optional[Any] = capturer
+        self._controller: Optional[MacInputController] = controller
+        self.display: DisplayInfo = _fallback_display()
+        self.permission_status: Optional[PermissionStatus] = None
+        self._terminated: bool = False
+        self._pending_user_input: bool = False
+
+    @staticmethod
+    def _build_backend(cfg: MacClientConfig) -> MacAgentBackend:
+        if cfg.backend == "ws":
+            return WebSocketBackend(
+                url=cfg.ws_url,
+                api_key=cfg.api_key,
+                target_size=cfg.target_size,
+                jpeg_quality=cfg.jpeg_quality,
+                temperature=cfg.temperature,
+            )
+        if cfg.backend == "ollama" or (cfg.backend == "gguf" and cfg.gguf_provider == "ollama"):
+            return OllamaBackend(
+                model=cfg.ollama_model,
+                ollama_url=cfg.llama_url or "http://127.0.0.1:11434",
+                ctx_size=cfg.ctx_size,
+                target_size=cfg.target_size,
+                jpeg_quality=cfg.jpeg_quality,
+                temperature=cfg.temperature,
+            )
+        if cfg.backend == "gguf":
+            return LocalGGUFBackend(
+                llama_url=cfg.llama_url,
+                gguf_path=cfg.gguf_path,
+                mmproj_path=cfg.mmproj_path,
+                provider=cfg.gguf_provider,
+                ollama_model=cfg.ollama_model,
+                api_mode=cfg.llama_api_mode,
+                ctx_size=cfg.ctx_size,
+                n_gpu_layers=cfg.n_gpu_layers,
+                target_size=cfg.target_size,
+                jpeg_quality=cfg.jpeg_quality,
+                temperature=cfg.temperature,
+            )
+        if cfg.backend == "local":
+            return LocalPyTorchBackend(
+                model_path=cfg.model_path,
+                base_model=cfg.base_model,
+                device=cfg.device,
+                dtype=cfg.dtype,
+                temperature=cfg.temperature,
+                target_size=cfg.target_size,
+            )
+        raise ValueError(f"Unsupported backend: {cfg.backend!r}")
+
+    def _preflight(self) -> PermissionStatus:
+        status = self._permission_checker(prompt=False)
+        self.permission_status = status
+        self.display = _select_display(status, self.config.display_index)
+
+        if self._capturer is None:
+            self._capturer = MacScreenCapturer(
+                backend=self.config.capture_backend,
+                display_index=self.config.display_index,
+                display_id=self.display.display_id if status.displays else None,
+                target_size=self.config.target_size,
+            )
+
+        if self._controller is None:
+            self._controller = MacInputController(
+                display=self.display,
+                dry_run=self.config.dry_run,
+                safety_monitor=self.safety_monitor,
+                log_fn=self._log,
+            )
+        else:
+            if self._controller.safety_monitor is None:
+                self._controller.safety_monitor = self.safety_monitor
+
+        if status.platform == "darwin":
+            if status.screen_recording is False:
+                self._log(
+                    "[WARN] macOS Screen Recording permission is DENIED. "
+                    "Run with --doctor for System Settings instructions."
+                )
+            if not self.config.dry_run and status.accessibility is False:
+                self._log(
+                    "[WARN] macOS Accessibility permission is DENIED while --execute is enabled. "
+                    "Synthetic input events may be ignored by macOS."
+                )
+        return status
+
+    def _poll_stdin_line(self) -> Optional[str]:
+        """Non-blocking POSIX stdin read via ``select.select`` for mid-session follow-up goals."""
+        if sys.platform == "win32":
+            return None
+        stream = sys.stdin
+        if stream is None or stream.closed:
+            return None
+        try:
+            fd = stream.fileno()
+        except (AttributeError, OSError, io.UnsupportedOperation, ValueError):
+            return None
+        try:
+            ready, _, _ = select.select([fd], [], [], 0.0)
+        except (OSError, ValueError):
+            return None
+        if not ready:
+            return None
+        try:
+            line = stream.readline()
+        except Exception:
+            return None
+        if not line:
+            return None
+        return line.strip()
+
+    def _handle_stdin_command(self, timestamp_s: float) -> bool:
+        """Process one pending stdin line if available. Returns True if user input arrived."""
+        line = self._poll_stdin_line()
+        if not line:
+            return False
+        low = line.lower()
+        if low in ("/quit", "/stop", "/exit"):
+            self.safety_monitor.trigger_stop("stdin_stop")
+            return False
+        if low == "/compact":
+            self._log("[CMD] Triggering manual 5-section compaction...")
+            self.backend.compact()
+            return False
+        self._log(f"[USER t={timestamp_s:.1f}s] {line}")
+        self.backend.send_user_input(line, timestamp_s)
+        self._pending_user_input = True
+        return True
+
+    def _format_telemetry(self, tel: TickTelemetry) -> str:
+        parts = [f"[tick {tel.tick:03d} | t={tel.timestamp_s:6.1f}s]", f"mode={tel.mode:<5}"]
+        if tel.think:
+            short_think = tel.think.replace("\n", " ")[:60]
+            parts.append(f"think={short_think!r}")
+        if tel.action_text:
+            act_str = tel.action_text
+            if tel.logical_point is not None:
+                act_str += f" @({tel.logical_point[0]:.1f},{tel.logical_point[1]:.1f}pt)"
+            if tel.dry_run:
+                act_str += " [DRY-RUN]"
+            parts.append(f"act={act_str}")
+        elif tel.text:
+            parts.append(f"text={tel.text.replace(chr(10), ' ')[:80]!r}")
+        if tel.guard_status:
+            parts.append(f"guard={tel.guard_status}")
+        if tel.compacted:
+            parts.append("COMPACTED")
+        parts.append(f"kv={tel.kv_len}")
+        parts.append(f"decode={tel.decode_ms:.1f}ms")
+        return " | ".join(parts)
+
+    def run_tick(
+        self,
+        tick_idx: int,
+        timestamp_s: float,
+        *,
+        interactive_stdin: bool = False,
+        force_keyframe: bool = False,
+    ) -> TickTelemetry:
+        """Execute a single capture -> infer -> (+16.7ms fresh-frame guard -> execute) tick."""
+        assert self._capturer is not None and self._controller is not None
+
+        if interactive_stdin:
+            self._handle_stdin_command(timestamp_s)
+
+        if self.permission_status is not None and self.permission_status.platform == "darwin":
+            self.safety_monitor.poll_cursor_override()
+
+        pre_image = self._capturer.capture_frame(target_size=self.config.target_size)
+        turn: BackendTurn = self.backend.step_frame(
+            pre_image,
+            timestamp_s,
+            force_keyframe=force_keyframe,
+        )
+
+        logical_pt: Optional[Tuple[float, float]] = None
+        guard_status: Optional[str] = None
+        dispatched = False
+        dry_run_flag = self._controller.dry_run
+
+        if turn.action is not None:
+            action = turn.action
+            action_seq = int(turn.action_seq if turn.action_seq is not None else tick_idx + 1)
+            if action.has_point:
+                assert action.x is not None and action.y is not None
+                logical_pt = self._controller.display.norm_to_logical_point(action.x, action.y)
+
+            if action.action_type == ActionType.TERMINATE.value:
+                self._terminated = True
+                guard_status = "terminate"
+                dispatched = True
+                self.backend.report_action_result(action_seq, timestamp_s, dispatched=True, error=None)
+            else:
+                # +16.7ms Fresh-Frame Guard window
+                if self.config.fresh_frame_delay_s > 0.0:
+                    self._sleep(self.config.fresh_frame_delay_s)
+                fresh_ts = timestamp_s + self.config.fresh_frame_delay_s
+                fresh_image = self._capturer.capture_frame(target_size=self.config.target_size)
+
+                if interactive_stdin:
+                    self._handle_stdin_command(fresh_ts)
+                if self.permission_status is not None and self.permission_status.platform == "darwin":
+                    self.safety_monitor.poll_cursor_override()
+
+                user_override = self.safety_monitor.consume_user_override()
+                user_input_pending = bool(
+                    self._pending_user_input or user_override or self.safety_monitor.is_stopped
+                )
+                self._pending_user_input = False
+
+                guard_res: BackendGuardResult = self.backend.verify_action(
+                    action,
+                    action_seq,
+                    pre_image,
+                    fresh_image,
+                    fresh_ts,
+                    user_input_pending=user_input_pending,
+                )
+                guard_status = guard_res.status
+
+                if guard_res.dispatched and not self.safety_monitor.is_stopped:
+                    if (
+                        not self._controller.dry_run
+                        and self.config.confirm_risky
+                        and is_high_risk_action(action)
+                    ):
+                        approved = bool(self._confirm_callback(action))
+                        if not approved:
+                            guard_status = "declined_risky"
+                            self.backend.report_action_result(
+                                action_seq,
+                                fresh_ts,
+                                dispatched=False,
+                                error="user_declined_risky_action",
+                            )
+                        else:
+                            exec_res = self._controller.execute(action)
+                            dispatched = exec_res.dispatched
+                            logical_pt = exec_res.logical_point or logical_pt
+                            self.backend.report_action_result(
+                                action_seq,
+                                fresh_ts,
+                                dispatched=exec_res.dispatched,
+                                error=exec_res.error,
+                            )
+                    else:
+                        exec_res = self._controller.execute(action)
+                        dispatched = exec_res.dispatched
+                        logical_pt = exec_res.logical_point or logical_pt
+                        self.backend.report_action_result(
+                            action_seq,
+                            fresh_ts,
+                            dispatched=exec_res.dispatched,
+                            error=exec_res.error,
+                        )
+                else:
+                    self.backend.report_action_result(
+                        action_seq,
+                        fresh_ts,
+                        dispatched=False,
+                        error=guard_res.status,
+                    )
+
+        tel = TickTelemetry(
+            tick=tick_idx,
+            timestamp_s=turn.timestamp_s,
+            mode=turn.mode,
+            stop_reason=turn.stop_reason,
+            think=turn.think,
+            text=turn.text,
+            action_text=turn.action_text,
+            logical_point=logical_pt,
+            guard_status=guard_status,
+            dispatched=dispatched,
+            dry_run=dry_run_flag,
+            kv_len=turn.kv_len,
+            decode_ms=turn.decode_ms,
+            compacted=turn.compacted,
+            next_wait_sec=turn.next_wait_sec,
+        )
+        self._log(self._format_telemetry(tel))
+        return tel
+
+    def compute_sleep_interval(self, tel: TickTelemetry) -> float:
+        """Compute adaptive inter-tick sleep honoring ``<|wait|>`` backoff clamped to ``[1/fps, max_wait_s]``."""
+        min_period = 1.0 / max(float(self.config.fps), 1e-3)
+        max_wait = max(min_period, float(self.config.max_wait_s))
+        if tel.mode == "wait" and tel.next_wait_sec > 0.0:
+            return min(max(float(tel.next_wait_sec), min_period), max_wait)
+        return min_period
+
+    def run(
+        self,
+        goal: str,
+        *,
+        max_ticks: int = 0,
+        interactive_stdin: bool = True,
+    ) -> List[TickTelemetry]:
+        """Run the real-time macOS desktop agent loop until completion, ``max_ticks``, or stop."""
+        self._terminated = False
+        self._pending_user_input = False
+        self._preflight()
+
+        self.backend.connect(
+            goal=goal,
+            mode=self.config.mode,
+            screen_info=self.display.to_dict(),
+            reasoning_effort=self.config.reasoning_effort,
+        )
+
+        if self.config.enable_global_hotkey_monitor:
+            self.safety_monitor.start_global_monitor()
+
+        exec_label = "DRY-RUN" if (self._controller is None or self._controller.dry_run) else "EXECUTE"
+        self._log(
+            f"SkyDuplex Mac Client [{exec_label}] | backend={self.config.backend} | "
+            f"display={self.display.width_pt:.0f}x{self.display.height_pt:.0f}pt "
+            f"(scale={self.display.scale_factor:g}x) | fps={self.config.fps:g}"
+        )
+        self._log(f"Goal: {goal}")
+        self._log("Safety: press Esc+Esc within 1s or Ctrl+C to stop; move mouse >48pt to override.")
+
+        history: List[TickTelemetry] = []
+        t0 = self._clock()
+        tick_idx = 0
+
+        try:
+            while max_ticks <= 0 or tick_idx < max_ticks:
+                if self.safety_monitor.is_stopped:
+                    self._log(f"Stopped by HumanSafetyMonitor ({self.safety_monitor.stop_reason}).")
+                    break
+
+                now_ts = max(0.0, self._clock() - t0)
+                tel = self.run_tick(
+                    tick_idx,
+                    now_ts,
+                    interactive_stdin=interactive_stdin,
+                )
+                history.append(tel)
+                tick_idx += 1
+
+                if self._terminated:
+                    self._log("Agent emitted terminate() — ending session.")
+                    break
+                if self.safety_monitor.is_stopped:
+                    self._log(f"Stopped by HumanSafetyMonitor ({self.safety_monitor.stop_reason}).")
+                    break
+                if max_ticks > 0 and tick_idx >= max_ticks:
+                    break
+
+                wait_s = self.compute_sleep_interval(tel)
+                if wait_s > 0.0:
+                    self._sleep(wait_s)
+        except KeyboardInterrupt:
+            self._log("Stopped by Ctrl+C.")
+        finally:
+            self.safety_monitor.stop_global_monitor()
+            if self._capturer is not None and hasattr(self._capturer, "close"):
+                try:
+                    self._capturer.close()
+                except Exception:
+                    pass
+            try:
+                self.backend.close()
+            except Exception:
+                pass
+
+        return history
+
+
+def build_mac_parser() -> argparse.ArgumentParser:
+    """Build argument parser for ``python -m skydive.mac.client`` / ``skyduplex mac``."""
+    parser = argparse.ArgumentParser(
+        prog="skyduplex-mac",
+        description="Unified lightweight macOS desktop client for SkyDuplex (WS / GGUF / Ollama / Local).",
+    )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        default=False,
+        help="Check macOS TCC permissions, Retina displays, and available capture/input backends.",
+    )
+    parser.add_argument(
+        "--prompt-permissions",
+        action="store_true",
+        default=False,
+        help="With --doctor, prompt macOS TCC permission dialogs where supported.",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("ws", "gguf", "ollama", "local"),
+        default="ws",
+        help="Inference backend: 'ws' (remote GPU), 'gguf' (local llama-server), 'ollama', or 'local' (PyTorch/MPS).",
+    )
+    parser.add_argument("--goal", default=None, help="Initial user goal for the desktop agent.")
+    parser.add_argument("--mode", choices=("gui", "video"), default="gui", help="Session mode.")
+    parser.add_argument("--fps", type=float, default=2.0, help="Base capture FPS (default: 2.0).")
+    parser.add_argument("--max-wait", type=float, default=5.0, help="Max adaptive <|wait|> sleep seconds.")
+    parser.add_argument("--max-ticks", type=int, default=0, help="Optional max ticks (0 = run until stopped).")
+    parser.add_argument("--display", type=int, default=0, help="Zero-based display index (default: 0 = main).")
+    parser.add_argument(
+        "--capture-backend",
+        choices=("auto", "screencapturekit", "screencapture", "mss"),
+        default="auto",
+        help="Screen capture backend (default: auto).",
+    )
+    parser.add_argument("--effort", choices=("off", "low", "high", "xhigh"), default=None, help="Reasoning effort.")
+    parser.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature.")
+    parser.add_argument("--execute", action="store_true", default=False, help="Opt in to live OS mouse/keyboard dispatch.")
+    parser.add_argument("--no-confirm-risky", action="store_true", default=False, help="Skip confirmation prompt on high-risk hotkeys.")
+    parser.add_argument("--no-stdin", action="store_true", default=False, help="Disable interactive stdin goal injection.")
+
+    # WebSocket options
+    parser.add_argument("--ws-url", default="ws://127.0.0.1:8765/ws", help="Remote skyduplex serve WebSocket URL.")
+    parser.add_argument("--api-key", default=None, help="Optional Bearer API key for WebSocket auth.")
+
+    # GGUF / Ollama options
+    parser.add_argument("--llama-url", default=None, help="External llama-server (or Ollama) base URL.")
+    parser.add_argument("--gguf", default=None, help="Local GGUF model path (auto-launches llama-server if --llama-url omitted).")
+    parser.add_argument("--mmproj", default=None, help="Local mmproj GGUF vision projector path.")
+    parser.add_argument("--ollama-model", default="skyduplex", help="Ollama model name (for --backend ollama).")
+    parser.add_argument("--ctx-size", type=int, default=16384, help="GGUF/Ollama context window (default: 16384).")
+    parser.add_argument("--ngl", type=int, default=-1, help="Number of GPU layers for llama-server Metal offload.")
+
+    # Local PyTorch/MPS options
+    parser.add_argument("--model", default=None, help="HF repo ID or local checkpoint dir (for --backend local).")
+    parser.add_argument("--base-model", default=None, help="Optional base model for --backend local.")
+    parser.add_argument("--device", default="auto", help="Torch device for --backend local.")
+    parser.add_argument("--dtype", default="auto", help="Torch dtype for --backend local.")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_mac_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.doctor:
+        status = check_macos_permissions(prompt=bool(args.prompt_permissions))
+        print(format_doctor_report(status))
+        return 0
+
+    if not args.goal:
+        parser.error("--goal is required unless --doctor is specified.")
+
+    cfg = MacClientConfig(
+        backend=args.backend,
+        mode=args.mode,
+        fps=args.fps,
+        max_wait_s=args.max_wait,
+        capture_backend=args.capture_backend,
+        display_index=args.display,
+        dry_run=not bool(args.execute),
+        confirm_risky=not bool(args.no_confirm_risky),
+        reasoning_effort=args.effort,
+        temperature=args.temperature,
+        ws_url=args.ws_url,
+        api_key=args.api_key,
+        gguf_provider="ollama" if args.backend == "ollama" else "llama_cpp",
+        llama_url=args.llama_url,
+        gguf_path=args.gguf,
+        mmproj_path=args.mmproj,
+        ollama_model=args.ollama_model,
+        ctx_size=args.ctx_size,
+        n_gpu_layers=args.ngl,
+        model_path=args.model,
+        base_model=args.base_model,
+        device=args.device,
+        dtype=args.dtype,
+    )
+    agent = MacDesktopAgent(cfg)
+    agent.run(
+        goal=args.goal,
+        max_ticks=args.max_ticks,
+        interactive_stdin=not bool(args.no_stdin),
+    )
+    return 0
+
+
+__all__ = [
+    "MacClientConfig",
+    "MacDesktopAgent",
+    "TickTelemetry",
+    "build_mac_parser",
+    "main",
+]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

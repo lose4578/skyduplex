@@ -11,6 +11,7 @@ Blueprint §1.2, §4.3, §5.1, §8.2 (G5):
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from dataclasses import asdict, dataclass, field
@@ -303,23 +304,50 @@ class ActionStep:
 
 
 _POINT_ACT_RE = re.compile(
-    r"^(click|double_click|right_click|middle_click|move)\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\)$"
+    r"^(click|double_click|right_click|middle_click|move)\s*\(\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*\)$",
+    re.DOTALL,
 )
 _DRAG_RE = re.compile(
-    r"^drag\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\)$"
+    r"^drag\s*\(\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*\)$",
+    re.DOTALL,
 )
 _SCROLL_RE = re.compile(
-    r"^scroll\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*(-?[0-9]+)(?:\s*,\s*(-?[0-9]+))?\s*\)$"
+    r"^scroll\s*\(\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)(?:\s*,\s*(-?[0-9]+(?:\.[0-9]+)?))?\s*\)$",
+    re.DOTALL,
 )
 _CLICK_AND_TYPE_RE = re.compile(
-    r"^click\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\)\s*;\s*type\((.*)\)$",
+    r"^click\s*\(\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*\)\s*;\s*type\s*\((.*)\)$",
     re.DOTALL,
 )
 _SELECT_RE = re.compile(
-    r"^select\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*(.*)\)$",
+    r"^select\s*\(\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(.*)\)$",
     re.DOTALL,
 )
-_STR_ACT_RE = re.compile(r"^(type|key|hotkey|terminate)\((.*)\)$", re.DOTALL)
+_STR_ACT_RE = re.compile(r"^(type|key|hotkey|terminate)\s*\((.*)\)$", re.DOTALL)
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_THINK_STRIP_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+_STATIC_ACTION_ALIASES: Dict[str, str] = {
+    "left_click": ActionType.CLICK.value,
+    "mouse_move": ActionType.MOVE.value,
+    "left_click_drag": ActionType.DRAG.value,
+}
+
+
+def _parse_string_arg(raw: str, *, allow_sequence: bool = False) -> Any:
+    """Parse a JSON string argument, falling back to `ast.literal_eval` for Python single-quoted literals."""
+    s = raw.strip()
+    try:
+        val = json.loads(s)
+    except (json.JSONDecodeError, ValueError):
+        try:
+            val = ast.literal_eval(s)
+        except (SyntaxError, ValueError) as exc:
+            raise ValueError(f"Unable to parse action string literal argument: {raw!r}") from exc
+    if isinstance(val, str):
+        return val
+    if allow_sequence and isinstance(val, (list, tuple)) and all(isinstance(x, str) for x in val):
+        return list(val)
+    raise ValueError(f"Expected string literal argument, got {type(val).__name__}: {raw!r}")
 
 
 def parse_action_text(
@@ -339,7 +367,7 @@ def parse_action_text(
     m = _CLICK_AND_TYPE_RE.match(body)
     if m:
         x, y = coord_config.parse_point(float(m.group(1)), float(m.group(2)), width, height)
-        typed = json.loads(m.group(3).strip())
+        typed = _parse_string_arg(m.group(3))
         return ActionStep(
             action_type=ActionType.CLICK_AND_TYPE.value,
             width=width,
@@ -352,7 +380,7 @@ def parse_action_text(
     m = _SELECT_RE.match(body)
     if m:
         x, y = coord_config.parse_point(float(m.group(1)), float(m.group(2)), width, height)
-        val = json.loads(m.group(3).strip())
+        val = _parse_string_arg(m.group(3))
         return ActionStep(
             action_type=ActionType.SELECT.value,
             width=width,
@@ -385,9 +413,12 @@ def parse_action_text(
     if m:
         x, y = coord_config.parse_point(float(m.group(1)), float(m.group(2)), width, height)
         if m.group(4) is not None:
-            params = {"dx": int(m.group(3)), "dy": int(m.group(4))}
+            params: Dict[str, Any] = {
+                "dx": int(round(float(m.group(3)))),
+                "dy": int(round(float(m.group(4)))),
+            }
         else:
-            params = {"dy": int(m.group(3))}
+            params = {"dy": int(round(float(m.group(3))))}
         return ActionStep(
             action_type=ActionType.SCROLL.value,
             width=width,
@@ -400,7 +431,7 @@ def parse_action_text(
     m = _STR_ACT_RE.match(body)
     if m:
         atype = m.group(1)
-        val = json.loads(m.group(2).strip())
+        val = _parse_string_arg(m.group(2), allow_sequence=(atype == "hotkey"))
         if atype == "type":
             params = {"text": val}
         elif atype == "key":
@@ -412,6 +443,99 @@ def parse_action_text(
         return ActionStep(action_type=atype, width=width, height=height, params=params)
 
     raise ValueError(f"Unable to parse action string: {text!r}")
+
+
+def parse_static_tool_call(
+    text: str,
+    width: int = 1280,
+    height: int = 704,
+    coord_config: CoordConfig = CoordConfig(),
+) -> ActionStep:
+    """Parse Bucket 3 static single-turn `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`."""
+    m = _TOOL_CALL_RE.search(text)
+    if m is not None:
+        payload_str = m.group(1).strip()
+    else:
+        payload_str = _THINK_STRIP_RE.sub("", text).strip()
+
+    try:
+        payload = json.loads(payload_str)
+    except (json.JSONDecodeError, ValueError):
+        try:
+            payload = ast.literal_eval(payload_str)
+        except (SyntaxError, ValueError) as exc:
+            raise ValueError(f"Unable to parse static tool call payload: {text!r}") from exc
+
+    if not isinstance(payload, dict):
+        raise ValueError(f"Static tool call payload must be a JSON object, got {type(payload).__name__}")
+
+    if "arguments" in payload:
+        args = payload["arguments"]
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except (json.JSONDecodeError, ValueError):
+                try:
+                    args = ast.literal_eval(args)
+                except (SyntaxError, ValueError) as exc:
+                    raise ValueError(f"Unable to parse tool_call arguments string: {args!r}") from exc
+        if not isinstance(args, dict):
+            raise ValueError(f"tool_call 'arguments' must be a dict, got {type(args).__name__}")
+    else:
+        args = payload
+
+    raw_action = args.get("action")
+    if not raw_action and "arguments" in payload:
+        tool_name = payload.get("name")
+        if isinstance(tool_name, str) and tool_name.strip() and tool_name.strip() != "computer_use":
+            raw_action = tool_name
+    if not isinstance(raw_action, str) or not raw_action.strip():
+        raise ValueError(f"Missing 'action' field in static tool call: {text!r}")
+    action_type = _STATIC_ACTION_ALIASES.get(raw_action.strip(), raw_action.strip())
+
+    x: Optional[float] = None
+    y: Optional[float] = None
+    end_x: Optional[float] = None
+    end_y: Optional[float] = None
+    consumed_keys = {"action", "coordinate", "point", "start_coordinate", "coordinate2", "end_coordinate", "point2"}
+
+    coord = args.get("coordinate")
+    if coord is None:
+        coord = args.get("point")
+    if coord is None:
+        coord = args.get("start_coordinate")
+    if coord is not None:
+        if not isinstance(coord, (list, tuple)) or len(coord) != 2:
+            raise ValueError(f"Expected 2-element coordinate in tool_call, got {coord!r}")
+        x, y = coord_config.parse_point(float(coord[0]), float(coord[1]), width, height)
+    elif args.get("x") is not None and args.get("y") is not None:
+        x, y = coord_config.parse_point(float(args["x"]), float(args["y"]), width, height)
+        consumed_keys.update({"x", "y"})
+
+    coord2 = args.get("coordinate2")
+    if coord2 is None:
+        coord2 = args.get("end_coordinate")
+    if coord2 is None:
+        coord2 = args.get("point2")
+    if coord2 is not None:
+        if not isinstance(coord2, (list, tuple)) or len(coord2) != 2:
+            raise ValueError(f"Expected 2-element coordinate2 in tool_call, got {coord2!r}")
+        end_x, end_y = coord_config.parse_point(float(coord2[0]), float(coord2[1]), width, height)
+
+    params: Dict[str, Any] = {k: v for k, v in args.items() if k not in consumed_keys}
+    if action_type == ActionType.HOTKEY.value and isinstance(params.get("keys"), str):
+        params["keys"] = params["keys"].split("+")
+
+    return ActionStep(
+        action_type=action_type,
+        width=width,
+        height=height,
+        x=x,
+        y=y,
+        end_x=end_x,
+        end_y=end_y,
+        params=params,
+    )
 
 
 @dataclass

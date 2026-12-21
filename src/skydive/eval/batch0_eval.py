@@ -42,7 +42,12 @@ import torch
 from skydive.farm.apps.registry import EVAL_MODAL_TEMPLATES, EVAL_ONLY_APPS, S3ModalTemplate
 from skydive.farm.apps.server import DeterministicAppServer
 from skydive.farm.tasks.templates import EVAL_TEMPLATES, TaskTemplate
+from skydive.model_loader import (
+    checkpoint_has_visual_weights as _loader_checkpoint_has_visual_weights,
+    load_skyduplex_model,
+)
 from skydive.perception.gate import DualKeyGateConfig
+from skydive.perception.resize import merged_grid_hw, smart_resize_128x32
 from skydive.perception.vit_wrapper import FrozenStaticPairViT
 from skydive.protocol.ir import ActionStep, ActionType, CoordConfig, parse_action_text
 from skydive.protocol.ticks import AckStatus
@@ -150,134 +155,43 @@ def compute_hazard_calibration_ece(
 # ---------------------------------------------------------------------------
 
 
-def checkpoint_has_visual_weights(checkpoint_path: str | Path) -> bool:
-    """Inspect safetensors header/index to verify whether `visual.*` weights are actually saved.
+def checkpoint_has_visual_weights(
+    checkpoint_path: str | Path,
+    *,
+    revision: Optional[str] = None,
+    token: Optional[str] = None,
+    local_files_only: bool = False,
+) -> bool:
+    """Inspect safetensors header/index (local dir or HF repo ID) for `visual.*` weights.
 
-    Crucial for dropped-ViT SFT checkpoints (`sft_runner.py` drops `model.visual` before saving):
-    `AutoModelForImageTextToText.from_pretrained` would otherwise silently random-init `model.visual`!
+    Delegates to `skydive.model_loader.checkpoint_has_visual_weights`.
     """
-    ckpt = Path(checkpoint_path)
-    idx_file = ckpt / "model.safetensors.index.json"
-    if idx_file.exists():
-        weight_map = json.loads(idx_file.read_text(encoding="utf-8")).get("weight_map", {})
-        return any("visual." in k for k in weight_map)
-
-    single_sf = ckpt / "model.safetensors"
-    if single_sf.exists():
-        from safetensors import safe_open
-
-        with safe_open(str(single_sf), framework="pt", device="cpu") as f:
-            return any("visual." in k for k in f.keys())
-
-    # Fallback: check any sharded .safetensors files
-    for sf in sorted(ckpt.glob("*.safetensors")):
-        from safetensors import safe_open
-
-        with safe_open(str(sf), framework="pt", device="cpu") as f:
-            if any("visual." in k for k in f.keys()):
-                return True
-    return False
+    return _loader_checkpoint_has_visual_weights(
+        checkpoint_path,
+        revision=revision,
+        token=token,
+        local_files_only=local_files_only,
+    )
 
 
 def load_eval_model_and_vit(
     checkpoint_path: str,
     base_model_path: Optional[str] = None,
     device: str = "cuda:0",
+    dtype: str | torch.dtype = "auto",
 ) -> Tuple[torch.nn.Module, Any, ProtocolTokens, FrozenStaticPairViT]:
-    """Load an SFT-v1/v2 checkpoint (supporting dropped `model.visual` & PeftModel LoRA) + frozen ViT.
+    """Load a SkyDuplex checkpoint (standalone, dropped-ViT, or LoRA) + frozen ViT.
 
-    Always disables cuDNN SDPA dynamic-shape plan-rebuild stalls (`enable_cudnn_sdp(False)`)
-    and passes `use_kernels=False` for `transformers 5.26.0` compatibility.
-    Stages `base_model` on CPU when extracting only `visual` so 35B-A3B never double-allocates VRAM!
+    Delegates cleanly to `skydive.model_loader.load_skyduplex_model` while preserving the exact
+    `(model, tokenizer, protocol_tokens, vit)` return tuple for backward compatibility.
     """
-    from transformers import AutoModelForImageTextToText, AutoTokenizer
-
-    if torch.cuda.is_available() and hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
-        torch.backends.cuda.enable_cudnn_sdp(False)
-        torch.backends.cuda.enable_flash_sdp(True)
-        torch.backends.cuda.enable_mem_efficient_sdp(True)
-
-    ckpt_dir = Path(checkpoint_path)
-    is_peft_adapter = (ckpt_dir / "adapter_config.json").exists()
-
-    if is_peft_adapter:
-        if not base_model_path:
-            raise ValueError(
-                f"LoRA adapter checkpoint {checkpoint_path} requires `--base-model` to load base weights!"
-            )
-        from peft import PeftModel
-
-        tokenizer = AutoTokenizer.from_pretrained(checkpoint_path, trust_remote_code=True)
-        base_model = AutoModelForImageTextToText.from_pretrained(
-            base_model_path,
-            dtype=torch.bfloat16,
-            device_map=device,
-            use_kernels=False,
-            trust_remote_code=True,
-        )
-        base_visual = getattr(base_model, "visual", None) or getattr(base_model.model, "visual", None)
-        if base_visual is None:
-            raise AttributeError(f"Base model {base_model_path} has no `.visual` encoder")
-        vit = FrozenStaticPairViT(base_visual, model_id=base_model_path)
-        model = PeftModel.from_pretrained(base_model, checkpoint_path)
-        model.eval()
-        text_cfg = getattr(model.config, "text_config", model.config)
-        vsize = int(getattr(text_cfg, "vocab_size", model.get_input_embeddings().weight.shape[0]))
-        pt = bind_protocol_tokens(tokenizer, model_vocab_size=vsize)
-        return model, tokenizer, pt, vit
-
-    has_saved_visual = checkpoint_has_visual_weights(checkpoint_path)
-    tokenizer = AutoTokenizer.from_pretrained(checkpoint_path, trust_remote_code=True)
-    model = AutoModelForImageTextToText.from_pretrained(
+    loaded = load_skyduplex_model(
         checkpoint_path,
-        dtype=torch.bfloat16,
-        device_map=device,
-        use_kernels=False,
-        trust_remote_code=True,
+        base_model=base_model_path,
+        device=device,
+        dtype=dtype,
     )
-    model.eval()
-    text_cfg = getattr(model.config, "text_config", model.config)
-    vsize = int(getattr(text_cfg, "vocab_size", model.get_input_embeddings().weight.shape[0]))
-    pt = bind_protocol_tokens(tokenizer, model_vocab_size=vsize)
-
-    if has_saved_visual:
-        visual = getattr(model, "visual", None) or getattr(model.model, "visual", None)
-        if visual is None:
-            raise AttributeError(f"Model {checkpoint_path} has no `.visual` attribute")
-        vit = FrozenStaticPairViT(visual, model_id=checkpoint_path)
-    else:
-        if not base_model_path:
-            raise ValueError(
-                f"Checkpoint {checkpoint_path} has NO saved `visual.*` weights (dropped-ViT SFT checkpoint); "
-                "pass `--base-model` (e.g. Qwen3.5-4B) to attach the frozen ViT!"
-            )
-        # Drop any randomly-initialized visual module on the SFT model before attaching base frozen ViT
-        if hasattr(model, "model") and hasattr(model.model, "visual"):
-            delattr(model.model, "visual")
-        elif hasattr(model, "visual"):
-            delattr(model, "visual")
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-        # Load base model on CPU so we never double-allocate GPU VRAM (safe for 35B-A3B on an 80GB GPU!)
-        base_model = AutoModelForImageTextToText.from_pretrained(
-            base_model_path,
-            dtype=torch.bfloat16,
-            device_map="cpu",
-            low_cpu_mem_usage=True,
-            use_kernels=False,
-            trust_remote_code=True,
-        )
-        base_visual = getattr(base_model, "visual", None) or getattr(base_model.model, "visual", None)
-        if base_visual is None:
-            raise AttributeError(f"Base model {base_model_path} has no `.visual` encoder")
-        base_visual = base_visual.to(device=device, dtype=torch.bfloat16)
-        vit = FrozenStaticPairViT(base_visual, model_id=base_model_path)
-        del base_model
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-    return model, tokenizer, pt, vit
+    return loaded.model, loaded.tokenizer, loaded.protocol_tokens, loaded.vit
 
 
 # ---------------------------------------------------------------------------
@@ -1128,13 +1042,15 @@ def evaluate_proactive_onset_timing(
         first_rec = holdout_records[0] if holdout_records else {}
         rw = int(first_rec.get("video_width") or 640)
         rh = int(first_rec.get("video_height") or 352)
-        grid_hw = (max(1, rh // 32), max(4, (rw // 32) - ((rw // 32) % 4)))
+        out_w, out_h = smart_resize_128x32(rw, rh, preset="low_res")
+        grid_hw = merged_grid_hw(out_w, out_h)
     h_m, w_m = grid_hw
     width, height = w_m * 32, h_m * 32
     gcfg = gate_config or DualKeyGateConfig(
-        tau_sem_floor=0.0274,
-        k_sigma=3.0,
-        k_sigma_lossy=1.82,
+        tau_sem_floor=G3_LOCKED_TAU_SEM_FLOOR,
+        k_sigma=G3_LOCKED_K_SIGMA,
+        k_sigma_lossy=G3_LOCKED_K_SIGMA_LOSSY,
+        fps=sample_fps,
     )
 
     # Balanced selection across positive and wait-only negative clips up to `max_clips`.
@@ -1333,9 +1249,15 @@ def format_batch0_eval_markdown(summary: Dict[str, Any]) -> str:
 
 def main() -> None:
     default_ckpt_root = Path(os.environ.get("SKY_OSS_CKPT", "./checkpoints"))
+    default_base_model = str(default_ckpt_root / "models" / "Qwen3.5-4B")
+
     parser = argparse.ArgumentParser(description="Phase 4 Batch-0 Quantitative Evaluation Harness")
-    parser.add_argument("--checkpoint", required=True, help="Trained SFT-v1/v2 checkpoint dir")
-    parser.add_argument("--base-model", default=str(default_ckpt_root / "models" / "Qwen3.5-4B"))
+    parser.add_argument("--checkpoint", required=True, help="Trained SFT-v1/v2 checkpoint dir or HF repo ID")
+    parser.add_argument(
+        "--base-model",
+        default=default_base_model,
+        help="Base model dir or HF repo ID (used for dropped-ViT or LoRA checkpoints; defaults to $SKY_OSS_CKPT/models/Qwen3.5-4B)",
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-ticks", type=int, default=24)

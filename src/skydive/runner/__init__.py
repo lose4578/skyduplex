@@ -16,6 +16,10 @@ from skydive.runner.guard import (
 )
 from skydive.runner.stateful_runner import (
     CLAUSE_PUNCTUATION,
+    GUI_SYSTEM_PROMPT,
+    S4_GUI_SYSTEM_PROMPT,
+    VIDEO_SYSTEM_PROMPT,
+    InferenceMode,
     MicroTurnOutput,
     RunnerConfig,
     StatefulSessionRunner,
@@ -31,11 +35,15 @@ __all__ = [
     "CompactionMetrics",
     "DualSilenceController",
     "FreshFrameGuard",
+    "GUI_SYSTEM_PROMPT",
     "GuardDecision",
+    "InferenceMode",
     "MicroTurnOutput",
     "RunnerConfig",
+    "S4_GUI_SYSTEM_PROMPT",
     "SilenceTransition",
     "StatefulSessionRunner",
     "SyncCompactor",
+    "VIDEO_SYSTEM_PROMPT",
     "verify_incremental_logit_parity",
 ]
