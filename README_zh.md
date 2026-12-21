@@ -21,33 +21,51 @@
 
 ## 实时演示
 
-### 长时程 1.0× 实时桌面操控
+### 跨应用连续实时操控（`Workspace` + `Commerce Docs`）
 
-<a href="https://github.com/lose4578/skyduplex/releases/download/demos-v1/skyduplex_demo4_zh.mp4">
-  <img src="https://raw.githubusercontent.com/lose4578/skyduplex/assets/demos/skyduplex_demo4_zh.gif" alt="SkyDuplex 长时程 1.0x 实时桌面操控演示" width="100%" />
+<a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_workspace_commerce_zh.mp4">
+  <img src="https://raw.githubusercontent.com/lose4578/skyduplex/assets/demos-v2/skyduplex_workspace_commerce_zh.gif" width="100%" alt="SkyDuplex 跨应用连续实时操控演示（Workspace 与 Commerce Docs）" />
 </a>
 
-**[▶ 观看原始 1080p 1.0× 实时完整视频 (MP4)](https://github.com/lose4578/skyduplex/releases/download/demos-v1/skyduplex_demo4_zh.mp4)** · *上方自动播放预览为 2.5× 速览，点击链接观看完整 1.0× 实时原速视频。*
+**[▶ 观看原始 1.0× 实时 1080p 视频（MP4）](https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_workspace_commerce_zh.mp4)** · *上方为 1.75× 自动播放预览，点击链接观看完整 1.0× 实时原速视频。*
 
-跨文件管理器与企业级 CRM 的动态多目标连续执行，完整展现突发未见阻断弹窗恢复、布局漂移下的 Fresh-Frame Guard 实时自纠偏、Dual-Key 稀疏视觉门控以及主动式 `16K` KV 压缩。
+跨 Workspace 与 Commerce Docs 的连续多目标执行：任务中途推理解除突发未见合规拦截弹窗，在实时 `+72px` 促销横幅导致界面下移时借助 Fresh-Frame Guard 无缝自纠偏，并通过主动式 KV 压缩保持上下文边界可控。
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>零样本未见应用闭环与 Fresh-Frame Guard 自纠偏</strong><br /><br />
-      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v1/skyduplex_demo1_zh.mp4">
-        <img src="https://raw.githubusercontent.com/lose4578/skyduplex/assets/demos/skyduplex_demo1_zh.gif" alt="SkyDuplex 零样本未见应用闭环与 Fresh-Frame Guard 自纠偏" width="100%" />
+      <strong>零样本未见应用：代码评审 IDE</strong><br /><br />
+      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_code_review_zh.mp4">
+        <img src="https://raw.githubusercontent.com/lose4578/skyduplex/assets/demos-v2/skyduplex_code_review_zh.gif" width="100%" alt="SkyDuplex 零样本未见应用：代码评审 IDE 演示" />
       </a><br />
-      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v1/skyduplex_demo1_zh.mp4"><strong>▶ 观看原始 1080p 实时完整视频 (MP4)</strong></a><br /><br />
-      在未见桌面应用（文件管理器与 Patchdock PR 评审 IDE）上实现零样本闭环操控：极速 0-CoT 条件反射动作、空闲期 0-Token 心跳静默，以及目标偏移时的即时拦截与重试。
+      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_code_review_zh.mp4"><strong>▶ 观看原始 1.0× 实时 1080p 视频（MP4）</strong></a><br /><br />
+      在未见桌面代码评审 IDE 上完成端到端 PR 评审：由极速 0-CoT 条件反射驱动操作，结合执行前 Guard 自恢复、稀疏视觉门控与主动式 KV 压缩。<em>（1.25× 预览）</em>
     </td>
     <td width="50%" valign="top">
-      <strong>思考中全双工打断 vs 忽略良性干扰</strong><br /><br />
-      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v1/skyduplex_demo2_zh.mp4">
-        <img src="https://raw.githubusercontent.com/lose4578/skyduplex/assets/demos/skyduplex_demo2_zh.gif" alt="SkyDuplex 思考中全双工打断与良性干扰过滤演示" width="100%" />
+      <strong>思考中实时打断 vs. 良性干扰过滤</strong><br /><br />
+      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_s3_interrupt_zh.mp4">
+        <img src="https://raw.githubusercontent.com/lose4578/skyduplex/assets/demos-v2/skyduplex_s3_interrupt_zh.gif" width="100%" alt="SkyDuplex 思考中实时打断与良性干扰过滤演示" />
       </a><br />
-      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v1/skyduplex_demo2_zh.mp4"><strong>▶ 观看原始 1080p 实时完整视频 (MP4)</strong></a><br /><br />
-      在 <code>&lt;think&gt;</code> 推理过程中向活跃 KV 流实时注入视觉增量——遭遇突发未见阻断弹窗时瞬时中断转向，面对角落良性通知则保持专注不误触发。
+      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_s3_interrupt_zh.mp4"><strong>▶ 观看原始 1.0× 实时 1080p 视频（MP4）</strong></a><br /><br />
+      在未见文件管理器中于 <code>&lt;think&gt;</code> 推理中途实时注入视觉变化：遇双重突发阻断弹窗时瞬时转向解除，面对角落良性同步通知则保持专注、零误打断。<em>（1.75× 预览）</em>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>动态布局偏移下的 <code>+16.7 ms</code> 执行前 Guard</strong><br /><br />
+      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_guard_shift_zh.mp4">
+        <img src="https://raw.githubusercontent.com/lose4578/skyduplex/assets/demos-v2/skyduplex_guard_shift_zh.gif" width="100%" alt="SkyDuplex 动态布局偏移下的 +16.7 ms 执行前 Guard 演示" />
+      </a><br />
+      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_guard_shift_zh.mp4"><strong>▶ 观看原始 1.0× 实时 1080p 视频（MP4）</strong></a><br /><br />
+      在企业级 CRM 多次实时界面偏移（<code>+72px</code> / <code>+96px</code> / <code>+64px</code>）下，点击前即时拦截过期目标并配合稀疏视觉压缩自动重新定位。<em>（1.75× 预览）</em>
+    </td>
+    <td width="50%" valign="top">
+      <strong>长时程多任务看板与主动式 KV 压缩</strong><br /><br />
+      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_kanban_zh.mp4">
+        <img src="https://raw.githubusercontent.com/lose4578/skyduplex/assets/demos-v2/skyduplex_kanban_zh.gif" width="100%" alt="SkyDuplex 长时程多任务看板与主动式 KV 压缩演示" />
+      </a><br />
+      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_kanban_zh.mp4"><strong>▶ 观看原始 1.0× 实时 1080p 视频（MP4）</strong></a><br /><br />
+      连续多任务议题看板流式执行，中途稳健解除超时阻断弹窗，并通过多次单步无损 KV 压缩在超长流式时程中持续控制上下文边界。<em>（2.0× 预览）</em>
     </td>
   </tr>
 </table>
