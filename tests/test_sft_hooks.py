@@ -878,8 +878,17 @@ def test_relabel_32x32_decision_rule_and_flipped_output(tmp_path: Path) -> None:
 
 
 def test_yaml_configs_and_end_to_end_cpu_sft_loop(tmp_path: Path) -> None:
-    cfg_dir = Path("/cluster-home/lose4578/code/streaming-qwen/src/skydive/train/configs")
-    for name in ("batch0_4b_v1.yaml", "batch0_4b_v2.yaml", "smoke_showui.yaml"):
+    cfg_dir = Path(__file__).resolve().parents[1] / "src" / "skydive" / "train" / "configs"
+    for name in (
+        "batch0_4b_v1.yaml",
+        "batch0_4b_v2.yaml",
+        "smoke_showui.yaml",
+        "tier_a_4b_v1.yaml",
+        "tier_a_4b_v2.yaml",
+        "tier_a_b2r_cal_a.yaml",
+        "tier_a_b2r_cal_b.yaml",
+        "tier_a_b2r_cal_v3.yaml",
+    ):
         cfg = SFTConfig.from_yaml(cfg_dir / name)
         cfg.validate()
 

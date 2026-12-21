@@ -123,10 +123,12 @@ def _extract_b2r_clip_mp4(row: Dict[str, Any], b2r_root: Path, work_dir: Path) -
     tar_rel = row.get("tar_name")
     member_path = row.get("member_path") or row.get("video_path")
     if tar_rel and member_path:
+        oss_data = Path(os.environ.get("SKY_OSS_DATA", "/oss/stellaredge-sz/datasets/skydive"))
         candidates = [
             b2r_root / tar_rel,
-            Path("/oss/stellaredge-sz/datasets/skydive/raw/onestreamer") / tar_rel,
-            Path("/oss/stellaredge-sz/datasets/onestreamer") / tar_rel,
+            oss_data / "raw" / "onestreamer" / tar_rel,
+            oss_data / "raw" / "onestreamer_videos" / tar_rel,
+            oss_data.parent / "onestreamer" / tar_rel,
         ]
         tar_path = next((p for p in candidates if p.is_file()), None)
         if tar_path is not None:

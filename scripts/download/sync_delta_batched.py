@@ -239,7 +239,11 @@ def sync_delta_prefix(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Delta-only <=40GiB NVMe-batched Shenzhen OSS intranet sync.")
-    parser.add_argument("--bucket", default="env-reconstruct-acs-sz")
+    parser.add_argument(
+        "--bucket",
+        default=os.environ.get("SKY_OSS_STAGING_BUCKET", "env-reconstruct-acs-sz"),
+        help="Staging OSS bucket name (or set SKY_OSS_STAGING_BUCKET).",
+    )
     parser.add_argument(
         "--map",
         action="append",

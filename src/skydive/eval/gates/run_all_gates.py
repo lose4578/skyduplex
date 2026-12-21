@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -208,15 +209,16 @@ def run_all_gates(
 
 
 def main() -> None:
+    default_ckpt_root = Path(os.environ.get("SKY_OSS_CKPT", "/oss/stellaredge-sz/ckpt/skydive"))
     parser = argparse.ArgumentParser(description="Run Stage 0 Gates G1–G5")
-    parser.add_argument("--qwen35-4b", type=str, default="/oss/stellaredge-sz/ckpt/skydive/models/Qwen3.5-4B")
-    parser.add_argument("--qwen35-35b", type=str, default="/oss/stellaredge-sz/ckpt/skydive/models/Qwen3.5-35B-A3B-FP8")
-    parser.add_argument("--qwen4-35b", type=str, default="/oss/stellaredge-sz/ckpt/skydive/models/Qwen4-35B-A3B-FP8")
+    parser.add_argument("--qwen35-4b", type=str, default=str(default_ckpt_root / "models" / "Qwen3.5-4B"))
+    parser.add_argument("--qwen35-35b", type=str, default=str(default_ckpt_root / "models" / "Qwen3.5-35B-A3B-FP8"))
+    parser.add_argument("--qwen4-35b", type=str, default=str(default_ckpt_root / "models" / "Qwen4-35B-A3B-FP8"))
     parser.add_argument("--holdout-jsonl", type=Path, default=None)
     parser.add_argument("--images-root", type=Path, default=None)
     parser.add_argument("--g5-samples", type=int, default=500)
     parser.add_argument("--g4-ticks", type=int, default=1200)
-    parser.add_argument("--output-dir", type=Path, default=Path("/oss/stellaredge-sz/ckpt/skydive/eval/stage0_gates"))
+    parser.add_argument("--output-dir", type=Path, default=default_ckpt_root / "eval" / "stage0_gates")
     args = parser.parse_args()
 
     run_all_gates(

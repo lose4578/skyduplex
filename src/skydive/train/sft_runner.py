@@ -66,6 +66,10 @@ MOE_LORA_DEFAULT_TARGET_MODULES: tuple[str, ...] = (
 )
 
 
+def _default_oss_ckpt_root() -> Path:
+    return Path(os.environ.get("SKY_OSS_CKPT", "/oss/stellaredge-sz/ckpt/skydive"))
+
+
 @dataclass
 class SFTConfig:
     """Configuration for Skydive SFT (smoke, SFT-v1, SFT-v2, and Tier-B MoE LoRA)."""
@@ -73,8 +77,8 @@ class SFTConfig:
     # Stage & lineage policy
     stage: Literal["smoke", "sft_v1", "sft_v2"] = "sft_v1"
     run_name: str = "skydive_batch0_4b_v1"
-    model_path: str = "/oss/stellaredge-sz/ckpt/skydive/models/Qwen3.5-4B"
-    output_dir: str = "/oss/stellaredge-sz/ckpt/skydive/sft_v1/batch0_4b"
+    model_path: str = field(default_factory=lambda: str(_default_oss_ckpt_root() / "models" / "Qwen3.5-4B"))
+    output_dir: str = field(default_factory=lambda: str(_default_oss_ckpt_root() / "sft_v1" / "batch0_4b"))
     train_mode: Literal["full", "moe_lora"] = "full"
     allow_research_only: bool = True
     enforce_clean_base_for_v2: bool = True

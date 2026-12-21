@@ -19,6 +19,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -53,16 +54,18 @@ COL_SLATE = (110, 118, 129)     # Heartbeat / skipped
 
 def _find_font(candidates: Sequence[str]) -> str:
     conda_prefix = os.environ.get("CONDA_PREFIX", "")
+    custom_font_dir = os.environ.get("SKYDIVE_FONT_DIR", "").strip()
     home_fonts = str(Path.home() / ".local/share/fonts")
+    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
     search_roots = [
+        custom_font_dir,
         home_fonts,
-        "/cluster-home/lose4578/.local/share/fonts",
         "/usr/share/fonts/noto-cjk",
         "/usr/share/fonts/opentype/noto",
         "/usr/share/fonts/truetype/noto",
         "/usr/share/fonts/dejavu",
-        f"{conda_prefix}/lib/python3.12/site-packages/matplotlib/mpl-data/fonts/ttf",
-        f"{conda_prefix}/fonts",
+        f"{conda_prefix}/lib/{py_ver}/site-packages/matplotlib/mpl-data/fonts/ttf" if conda_prefix else "",
+        f"{conda_prefix}/fonts" if conda_prefix else "",
         "/usr/share/fonts",
     ]
     for root in search_roots:

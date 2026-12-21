@@ -7,10 +7,10 @@ import sys
 from pathlib import Path
 from typing import Dict
 
-REPO_ROOT = Path("/cluster-home/lose4578/code/streaming-qwen")
-DEFAULT_ENV_FILE = REPO_ROOT / ".env.local"
-DEFAULT_OSS_CKPT = Path("/oss/stellaredge-sz/ckpt/skydive")
-DEFAULT_OSS_DATA = Path("/oss/stellaredge-sz/datasets/skydive")
+REPO_ROOT = Path(os.environ.get("REPO_ROOT", str(Path(__file__).resolve().parents[2])))
+DEFAULT_ENV_FILE = Path(os.environ.get("SKYDIVE_ENV_FILE", str(REPO_ROOT / ".env.local")))
+DEFAULT_OSS_CKPT = Path(os.environ.get("SKY_OSS_CKPT", "/oss/stellaredge-sz/ckpt/skydive"))
+DEFAULT_OSS_DATA = Path(os.environ.get("SKY_OSS_DATA", "/oss/stellaredge-sz/datasets/skydive"))
 
 PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")
 

@@ -1332,9 +1332,10 @@ def format_batch0_eval_markdown(summary: Dict[str, Any]) -> str:
 
 
 def main() -> None:
+    default_ckpt_root = Path(os.environ.get("SKY_OSS_CKPT", "/oss/stellaredge-sz/ckpt/skydive"))
     parser = argparse.ArgumentParser(description="Phase 4 Batch-0 Quantitative Evaluation Harness")
     parser.add_argument("--checkpoint", required=True, help="Trained SFT-v1/v2 checkpoint dir")
-    parser.add_argument("--base-model", default="/oss/stellaredge-sz/ckpt/skydive/models/Qwen3.5-4B")
+    parser.add_argument("--base-model", default=str(default_ckpt_root / "models" / "Qwen3.5-4B"))
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-ticks", type=int, default=24)

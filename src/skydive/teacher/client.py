@@ -34,8 +34,30 @@ try:
 except ImportError:  # pragma: no cover - fallback for bare stdlib envs
     httpx = None  # type: ignore
 
-DEFAULT_ENV_FILE = Path("/cluster-home/lose4578/code/streaming-qwen/.env.local")
-DEFAULT_CACHE_PATH = Path("/oss/stellaredge-sz/datasets/skydive/raw/muze_cache/entries")
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _default_env_file() -> Path:
+    env_override = os.environ.get("SKYDIVE_ENV_FILE", "").strip()
+    if env_override:
+        return Path(env_override)
+    repo_env = _REPO_ROOT / ".env.local"
+    if repo_env.is_file():
+        return repo_env
+    cwd_env = Path.cwd() / ".env.local"
+    return cwd_env if cwd_env.is_file() else repo_env
+
+
+def _default_cache_path() -> Path:
+    cache_override = os.environ.get("SKYDIVE_TEACHER_CACHE_PATH", "").strip()
+    if cache_override:
+        return Path(cache_override)
+    oss_data = Path(os.environ.get("SKY_OSS_DATA", "/oss/stellaredge-sz/datasets/skydive"))
+    return oss_data / "raw" / "muze_cache" / "entries"
+
+
+DEFAULT_ENV_FILE = _default_env_file()
+DEFAULT_CACHE_PATH = _default_cache_path()
 RETRYABLE_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 
 

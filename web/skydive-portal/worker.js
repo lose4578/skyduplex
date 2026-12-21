@@ -152,7 +152,8 @@ export default {
         return streamFromOss(request, env, ctx, "manifest.json", 30);
       }
       if (path === "/health") {
-        return new Response(JSON.stringify({ ok: true, service: "skydive-demos", domain: "skydive.traly.org" }), {
+        const domain = env.PORTAL_DOMAIN || "skydive.traly.org";
+        return new Response(JSON.stringify({ ok: true, service: "skydive-demos", domain }), {
           headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
         });
       }

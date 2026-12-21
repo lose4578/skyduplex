@@ -20,8 +20,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import dir_stats, fmt_bytes, log, prepare_china_env
 
-SZ_REGION = "cn-shenzhen"
-SZ_INTERNAL_ENDPOINT = "https://oss-cn-shenzhen-internal.aliyuncs.com"
+SZ_REGION = os.environ.get("SKY_OSS_REGION", "cn-shenzhen")
+SZ_INTERNAL_ENDPOINT = os.environ.get(
+    "SKY_OSS_INTERNAL_ENDPOINT",
+    "https://oss-cn-shenzhen-internal.aliyuncs.com",
+)
+OSS_MOUNT_PREFIX = os.environ.get("SKY_OSS_MOUNT_PREFIX", "/oss/")
 
 DEFAULT_LAYOUT = {
     "qwen3.5-4b": ("models/Qwen3.5-4B", "ckpt", "models/Qwen3.5-4B"),
@@ -98,7 +102,7 @@ def sync_prefix(
     src_uri = f"oss://{bkt}/{prefix}/" if prefix else f"oss://{bkt}/"
     dst_dir.mkdir(parents=True, exist_ok=True)
 
-    use_stage = str(dst_dir).startswith("/oss/")
+    use_stage = str(dst_dir).startswith(OSS_MOUNT_PREFIX)
     dl_target = (stage_root / prefix.replace("/", "__")) if use_stage else dst_dir
     out_dir = stage_root / "_ossutil_output"
     if not dry_run:
@@ -159,8 +163,14 @@ def sync_prefix(
 
 
 def main() -> None:
+    default_bucket = os.environ.get("SKY_OSS_STAGING_BUCKET", "").strip() or None
     parser = argparse.ArgumentParser(description="Sync models/datasets from a cn-shenzhen OSS bucket via intranet.")
-    parser.add_argument("--bucket", required=True, help="cn-shenzhen bucket name (e.g. env-reconstruct-acs-sz).")
+    parser.add_argument(
+        "--bucket",
+        default=default_bucket,
+        required=default_bucket is None,
+        help="cn-shenzhen bucket name (or set SKY_OSS_STAGING_BUCKET; e.g. env-reconstruct-acs-sz).",
+    )
     parser.add_argument(
         "--targets",
         nargs="*",

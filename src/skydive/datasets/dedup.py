@@ -15,6 +15,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import os
 import re
 from collections import Counter
 from dataclasses import asdict, dataclass, field
@@ -29,7 +30,7 @@ VISION_END_ID = 248054
 IMAGE_TOKEN_ID = 248056
 VIDEO_TOKEN_ID = 248057
 
-DEFAULT_DATASET_ROOT = Path("/oss/stellaredge-sz/datasets/skydive")
+DEFAULT_DATASET_ROOT = Path(os.environ.get("SKY_OSS_DATA", "/oss/stellaredge-sz/datasets/skydive"))
 DEFAULT_DEDUP_ROOT = DEFAULT_DATASET_ROOT / "dedup"
 
 # Exact blueprint exponential backoff schedule (ms) for <|wait|> heartbeats.

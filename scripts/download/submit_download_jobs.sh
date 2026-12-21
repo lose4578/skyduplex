@@ -3,8 +3,9 @@
 # Never runs concurrent repo downloads; uses independent compute-node egress.
 set -euo pipefail
 
-REPO_ROOT="/cluster-home/lose4578/code/streaming-qwen"
-LOG_DIR="/cluster-home/lose4578/skydive_download_logs"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="${REPO_ROOT:-$(cd -- "${SCRIPT_DIR}/../.." && pwd)}"
+LOG_DIR="${SLURM_DL_LOG_DIR:-${HOME}/skydive_download_logs}"
 mkdir -p "$LOG_DIR"
 
 PARTITION="${SLURM_DL_PARTITION:-gpu-l20y-sz-full-rdma}"
