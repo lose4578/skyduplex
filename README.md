@@ -23,11 +23,11 @@
 
 ### Multi-App Continuous Control (`Workspace` + `Commerce Docs`)
 
-<a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_workspace_commerce_en.mp4">
+<a href="https://lose4578.github.io/skyduplex/watch.html?v=skyduplex_workspace_commerce_en">
   <img src="https://raw.githubusercontent.com/lose4578/skyduplex/assets/demos-v2/skyduplex_workspace_commerce_en.gif" width="100%" alt="SkyDuplex Multi-App Continuous Control across Workspace and Commerce Docs" />
 </a>
 
-**[▶ Watch Original 1.0× Real-Time 1080p Video (MP4)](https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_workspace_commerce_en.mp4)** · *1.75× auto-playing preview — open the MP4 for full 1.0× real-time pacing.*
+**[▶ Play Full 1.0× Real-Time 1080p Video in Browser](https://lose4578.github.io/skyduplex/watch.html?v=skyduplex_workspace_commerce_en)** · *2.0× preview — click to play full 1.0× real-time 1080p video inline in browser.*
 
 Continuous multi-goal execution across Workspace and Commerce Docs — reasons through and dismisses a sudden unseen compliance hold modal mid-session, recovers cleanly from a live `+72px` promo banner layout shift via Fresh-Frame Guard, and keeps context bounded with proactive KV compaction.
 
@@ -35,36 +35,36 @@ Continuous multi-goal execution across Workspace and Commerce Docs — reasons t
   <tr>
     <td width="50%" valign="top">
       <strong>Zero-Shot Unseen App: Code Review IDE</strong><br /><br />
-      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_code_review_en.mp4">
+      <a href="https://lose4578.github.io/skyduplex/watch.html?v=skyduplex_code_review_en">
         <img src="https://raw.githubusercontent.com/lose4578/skyduplex/assets/demos-v2/skyduplex_code_review_en.gif" width="100%" alt="SkyDuplex Zero-Shot Unseen App: Code Review IDE" />
       </a><br />
-      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_code_review_en.mp4"><strong>▶ Watch Original 1.0× Real-Time 1080p Video (MP4)</strong></a><br /><br />
-      End-to-end PR review on a held-out desktop IDE driven by fast 0-CoT reflex actions, pre-dispatch Guard self-recovery, sparse vision gating, and proactive KV compaction. <em>(1.25× preview)</em>
+      <a href="https://lose4578.github.io/skyduplex/watch.html?v=skyduplex_code_review_en"><strong>▶ Play Full 1.0× Real-Time 1080p Video in Browser</strong></a><br /><br />
+      End-to-end PR review on a held-out desktop IDE driven by fast 0-CoT reflex actions, pre-dispatch Guard self-recovery, sparse vision gating, and proactive KV compaction. <em>(2.0× preview)</em>
     </td>
     <td width="50%" valign="top">
       <strong>Mid-<code>&lt;think&gt;</code> Interruption vs. Benign Distraction</strong><br /><br />
-      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_s3_interrupt_en.mp4">
+      <a href="https://lose4578.github.io/skyduplex/watch.html?v=skyduplex_s3_interrupt_en">
         <img src="https://raw.githubusercontent.com/lose4578/skyduplex/assets/demos-v2/skyduplex_s3_interrupt_en.gif" width="100%" alt="SkyDuplex Mid-Thought Interruption vs. Benign Distraction on File Manager" />
       </a><br />
-      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_s3_interrupt_en.mp4"><strong>▶ Watch Original 1.0× Real-Time 1080p Video (MP4)</strong></a><br /><br />
-      Live visual injection mid-<code>&lt;think&gt;</code> on an unseen File Manager — immediately pivots to dismiss dual unexpected blocking modals while cleanly ignoring benign corner sync notifications without false interruption. <em>(1.75× preview)</em>
+      <a href="https://lose4578.github.io/skyduplex/watch.html?v=skyduplex_s3_interrupt_en"><strong>▶ Play Full 1.0× Real-Time 1080p Video in Browser</strong></a><br /><br />
+      Live visual injection mid-<code>&lt;think&gt;</code> on an unseen File Manager — immediately pivots to dismiss dual unexpected blocking modals while cleanly ignoring benign corner sync notifications without false interruption. <em>(2.0× preview)</em>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <strong>Pre-Dispatch <code>+16.7 ms</code> Guard Under Dynamic Layout Shifts</strong><br /><br />
-      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_guard_shift_en.mp4">
+      <a href="https://lose4578.github.io/skyduplex/watch.html?v=skyduplex_guard_shift_en">
         <img src="https://raw.githubusercontent.com/lose4578/skyduplex/assets/demos-v2/skyduplex_guard_shift_en.gif" width="100%" alt="SkyDuplex Pre-Dispatch +16.7 ms Guard Under Dynamic Layout Shifts in CRM" />
       </a><br />
-      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_guard_shift_en.mp4"><strong>▶ Watch Original 1.0× Real-Time 1080p Video (MP4)</strong></a><br /><br />
-      Handles repeated live UI layout shifts (<code>+72px</code> / <code>+96px</code> / <code>+64px</code>) inside an enterprise CRM by rejecting stale targets before clicking and re-grounding automatically with sparse vision compression. <em>(1.75× preview)</em>
+      <a href="https://lose4578.github.io/skyduplex/watch.html?v=skyduplex_guard_shift_en"><strong>▶ Play Full 1.0× Real-Time 1080p Video in Browser</strong></a><br /><br />
+      Handles repeated live UI layout shifts (<code>+72px</code> / <code>+96px</code> / <code>+64px</code>) inside an enterprise CRM by rejecting stale targets before clicking and re-grounding automatically with sparse vision compression. <em>(2.0× preview)</em>
     </td>
     <td width="50%" valign="top">
       <strong>Long-Horizon Multi-Task Kanban &amp; Proactive KV Compaction</strong><br /><br />
-      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_kanban_en.mp4">
+      <a href="https://lose4578.github.io/skyduplex/watch.html?v=skyduplex_kanban_en">
         <img src="https://raw.githubusercontent.com/lose4578/skyduplex/assets/demos-v2/skyduplex_kanban_en.gif" width="100%" alt="SkyDuplex Long-Horizon Multi-Task Kanban and Proactive KV Compaction" />
       </a><br />
-      <a href="https://github.com/lose4578/skyduplex/releases/download/demos-v2/skyduplex_kanban_en.mp4"><strong>▶ Watch Original 1.0× Real-Time 1080p Video (MP4)</strong></a><br /><br />
+      <a href="https://lose4578.github.io/skyduplex/watch.html?v=skyduplex_kanban_en"><strong>▶ Play Full 1.0× Real-Time 1080p Video in Browser</strong></a><br /><br />
       Continuous multi-task issue board workflows with mid-session timeout modal dismissal and repeated single-step lossless KV compaction keeping context bounded across long streaming horizons. <em>(2.0× preview)</em>
     </td>
   </tr>
