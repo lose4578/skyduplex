@@ -1,0 +1,140 @@
+"""Public API for Skydive protocol layer (tokens, IR, ticks, sparse 3D M-RoPE).
+
+`tokens`, `ir`, and `ticks` are pure-Python (zero `torch` import at package import time)
+so lightweight download/farm/dataset scripts can import `skydive` in non-torch envs.
+`mrope` exports are lazily resolved on access via PEP 562 `__getattr__`.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from skydive.protocol.ir import (
+    ActionStep,
+    ActionType,
+    CoordConfig,
+    CoordFormat,
+    CoordOrder,
+    TrajectoryIR,
+    parse_action_text,
+)
+from skydive.protocol.ticks import (
+    AckStatus,
+    TickSegment,
+    build_ack_tick,
+    build_static_image_tokens,
+    build_user_input_tick,
+    build_visual_tick,
+    build_wait_heartbeat_tick,
+    compute_mod4_pad_count,
+    expand_quad_coords,
+    format_ack_text,
+    format_timestamp,
+    full_grid_quad_coords,
+)
+from skydive.protocol.tokens import (
+    ACT_END,
+    ACT_START,
+    DEFAULT_QWEN_VOCAB_SIZE,
+    FORBIDDEN_TOKENS,
+    IMAGE_PAD_TOKEN,
+    IMAGE_TOKEN_ID,
+    NOTE_END,
+    NOTE_START,
+    PROTOCOL_TOKENS,
+    SAY_END,
+    SAY_START,
+    SLEEP_TOKEN,
+    THINK_END_TOKEN,
+    THINK_START_TOKEN,
+    VIDEO_PAD_TOKEN,
+    VIDEO_TOKEN_ID,
+    VISION_END_ID,
+    VISION_END_TOKEN,
+    VISION_START_ID,
+    VISION_START_TOKEN,
+    WAIT_TOKEN,
+    ProtocolTokens,
+    assert_no_forbidden_tokens,
+    bind_protocol_tokens,
+    build_protocol_grad_mask,
+    get_single_whitespace_pad_id,
+)
+
+_MROPE_EXPORTS = frozenset(
+    {
+        "VALID_MROPE_MODES",
+        "MRoPECursor",
+        "MRoPEMode",
+        "MRoPEResult",
+        "batch_mrope_positions",
+        "compute_sparse_mrope_positions",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _MROPE_EXPORTS:
+        from skydive.protocol import mrope as _mrope
+
+        return getattr(_mrope, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [
+    # tokens
+    "ACT_END",
+    "ACT_START",
+    "DEFAULT_QWEN_VOCAB_SIZE",
+    "FORBIDDEN_TOKENS",
+    "IMAGE_PAD_TOKEN",
+    "IMAGE_TOKEN_ID",
+    "NOTE_END",
+    "NOTE_START",
+    "PROTOCOL_TOKENS",
+    "SAY_END",
+    "SAY_START",
+    "SLEEP_TOKEN",
+    "THINK_END_TOKEN",
+    "THINK_START_TOKEN",
+    "VIDEO_PAD_TOKEN",
+    "VIDEO_TOKEN_ID",
+    "VISION_END_ID",
+    "VISION_END_TOKEN",
+    "VISION_START_ID",
+    "VISION_START_TOKEN",
+    "WAIT_TOKEN",
+    "ProtocolTokens",
+    "assert_no_forbidden_tokens",
+    "bind_protocol_tokens",
+    "build_protocol_grad_mask",
+    "get_single_whitespace_pad_id",
+    # ir
+    "ActionStep",
+    "ActionType",
+    "CoordConfig",
+    "CoordFormat",
+    "CoordOrder",
+    "TrajectoryIR",
+    "parse_action_text",
+    # ticks
+    "AckStatus",
+    "TickSegment",
+    "build_ack_tick",
+    "build_static_image_tokens",
+    "build_user_input_tick",
+    "build_visual_tick",
+    "build_wait_heartbeat_tick",
+    "compute_mod4_pad_count",
+    "expand_quad_coords",
+    "format_ack_text",
+    "format_timestamp",
+    "full_grid_quad_coords",
+    # mrope (lazy)
+    "VALID_MROPE_MODES",
+    "MRoPECursor",
+    "MRoPEMode",
+    "MRoPEResult",
+    "batch_mrope_positions",
+    "compute_sparse_mrope_positions",
+]

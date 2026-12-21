@@ -1,0 +1,55 @@
+# Secrets & local machine/cluster configs
+.env
+.env.*
+!.env.example
+configs/paths.yaml
+scripts/slurm_env.sh
+*.key
+*.pem
+
+# Cloudflare Wrangler
+.wrangler/
+.dev.vars
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Data, models, logs, caches, scratch
+data/
+logs/
+outputs/
+checkpoints/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.mp4
+*.mkv
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.parquet
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+*.log
+slurm-*.out
+slurm-*.err
+node_modules/
+
+# OS & IDE
+.DS_Store
+.vscode/
+.idea/

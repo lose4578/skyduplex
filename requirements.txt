@@ -1,0 +1,50 @@
+# Portable Python dependencies for SkyDuplex (https://github.com/lose4578/skyduplex).
+#
+# Verified baseline (skydive-sft): Python 3.12.16, PyTorch 2.15.0+cu132, transformers 5.26.0.
+#
+# Installation notes:
+#   1. Create the Conda/Mamba base env first: `mamba env create -f environment.yml && conda activate skydive-sft`
+#   2. For CUDA GPU nodes, ensure `torch` and `torchvision` match your cluster CUDA driver
+#      (pass `--index-url` for your preferred PyTorch CUDA wheel index or mirror if needed).
+#   3. Install this file, then install Skydive editable without re-resolving deps:
+#        pip install -r requirements.txt
+#        pip install -e . --no-build-isolation --no-deps
+#        playwright install chromium
+#   4. Optional GPU linear-attention / fused kernels live in `requirements-kernels.txt`.
+#      If `flash-attn` is not installed, Skydive automatically falls back from
+#      `flash_attention_2` to PyTorch built-in `sdpa`.
+#   5. Demo rendering (`scripts/render_demo_videos.py`) also expects a CJK TrueType font
+#      such as `NotoSansSC-Regular.ttf` in `~/.local/share/fonts/` or `/usr/share/fonts/`.
+
+# Core utilities, serialization, HTTP & Parquet
+pyyaml>=6.0
+numpy>=1.26
+pillow>=10.0
+safetensors>=0.4
+httpx>=0.27
+pyarrow>=15.0
+
+# Tokenizers & model/dataset hubs
+tokenizers>=0.21
+tiktoken>=0.8
+huggingface_hub>=0.27
+modelscope>=1.20
+
+# ML / VLM / SFT training stack
+# Note: `transformers` is capped below 5.27 because model loaders currently enforce
+# `use_kernels=False` verified against transformers 5.26.0.
+torch>=2.6
+torchvision>=0.21
+transformers>=5.26.0,<5.27
+accelerate>=1.0
+peft>=0.14
+datasets>=3.0
+scipy>=1.12
+einops>=0.8
+qwen-vl-utils>=0.0.14
+ms-swift>=3.0
+
+# Video I/O, deterministic browser farm & unit tests
+av>=12.0
+playwright>=1.45
+pytest>=8.0

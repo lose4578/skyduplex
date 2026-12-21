@@ -1,0 +1,1058 @@
+"""16,384-token cu_seqlens-aware sequence packer, SFT-v1 think-drop transform, and mixed-batch sampler.
+
+Enforces blueprint invariants (§6.1, §7.1):
+- Strict ``cu_seqlens`` boundary tracking for ``fla`` ``chunk_gated_delta_rule`` and FlashAttention-2
+  varlen attention isolation, plus explicit zeroing of cross-boundary loss targets.
+- SFT-v1 online 30-50% random ``<think>...</think>`` -> ``<think>\\n\\n</think>`` drop that strictly
+  EXEMPTS S3 scheduled interruption steps (and never drops spans containing visual tokens).
+- Strict mixed-batch enforcement forbidding pure ``0.20``-weight S3-only microbatches at both
+  the packed-bin level and the ``MixedS3BatchSampler`` level.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import random
+from dataclasses import dataclass, field
+from typing import Any, Iterator, Mapping, Sequence
+
+import torch
+from torch.utils.data import Dataset, Sampler
+
+from skydive.cache.schema import (
+    IMAGE_TOKEN_ID,
+    VIDEO_TOKEN_ID,
+    CacheSampleMeta,
+    CacheShardReader,
+    CachedSample,
+    ThinkSpan,
+)
+
+try:
+    from skydive.protocol.tokens import VISION_END_ID, VISION_START_ID
+except Exception:  # pragma: no cover
+    VISION_START_ID = 248053
+    VISION_END_ID = 248054
+
+
+def _is_span_s3_exempt(sample: CachedSample, span: ThinkSpan) -> bool:
+    """Return True if a ThinkSpan must be exempt from SFT-v1 random think-drop."""
+    if span.is_s3_exempt:
+        return True
+    # Check if any recorded S3 fork token lies inside or immediately adjacent to this think span
+    for fork_idx in sample.meta.s3_fork_token_indices:
+        if span.start <= fork_idx < span.end:
+            return True
+    # Defensive fallback: if the sample is explicitly marked S3 positive fork and NO span
+    # has an explicit is_s3_exempt=True annotation, exempt all think spans in this sample so an
+    # unannotated S3 positive interruption is never accidentally dropped.
+    is_s3_pos = sample.meta.is_s3_fork or sample.meta.scenario_type.lower() in ("s3", "s3_fork_pos")
+    if is_s3_pos and not any(s.is_s3_exempt for s in sample.meta.think_spans):
+        return True
+    return False
+
+
+class ThinkDropTransform:
+    """SFT-v1 online random ``<think>...</think>`` -> ``<think>\\n\\n</think>`` drop transform.
+
+    Strictly exempts:
+    - Any ``ThinkSpan`` with ``is_s3_exempt=True`` or containing an ``s3_fork_token_index``.
+    - Any ``ThinkSpan`` in an S3 sample without explicit per-span exemption annotations.
+    - Any ``ThinkSpan`` containing visual placeholder tokens (preserves ``visual_embeds`` parity).
+
+    Also re-aligns pre-timestamp mod-4 alignment padding before any subsequent streaming visual
+    tick (``<|vision_start|><|video_pad|>``) so every ``<|video_pad|>`` remains ``0 (mod 4)``
+    with zero intervening tokens between ``<t.t seconds>``, ``<|vision_start|>``, and ``<|video_pad|>``,
+    and preserves each dropped span's original ``loss_weights``.
+    """
+
+    def __init__(
+        self,
+        drop_prob: float = 0.40,
+        empty_think_token_ids: Sequence[int] = (271,),  # Qwen tokenizer ID for "\n\n"
+        pad_align_id: int = 198,  # Single-token newline "\n" for pre-timestamp mod-4 re-alignment
+        seed: int = 42,
+    ) -> None:
+        if not (0.0 <= drop_prob <= 1.0):
+            raise ValueError(f"drop_prob must be in [0, 1], got {drop_prob}")
+        self.drop_prob = float(drop_prob)
+        self.empty_think_token_ids = [int(t) for t in empty_think_token_ids]
+        self.pad_align_id = int(pad_align_id)
+        self.seed = int(seed)
+
+    def __call__(
+        self,
+        sample: CachedSample,
+        *,
+        rng: random.Random | None = None,
+        sample_seed: int | None = None,
+    ) -> CachedSample:
+        if self.drop_prob <= 0.0 or not sample.meta.think_spans:
+            return sample
+
+        local_rng = rng if rng is not None else random.Random(
+            self.seed if sample_seed is None else sample_seed
+        )
+        seq_len = int(sample.input_ids.shape[0])
+
+        # Sort spans in ascending order and verify non-overlap
+        sorted_spans = sorted(sample.meta.think_spans, key=lambda s: (s.start, s.end))
+        vis_mask = (sample.input_ids == VIDEO_TOKEN_ID) | (sample.input_ids == IMAGE_TOKEN_ID)
+
+        # Decide which think spans to drop: (c_start, c_end, span, span_weight)
+        drop_edits: list[tuple[int, int, ThinkSpan, float]] = []
+        last_end = 0
+        for span in sorted_spans:
+            if span.start < last_end or span.end > seq_len:
+                continue
+            last_end = span.end
+            if _is_span_s3_exempt(sample, span):
+                continue
+            c_start = span.content_start if span.content_start is not None else (span.start + 1)
+            c_end = span.content_end if span.content_end is not None else (span.end - 1)
+            if c_start > c_end or c_start < span.start or c_end > span.end:
+                continue
+            # Never drop a span that contains visual placeholders
+            if c_end > c_start and bool(vis_mask[c_start:c_end].any().item()):
+                continue
+            if local_rng.random() < self.drop_prob:
+                if c_end > c_start:
+                    span_w = float(sample.loss_weights[c_start:c_end].max().item())
+                else:
+                    span_w = float(sample.loss_weights[span.start].item())
+                drop_edits.append((c_start, c_end, span, span_w))
+
+        if not drop_edits:
+            return sample
+
+        empty_ids = torch.tensor(self.empty_think_token_ids, dtype=torch.int64)
+        empty_len = int(empty_ids.shape[0])
+
+        # Build unified ordered edit list: (orig_start, orig_end, repl_ids, repl_weights, is_think_drop)
+        # Interleaving think-drop edits with pre-timestamp mod-4 re-alignment before subsequent
+        # streaming visual ticks (<|vision_start|><|video_pad|>).
+        ids_list = sample.input_ids.tolist()
+        lw_list = sample.loss_weights.tolist()
+        vis_starts = [
+            i
+            for i in range(seq_len - 1)
+            if ids_list[i] == VISION_START_ID and ids_list[i + 1] == VIDEO_TOKEN_ID
+        ]
+
+        unified_edits: list[tuple[int, int, torch.Tensor, torch.Tensor, bool]] = []
+        d_ptr = 0
+        v_ptr = 0
+        cum_delta = 0  # old_len - new_len
+        min_safe_boundary = 0
+
+        while d_ptr < len(drop_edits) or v_ptr < len(vis_starts):
+            next_d = drop_edits[d_ptr][0] if d_ptr < len(drop_edits) else seq_len + 1
+            next_v = vis_starts[v_ptr] if v_ptr < len(vis_starts) else seq_len + 1
+
+            if next_d <= next_v:
+                c_start, c_end, span, span_w = drop_edits[d_ptr]
+                d_ptr += 1
+                repl_w = torch.full((empty_len,), span_w, dtype=torch.float32)
+                unified_edits.append((c_start, c_end, empty_ids, repl_w, True))
+                cum_delta += (c_end - c_start) - empty_len
+                min_safe_boundary = max(min_safe_boundary, span.end)
+            else:
+                vs = vis_starts[v_ptr]
+                v_ptr += 1
+                proj_vid = (vs + 1) - cum_delta
+                if proj_vid % 4 != 0:
+                    # Walk backward from <|vision_start|> to the start of this visual tick's
+                    # masked (loss_weight == 0.0) pre-timestamp region.
+                    tick_start = vs
+                    while (
+                        tick_start > min_safe_boundary
+                        and lw_list[tick_start - 1] == 0.0
+                        and ids_list[tick_start - 1] != VISION_END_ID
+                    ):
+                        tick_start -= 1
+                    # Count existing leading pad_align_id tokens (at most 3, strictly before vs)
+                    existing_p = 0
+                    while (
+                        existing_p < 3
+                        and tick_start + existing_p < vs
+                        and ids_list[tick_start + existing_p] == self.pad_align_id
+                    ):
+                        existing_p += 1
+                    adj = (-proj_vid) % 4
+                    new_p = (existing_p + adj) % 4
+                    pad_ids = torch.full((new_p,), self.pad_align_id, dtype=torch.int64)
+                    pad_w = torch.zeros(new_p, dtype=torch.float32)
+                    unified_edits.append((tick_start, tick_start + existing_p, pad_ids, pad_w, False))
+                    cum_delta += existing_p - new_p
+                min_safe_boundary = max(min_safe_boundary, vs + 2)
+
+        # Apply unified edits left-to-right, shifting position_ids cleanly
+        new_input_chunks: list[torch.Tensor] = []
+        new_ple_chunks: list[torch.Tensor] = []
+        new_weight_chunks: list[torch.Tensor] = []
+        new_pos_chunks: list[torch.Tensor] = []
+
+        cursor = 0
+        running_delta = 0
+
+        for e_start, e_end, repl_ids, repl_w, _ in unified_edits:
+            if e_start > cursor:
+                new_input_chunks.append(sample.input_ids[cursor:e_start])
+                new_ple_chunks.append(sample.ple_input_ids[cursor:e_start])
+                new_weight_chunks.append(sample.loss_weights[cursor:e_start])
+                pos_slice = sample.position_ids[:, cursor:e_start].clone()
+                if running_delta != 0:
+                    pos_slice -= running_delta
+                new_pos_chunks.append(pos_slice)
+
+            repl_len = int(repl_ids.shape[0])
+            if repl_len > 0:
+                new_input_chunks.append(repl_ids.clone())
+                new_ple_chunks.append(repl_ids.clone())
+                new_weight_chunks.append(repl_w.clone())
+                if new_pos_chunks:
+                    prev_pos = new_pos_chunks[-1][:, -1]
+                    base_1d = int(prev_pos[0].item()) + 1
+                    base_s = int(prev_pos[1:].max().item()) + 1
+                else:
+                    base_1d = 0
+                    base_s = 0
+                offsets = torch.arange(repl_len, dtype=torch.int64)
+                emp_pos = torch.stack(
+                    [base_1d + offsets, base_s + offsets, base_s + offsets, base_s + offsets],
+                    dim=0,
+                )
+                new_pos_chunks.append(emp_pos)
+
+            running_delta += (e_end - e_start) - repl_len
+            cursor = e_end
+
+        if cursor < seq_len:
+            new_input_chunks.append(sample.input_ids[cursor:])
+            new_ple_chunks.append(sample.ple_input_ids[cursor:])
+            new_weight_chunks.append(sample.loss_weights[cursor:])
+            pos_tail = sample.position_ids[:, cursor:].clone()
+            if running_delta != 0:
+                pos_tail -= running_delta
+            new_pos_chunks.append(pos_tail)
+
+        new_input_ids = torch.cat(new_input_chunks, dim=0)
+        new_ple_ids = torch.cat(new_ple_chunks, dim=0)
+        new_loss_weights = torch.cat(new_weight_chunks, dim=0)
+        new_position_ids = torch.cat(new_pos_chunks, dim=1)
+
+        # Shift metadata indices cleanly across all unified edits
+        def _map_index(old_idx: int) -> int:
+            shift = 0
+            for e_start, e_end, repl_ids, _, _ in unified_edits:
+                r_len = int(repl_ids.shape[0])
+                if old_idx >= e_end:
+                    shift += (e_end - e_start) - r_len
+                elif old_idx > e_start:
+                    return e_start - shift
+            return old_idx - shift
+
+        dropped_set = {(cs, ce) for cs, ce, _, _ in drop_edits}
+        new_spans: list[ThinkSpan] = []
+        for span in sorted_spans:
+            c_start = span.content_start if span.content_start is not None else (span.start + 1)
+            c_end = span.content_end if span.content_end is not None else (span.end - 1)
+            new_s = _map_index(span.start)
+            new_e = _map_index(span.end)
+            if (c_start, c_end) in dropped_set:
+                new_cs = _map_index(c_start)
+                new_ce = new_cs + empty_len
+            else:
+                new_cs = _map_index(c_start) if span.content_start is not None else None
+                new_ce = _map_index(c_end) if span.content_end is not None else None
+            new_spans.append(
+                ThinkSpan(
+                    start=new_s,
+                    end=new_e,
+                    step_idx=span.step_idx,
+                    is_s3_exempt=span.is_s3_exempt,
+                    content_start=new_cs,
+                    content_end=new_ce,
+                )
+            )
+
+        new_meta = copy.deepcopy(sample.meta)
+        new_meta.think_spans = new_spans
+        new_meta.s3_fork_token_indices = [_map_index(i) for i in sample.meta.s3_fork_token_indices]
+        new_meta.seq_len = int(new_input_ids.shape[0])
+        new_meta.num_valid_tokens = int((new_loss_weights > 0.0).sum().item())
+        new_meta.sum_loss_weights = float(new_loss_weights.sum().item())
+
+        return CachedSample(
+            visual_embeds=sample.visual_embeds,
+            quad_coords=sample.quad_coords,
+            input_ids=new_input_ids,
+            position_ids=new_position_ids,
+            loss_weights=new_loss_weights,
+            ple_input_ids=new_ple_ids,
+            meta=new_meta,
+        )
+
+
+@dataclass
+class PackedBin:
+    """Plan describing which dataset indices are packed into one <=16,384-token sequence."""
+
+    sample_indices: list[int] = field(default_factory=list)
+    lengths: list[int] = field(default_factory=list)
+    total_len: int = 0
+    has_s3: bool = False
+    has_regular: bool = False
+    s3_tokens: int = 0
+    regular_tokens: int = 0
+
+    @property
+    def cu_seqlens(self) -> list[int]:
+        out = [0]
+        acc = 0
+        for length in self.lengths:
+            acc += length
+            out.append(acc)
+        return out
+
+    @property
+    def is_pure_s3(self) -> bool:
+        return self.has_s3 and not self.has_regular
+
+
+@dataclass
+class PackedSequence:
+    """Concrete packed tensors ready for Collator -> ms-swift / fla / FlashAttention-2."""
+
+    input_ids: torch.Tensor  # [L_pack], int64
+    position_ids: torch.Tensor  # [4, L_pack], int64
+    loss_weights: torch.Tensor  # [L_pack], float32
+    ple_input_ids: torch.Tensor  # [L_pack], int64
+    visual_embeds: torch.Tensor  # [N_vis_total, D_llm], bfloat16
+    quad_coords: torch.Tensor  # [N_quads_total, 2], int32
+    cu_seqlens: torch.Tensor  # [num_seqs + 1], int32
+    max_seqlen: int
+    has_s3: bool
+    has_regular: bool
+    sample_ids: list[str]
+    buckets: list[str]
+
+
+def pack_samples(
+    samples: Sequence[CachedSample],
+    *,
+    max_seq_len: int = 16384,
+    truncate_oversized: bool = False,
+    sample_max_lens: Sequence[int] | None = None,
+) -> PackedSequence:
+    """Concatenate one or more CachedSample objects into a cu_seqlens-isolated PackedSequence.
+
+    Explicitly zeroes ``loss_weights`` at the start of every packed sub-sequence so causal
+    next-token cross-entropy can never leak across packed sample boundaries.
+    """
+    if not samples:
+        raise ValueError("pack_samples requires at least one CachedSample")
+
+    input_chunks: list[torch.Tensor] = []
+    pos_chunks: list[torch.Tensor] = []
+    weight_chunks: list[torch.Tensor] = []
+    ple_chunks: list[torch.Tensor] = []
+    vis_chunks: list[torch.Tensor] = []
+    coord_chunks: list[torch.Tensor] = []
+    cu = [0]
+    max_sub_len = 0
+    has_s3 = False
+    has_regular = False
+    sample_ids: list[str] = []
+    buckets: list[str] = []
+
+    d_llm = int(samples[0].visual_embeds.shape[1])
+    total_len = 0
+
+    for idx_s, sample in enumerate(samples):
+        L = int(sample.input_ids.shape[0])
+        planned_cap = (
+            int(sample_max_lens[idx_s])
+            if (sample_max_lens is not None and idx_s < len(sample_max_lens))
+            else None
+        )
+        need_trunc = (planned_cap is not None and L > planned_cap) or (total_len + L > max_seq_len)
+        if need_trunc:
+            if not truncate_oversized or (planned_cap is None and total_len > 0):
+                raise ValueError(
+                    f"Packed length {total_len + L} exceeds max_seq_len={max_seq_len}"
+                )
+            # Oversized sample truncation preserving visual slot parity & reserved bin budget
+            budget = max_seq_len - total_len
+            if planned_cap is not None:
+                budget = min(budget, planned_cap)
+            if budget <= 0:
+                raise ValueError(
+                    f"Packed length {total_len + L} exceeds max_seq_len={max_seq_len} (no budget left)"
+                )
+            L = min(L, budget)
+            inp = sample.input_ids[:L]
+            pos = sample.position_ids[:, :L]
+            lw = sample.loss_weights[:L].clone()
+            ple = sample.ple_input_ids[:L]
+            n_vis_keep = int(((inp == VIDEO_TOKEN_ID) | (inp == IMAGE_TOKEN_ID)).sum().item())
+            vis = sample.visual_embeds[:n_vis_keep]
+            n_quads_keep = min(int(sample.quad_coords.shape[0]), math.ceil(n_vis_keep / 4))
+            coords = sample.quad_coords[:n_quads_keep]
+        else:
+            inp = sample.input_ids
+            pos = sample.position_ids
+            lw = sample.loss_weights.clone()
+            ple = sample.ple_input_ids
+            vis = sample.visual_embeds
+            coords = sample.quad_coords
+
+        # Zero boundary start token weight to guarantee zero cross-sample CE leakage
+        lw[0] = 0.0
+
+        input_chunks.append(inp)
+        pos_chunks.append(pos)
+        weight_chunks.append(lw)
+        ple_chunks.append(ple)
+        if vis.shape[0] > 0:
+            vis_chunks.append(vis)
+        if coords.shape[0] > 0:
+            coord_chunks.append(coords)
+
+        total_len += L
+        cu.append(total_len)
+        max_sub_len = max(max_sub_len, L)
+        sample_ids.append(sample.meta.sample_id)
+        buckets.append(sample.meta.bucket)
+        if sample.meta.has_s3_downweighted_tokens or sample.meta.is_s3_fork:
+            has_s3 = True
+        else:
+            has_regular = True
+
+    visual_embeds = (
+        torch.cat(vis_chunks, dim=0)
+        if vis_chunks
+        else torch.empty((0, d_llm), dtype=torch.bfloat16)
+    )
+    quad_coords = (
+        torch.cat(coord_chunks, dim=0)
+        if coord_chunks
+        else torch.empty((0, 2), dtype=torch.int32)
+    )
+
+    return PackedSequence(
+        input_ids=torch.cat(input_chunks, dim=0),
+        position_ids=torch.cat(pos_chunks, dim=1),
+        loss_weights=torch.cat(weight_chunks, dim=0),
+        ple_input_ids=torch.cat(ple_chunks, dim=0),
+        visual_embeds=visual_embeds,
+        quad_coords=quad_coords,
+        cu_seqlens=torch.tensor(cu, dtype=torch.int32),
+        max_seqlen=max_sub_len,
+        has_s3=has_s3,
+        has_regular=has_regular,
+        sample_ids=sample_ids,
+        buckets=buckets,
+    )
+
+
+class SequencePacker:
+    """Packs variable-length samples into <=16,384-token bins while forbidding pure S3 bins.
+
+    Algorithm:
+    1. Partition indices into S3 (containing 0.20-weighted fork tokens) and regular (1.0-weight).
+    2. First place regular samples into bins using First-Fit-Decreasing (with optional shuffling
+       before grouping for epoch diversity).
+    3. Place S3 samples ONLY into bins that already contain at least one regular sample (respecting
+       ``max_s3_fraction_per_bin``), or pair leftover S3 samples with regular samples by splitting/
+       rebalancing regular samples across bins so NO pure S3 bin is ever emitted when
+       ``forbid_pure_s3_bins=True``.
+    """
+
+    def __init__(
+        self,
+        max_seq_len: int = 16384,
+        *,
+        forbid_pure_s3_bins: bool = True,
+        max_s3_fraction_per_bin: float = 0.50,
+    ) -> None:
+        if max_seq_len <= 0:
+            raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
+        if not (0.0 < max_s3_fraction_per_bin <= 1.0):
+            raise ValueError(
+                f"max_s3_fraction_per_bin must be in (0, 1], got {max_s3_fraction_per_bin}"
+            )
+        self.max_seq_len = int(max_seq_len)
+        self.forbid_pure_s3_bins = bool(forbid_pure_s3_bins)
+        self.max_s3_fraction_per_bin = float(max_s3_fraction_per_bin)
+
+    def pack_metadata(
+        self,
+        metas: Sequence[CacheSampleMeta],
+        *,
+        seed: int = 42,
+        shuffle: bool = True,
+    ) -> list[PackedBin]:
+        if not metas:
+            return []
+
+        rng = random.Random(seed)
+        s3_items: list[tuple[int, int]] = []
+        reg_items: list[tuple[int, int]] = []
+
+        for idx, meta in enumerate(metas):
+            length = min(int(meta.seq_len), self.max_seq_len)
+            if length <= 0:
+                raise ValueError(f"Sample {meta.sample_id!r} has non-positive seq_len={meta.seq_len}")
+            is_s3 = bool(meta.has_s3_downweighted_tokens or meta.is_s3_fork)
+            if is_s3:
+                s3_items.append((idx, length))
+            else:
+                reg_items.append((idx, length))
+
+        if s3_items and not reg_items and self.forbid_pure_s3_bins:
+            raise ValueError(
+                "Cannot pack S3 samples with zero regular (1.0-weight) samples when "
+                "forbid_pure_s3_bins=True: pure 0.20-weight S3 microbatches are strictly forbidden."
+            )
+
+        # Ensure oversized S3 samples (e.g. >16K long-horizon R3 chained sessions) leave
+        # guaranteed room for a regular 1.0-weight anchor inside the <=max_seq_len bin.
+        if s3_items and reg_items and self.forbid_pure_s3_bins:
+            sorted_reg_lens = sorted(l for _, l in reg_items)
+            anchor_reserve = sorted_reg_lens[min(len(sorted_reg_lens) - 1, len(s3_items) - 1)]
+            if anchor_reserve < self.max_seq_len:
+                max_s3_single = self.max_seq_len - anchor_reserve
+                s3_items = [(idx, min(l, max_s3_single)) for idx, l in s3_items]
+
+        if shuffle:
+            rng.shuffle(reg_items)
+            rng.shuffle(s3_items)
+        else:
+            reg_items.sort(key=lambda x: x[1], reverse=True)
+            s3_items.sort(key=lambda x: x[1], reverse=True)
+
+        bins: list[PackedBin] = []
+
+        # Step 1: If we have S3 samples, create dedicated mixed bins anchored by one regular sample
+        # each whenever S3 samples need guaranteed room alongside regular samples.
+        max_s3_tok = int(math.floor(self.max_seq_len * self.max_s3_fraction_per_bin))
+
+        # Sort S3 descending for clean bin fitting
+        s3_sorted = sorted(s3_items, key=lambda x: x[1], reverse=True)
+        reg_pool = list(reg_items)
+
+        # First place all S3 items into bins that get paired with a fitting regular anchor
+        s3_bins: list[PackedBin] = []
+        for idx, length in s3_sorted:
+            placed = False
+            for b in s3_bins:
+                if (
+                    b.total_len + length <= self.max_seq_len
+                    and b.s3_tokens + length <= max(max_s3_tok, length)
+                ):
+                    b.sample_indices.append(idx)
+                    b.lengths.append(length)
+                    b.total_len += length
+                    b.has_s3 = True
+                    b.s3_tokens += length
+                    placed = True
+                    break
+            if not placed:
+                b = PackedBin(
+                    sample_indices=[idx],
+                    lengths=[length],
+                    total_len=length,
+                    has_s3=True,
+                    has_regular=False,
+                    s3_tokens=length,
+                    regular_tokens=0,
+                )
+                s3_bins.append(b)
+
+        # Anchor every S3 bin with at least one regular sample
+        if s3_bins and self.forbid_pure_s3_bins:
+            # Sort reg_pool by ascending length so we can always find a fitting regular anchor
+            reg_pool_indexed = list(enumerate(reg_pool))
+            used_reg_positions: set[int] = set()
+            for b in s3_bins:
+                remaining = self.max_seq_len - b.total_len
+                chosen_pos: int | None = None
+                for pos, (r_idx, r_len) in reg_pool_indexed:
+                    if pos in used_reg_positions:
+                        continue
+                    if r_len <= remaining:
+                        chosen_pos = pos
+                        break
+                if chosen_pos is None:
+                    # Try splitting an S3 bin if it holds multiple S3 samples
+                    if len(b.sample_indices) > 1:
+                        # Re-try with 1 S3 per bin below
+                        raise ValueError(
+                            f"Unable to fit any regular sample into S3 bin of length {b.total_len} "
+                            f"(max_seq_len={self.max_seq_len}); reduce S3 sample lengths or increase max_seq_len."
+                        )
+                    raise ValueError(
+                        f"S3 sample length {b.total_len} leaves only {remaining} tokens, "
+                        f"smaller than shortest regular sample; cannot form mixed S3+regular bin."
+                    )
+                r_idx, r_len = reg_pool[chosen_pos]
+                used_reg_positions.add(chosen_pos)
+                b.sample_indices.append(r_idx)
+                b.lengths.append(r_len)
+                b.total_len += r_len
+                b.has_regular = True
+                b.regular_tokens += r_len
+
+            reg_pool = [item for pos, item in enumerate(reg_pool) if pos not in used_reg_positions]
+
+        bins.extend(s3_bins)
+
+        # Step 2: Pack remaining regular samples across open bins (skipping closed bins whose
+        # remaining space is smaller than the shortest remaining regular sample -> O(N) fast!).
+        if reg_pool:
+            min_reg_len = min(l for _, l in reg_pool)
+            open_bins: list[PackedBin] = []
+            closed_bins: list[PackedBin] = []
+            for b in bins:
+                if self.max_seq_len - b.total_len >= min_reg_len:
+                    open_bins.append(b)
+                else:
+                    closed_bins.append(b)
+
+            for r_idx, r_len in reg_pool:
+                placed = False
+                for bi, b in enumerate(open_bins):
+                    if b.total_len + r_len <= self.max_seq_len:
+                        b.sample_indices.append(r_idx)
+                        b.lengths.append(r_len)
+                        b.total_len += r_len
+                        b.has_regular = True
+                        b.regular_tokens += r_len
+                        if self.max_seq_len - b.total_len < min_reg_len:
+                            closed_bins.append(open_bins.pop(bi))
+                        placed = True
+                        break
+                if not placed:
+                    nb = PackedBin(
+                        sample_indices=[r_idx],
+                        lengths=[r_len],
+                        total_len=r_len,
+                        has_s3=False,
+                        has_regular=True,
+                        s3_tokens=0,
+                        regular_tokens=r_len,
+                    )
+                    if self.max_seq_len - nb.total_len >= min_reg_len:
+                        open_bins.append(nb)
+                    else:
+                        closed_bins.append(nb)
+            bins = closed_bins + open_bins
+
+        # Final strict assertion
+        if self.forbid_pure_s3_bins:
+            for b in bins:
+                if b.is_pure_s3:
+                    raise RuntimeError("Internal invariant failure: pure S3 packed bin constructed")
+
+        # Shuffle internal sample order inside each bin so S3 isn't always first, and shuffle bin order
+        if shuffle:
+            for b in bins:
+                paired = list(zip(b.sample_indices, b.lengths))
+                rng.shuffle(paired)
+                b.sample_indices = [p[0] for p in paired]
+                b.lengths = [p[1] for p in paired]
+            rng.shuffle(bins)
+
+        return bins
+
+
+class MixedS3BatchSampler(Sampler[list[int]]):
+    """Batch sampler that strictly forbids pure ``0.20``-weight S3-only microbatches.
+
+    Every yielded batch is guaranteed to contain at least ``min_regular_per_batch`` regular
+    (1.0-weight) items whenever any S3 item is present. Supports distributed DDP/FSDP2 sharding.
+    """
+
+    def __init__(
+        self,
+        is_s3_flags: Sequence[bool],
+        batch_size: int,
+        *,
+        is_pure_s3_flags: Sequence[bool] | None = None,
+        min_regular_per_batch: int = 1,
+        max_s3_per_batch: int | None = None,
+        drop_last: bool = False,
+        seed: int = 42,
+        num_replicas: int = 1,
+        rank: int = 0,
+    ) -> None:
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}")
+        if num_replicas <= 0 or not (0 <= rank < num_replicas):
+            raise ValueError(f"Invalid distributed params: rank={rank}, num_replicas={num_replicas}")
+
+        self.is_s3_flags = [bool(x) for x in is_s3_flags]
+        self.is_pure_s3_flags = (
+            [bool(x) for x in is_pure_s3_flags]
+            if is_pure_s3_flags is not None
+            else list(self.is_s3_flags)
+        )
+        if len(self.is_pure_s3_flags) != len(self.is_s3_flags):
+            raise ValueError("is_pure_s3_flags must match length of is_s3_flags")
+
+        self.batch_size = int(batch_size)
+        self.min_regular_per_batch = int(min_regular_per_batch)
+        self.drop_last = bool(drop_last)
+        self.seed = int(seed)
+        self.num_replicas = int(num_replicas)
+        self.rank = int(rank)
+        self.epoch = 0
+
+        self._pure_s3_indices = [i for i, f in enumerate(self.is_pure_s3_flags) if f]
+        self._regular_or_mixed_indices = [i for i, f in enumerate(self.is_pure_s3_flags) if not f]
+
+        if self._pure_s3_indices:
+            if self.batch_size == 1:
+                raise ValueError(
+                    "Pure S3 items cannot be sampled with batch_size=1 without forming a pure "
+                    "0.20-weight microbatch. Use SequencePacker (forbid_pure_s3_bins=True) or "
+                    "batch_size >= 2."
+                )
+            if self.min_regular_per_batch < 1 or self.min_regular_per_batch >= self.batch_size:
+                raise ValueError(
+                    f"min_regular_per_batch must be in [1, {self.batch_size - 1}], "
+                    f"got {self.min_regular_per_batch}"
+                )
+            if not self._regular_or_mixed_indices:
+                raise ValueError(
+                    "Cannot form mixed batches: dataset contains pure S3 items and zero regular items."
+                )
+
+        default_max_s3 = max(1, self.batch_size - self.min_regular_per_batch) if self.batch_size > 1 else 0
+        self.max_s3_per_batch = (
+            default_max_s3 if max_s3_per_batch is None else min(int(max_s3_per_batch), default_max_s3)
+        )
+        if self._pure_s3_indices and self.max_s3_per_batch <= 0:
+            raise ValueError("max_s3_per_batch must be >= 1 when pure S3 items are present")
+
+        self._cached_batches = self._build_batches(epoch=0)
+
+    def set_epoch(
+        self,
+        epoch: int,
+        *,
+        is_s3_flags: Sequence[bool] | None = None,
+        is_pure_s3_flags: Sequence[bool] | None = None,
+    ) -> None:
+        self.epoch = int(epoch)
+        if is_s3_flags is not None:
+            self.is_s3_flags = [bool(x) for x in is_s3_flags]
+            self.is_pure_s3_flags = (
+                [bool(x) for x in is_pure_s3_flags]
+                if is_pure_s3_flags is not None
+                else list(self.is_s3_flags)
+            )
+            if len(self.is_pure_s3_flags) != len(self.is_s3_flags):
+                raise ValueError("is_pure_s3_flags must match length of is_s3_flags")
+            self._pure_s3_indices = [i for i, f in enumerate(self.is_pure_s3_flags) if f]
+            self._regular_or_mixed_indices = [
+                i for i, f in enumerate(self.is_pure_s3_flags) if not f
+            ]
+        self._cached_batches = self._build_batches(epoch=self.epoch)
+
+    def _build_batches(self, epoch: int) -> list[list[int]]:
+        rng = random.Random(self.seed + epoch * 1000003)
+        pure_s3 = list(self._pure_s3_indices)
+        regular = list(self._regular_or_mixed_indices)
+        rng.shuffle(pure_s3)
+        rng.shuffle(regular)
+
+        if not pure_s3:
+            # All items are regular or already mixed bins
+            all_batches: list[list[int]] = []
+            for i in range(0, len(regular), self.batch_size):
+                chunk = regular[i : i + self.batch_size]
+                if len(chunk) < self.batch_size and self.drop_last:
+                    continue
+                all_batches.append(chunk)
+        else:
+            # Compute how many S3-containing batches are needed
+            n_s3_batches = math.ceil(len(pure_s3) / self.max_s3_per_batch)
+            if len(regular) < n_s3_batches * self.min_regular_per_batch:
+                raise ValueError(
+                    f"Insufficient regular items ({len(regular)}) to guarantee "
+                    f">={self.min_regular_per_batch} regular item(s) in each of {n_s3_batches} "
+                    f"S3-containing batches (pure S3 items={len(pure_s3)}, max_s3_per_batch={self.max_s3_per_batch})."
+                )
+
+            all_batches = []
+            reg_cursor = 0
+            # Build S3-containing batches first, anchoring each with >= min_regular_per_batch regular items
+            for b_idx in range(n_s3_batches):
+                s3_slice = pure_s3[
+                    b_idx * self.max_s3_per_batch : (b_idx + 1) * self.max_s3_per_batch
+                ]
+                reg_anchor = regular[reg_cursor : reg_cursor + self.min_regular_per_batch]
+                reg_cursor += self.min_regular_per_batch
+                batch = list(s3_slice) + list(reg_anchor)
+                all_batches.append(batch)
+
+            # Fill remaining slots in S3 batches with remaining regular items
+            remaining_reg = regular[reg_cursor:]
+            r_pos = 0
+            for batch in all_batches:
+                need = self.batch_size - len(batch)
+                if need > 0 and r_pos < len(remaining_reg):
+                    take = min(need, len(remaining_reg) - r_pos)
+                    batch.extend(remaining_reg[r_pos : r_pos + take])
+                    r_pos += take
+
+            # Pack leftover regular items into pure-regular batches
+            while r_pos < len(remaining_reg):
+                chunk = remaining_reg[r_pos : r_pos + self.batch_size]
+                r_pos += len(chunk)
+                if len(chunk) < self.batch_size and self.drop_last:
+                    continue
+                all_batches.append(chunk)
+
+            if self.drop_last:
+                all_batches = [b for b in all_batches if len(b) == self.batch_size]
+
+            for batch in all_batches:
+                rng.shuffle(batch)
+            rng.shuffle(all_batches)
+
+        # Strict verification before sharding across ranks
+        for batch in all_batches:
+            if all(self.is_pure_s3_flags[idx] for idx in batch):
+                raise RuntimeError("Invariant failure: pure S3 microbatch generated!")
+
+        # Distributed rank sharding
+        if self.num_replicas > 1:
+            if self.drop_last:
+                total = (len(all_batches) // self.num_replicas) * self.num_replicas
+                all_batches = all_batches[:total]
+            else:
+                rem = len(all_batches) % self.num_replicas
+                if rem != 0 and all_batches:
+                    pad_needed = self.num_replicas - rem
+                    all_batches.extend(all_batches[:pad_needed])
+            return all_batches[self.rank :: self.num_replicas]
+        return all_batches
+
+    def __iter__(self) -> Iterator[list[int]]:
+        yield from self._cached_batches
+
+    def __len__(self) -> int:
+        return len(self._cached_batches)
+
+
+class PackedCacheDataset(Dataset[PackedSequence]):
+    """Dataset yielding 16,384-token cu_seqlens-aware PackedSequence items from CacheShardReader."""
+
+    def __init__(
+        self,
+        reader: CacheShardReader,
+        *,
+        max_seq_len: int = 16384,
+        forbid_pure_s3_bins: bool = True,
+        max_s3_fraction_per_bin: float = 0.50,
+        think_drop: ThinkDropTransform | None = None,
+        bucket_loss_scales: Mapping[str, float] | None = None,
+        scenario_loss_scales: Mapping[str, float] | None = None,
+        b2r_wait_weight_scale: float = 1.0,
+        b2r_say_open_weight_scale: float = 1.0,
+        wait_token_id: int | None = None,
+        say_start_token_id: int | None = None,
+        data_fraction: float = 1.0,
+        seed: int = 42,
+        shuffle: bool = True,
+    ) -> None:
+        if not (0.0 < float(data_fraction) <= 1.0):
+            raise ValueError(f"data_fraction must be in (0, 1], got {data_fraction}")
+        self.reader = reader
+        self.max_seq_len = int(max_seq_len)
+        self.packer = SequencePacker(
+            max_seq_len=max_seq_len,
+            forbid_pure_s3_bins=forbid_pure_s3_bins,
+            max_s3_fraction_per_bin=max_s3_fraction_per_bin,
+        )
+        self.think_drop = think_drop
+        self.bucket_loss_scales: dict[str, float] = {
+            str(k): float(v) for k, v in (bucket_loss_scales or {}).items()
+        }
+        for bname, sc in self.bucket_loss_scales.items():
+            if sc <= 0.0:
+                raise ValueError(f"bucket_loss_scales[{bname!r}] must be > 0, got {sc}")
+        self.scenario_loss_scales: dict[str, float] = {
+            str(k): float(v) for k, v in (scenario_loss_scales or {}).items()
+        }
+        for sname, sc in self.scenario_loss_scales.items():
+            if sc <= 0.0:
+                raise ValueError(f"scenario_loss_scales[{sname!r}] must be > 0, got {sc}")
+        self.b2r_wait_weight_scale = float(b2r_wait_weight_scale)
+        self.b2r_say_open_weight_scale = float(b2r_say_open_weight_scale)
+        if self.b2r_wait_weight_scale <= 0.0:
+            raise ValueError(f"b2r_wait_weight_scale must be > 0, got {self.b2r_wait_weight_scale}")
+        if self.b2r_say_open_weight_scale <= 0.0:
+            raise ValueError(
+                f"b2r_say_open_weight_scale must be > 0, got {self.b2r_say_open_weight_scale}"
+            )
+        self.wait_token_id = int(wait_token_id) if wait_token_id is not None else None
+        self.say_start_token_id = int(say_start_token_id) if say_start_token_id is not None else None
+        if self.b2r_wait_weight_scale != 1.0 and self.wait_token_id is None:
+            raise ValueError("wait_token_id (from ProtocolTokens.wait_id) is required when b2r_wait_weight_scale != 1.0")
+        if self.b2r_say_open_weight_scale != 1.0 and self.say_start_token_id is None:
+            raise ValueError(
+                "say_start_token_id (from ProtocolTokens.say_start_id) is required when b2r_say_open_weight_scale != 1.0"
+            )
+        self.data_fraction = float(data_fraction)
+        self.seed = int(seed)
+        self.shuffle = bool(shuffle)
+        self.epoch = 0
+
+        all_metas = [reader.get_meta(i) for i in range(len(reader))]
+        if self.data_fraction < 1.0:
+            # Deterministic bucket-stratified subsampling for 25%/50%/100% Tier A scaling curve
+            by_bucket: dict[str, list[int]] = {}
+            for idx, m in enumerate(all_metas):
+                by_bucket.setdefault(m.bucket, []).append(idx)
+            rng_sub = random.Random(self.seed)
+            selected: list[int] = []
+            for bname in sorted(by_bucket.keys()):
+                idxs = list(by_bucket[bname])
+                rng_sub.shuffle(idxs)
+                k = max(1, int(round(len(idxs) * self.data_fraction)))
+                selected.extend(idxs[:k])
+            selected.sort()
+            self._selected_indices: list[int] | None = selected
+            self.metas = [all_metas[i] for i in selected]
+        else:
+            self._selected_indices = None
+            self.metas = all_metas
+
+        self.bins = self.packer.pack_metadata(self.metas, seed=self.seed, shuffle=self.shuffle)
+
+    def _resolve_loss_scale(self, meta: CacheSampleMeta) -> tuple[float, bool]:
+        """Return ``(scale, is_scenario_override)`` for a sample meta."""
+        if self.scenario_loss_scales:
+            if meta.scenario_type in self.scenario_loss_scales:
+                return self.scenario_loss_scales[meta.scenario_type], True
+            for prefix, sc in self.scenario_loss_scales.items():
+                if meta.scenario_type.startswith(prefix):
+                    return sc, True
+        return self.bucket_loss_scales.get(meta.bucket, 1.0), False
+
+    def effective_bucket_valid_token_shares(self) -> dict[str, dict[str, float]]:
+        """Report raw vs loss_weight_scale-weighted valid-token shares per bucket."""
+        raw_by_b: dict[str, float] = {}
+        eff_by_b: dict[str, float] = {}
+        for m in self.metas:
+            sc, is_scen = self._resolve_loss_scale(m)
+            if (not is_scen) and m.is_s3_fork:
+                sc = 1.0
+            v = float(m.num_valid_tokens)
+            raw_by_b[m.bucket] = raw_by_b.get(m.bucket, 0.0) + v
+            eff_by_b[m.bucket] = eff_by_b.get(m.bucket, 0.0) + v * sc
+        tot_raw = max(1.0, sum(raw_by_b.values()))
+        tot_eff = max(1.0, sum(eff_by_b.values()))
+        return {
+            b: {
+                "raw_valid_tokens": int(raw_by_b[b]),
+                "raw_share": round(raw_by_b[b] / tot_raw, 4),
+                "loss_weight_scale": self.bucket_loss_scales.get(b, 1.0),
+                "effective_share": round(eff_by_b[b] / tot_eff, 4),
+            }
+            for b in sorted(raw_by_b.keys())
+        }
+
+    def effective_scenario_valid_token_shares(self) -> dict[str, dict[str, float]]:
+        """Report raw vs scaled valid-token shares per scenario_type."""
+        raw_by_s: dict[str, float] = {}
+        eff_by_s: dict[str, float] = {}
+        for m in self.metas:
+            sc, is_scen = self._resolve_loss_scale(m)
+            if (not is_scen) and m.is_s3_fork:
+                sc = 1.0
+            v = float(m.num_valid_tokens)
+            raw_by_s[m.scenario_type] = raw_by_s.get(m.scenario_type, 0.0) + v
+            eff_by_s[m.scenario_type] = eff_by_s.get(m.scenario_type, 0.0) + v * sc
+        tot_raw = max(1.0, sum(raw_by_s.values()))
+        tot_eff = max(1.0, sum(eff_by_s.values()))
+        return {
+            s: {
+                "raw_valid_tokens": int(raw_by_s[s]),
+                "raw_share": round(raw_by_s[s] / tot_raw, 4),
+                "effective_share": round(eff_by_s[s] / tot_eff, 4),
+            }
+            for s in sorted(raw_by_s.keys())
+        }
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+        self.bins = self.packer.pack_metadata(
+            self.metas, seed=self.seed + self.epoch * 9973, shuffle=self.shuffle
+        )
+
+    @property
+    def is_s3_flags(self) -> list[bool]:
+        return [b.has_s3 for b in self.bins]
+
+    @property
+    def is_pure_s3_flags(self) -> list[bool]:
+        return [b.is_pure_s3 for b in self.bins]
+
+    def __len__(self) -> int:
+        return len(self.bins)
+
+    def __getitem__(self, bin_idx: int) -> PackedSequence:
+        b = self.bins[bin_idx]
+        samples: list[CachedSample] = []
+        for pos_in_bin, local_idx in enumerate(b.sample_indices):
+            sample_idx = (
+                self._selected_indices[local_idx]
+                if self._selected_indices is not None
+                else local_idx
+            )
+            sample = self.reader[sample_idx]
+            if self.think_drop is not None:
+                sample_seed = self.seed + self.epoch * 1000003 + sample_idx * 31 + pos_in_bin
+                sample = self.think_drop(sample, sample_seed=sample_seed)
+            scale, is_scen = self._resolve_loss_scale(sample.meta)
+            need_b2r_tok_scale = sample.meta.bucket == "bucket2_onestreamer" and (
+                self.b2r_wait_weight_scale != 1.0 or self.b2r_say_open_weight_scale != 1.0
+            )
+            if scale != 1.0 or need_b2r_tok_scale:
+                lw = sample.loss_weights.clone()
+                if need_b2r_tok_scale:
+                    # Strictly scoped to bucket2_onestreamer (never alters Bucket 1 GUI <|wait|>!)
+                    if self.b2r_wait_weight_scale != 1.0 and self.wait_token_id is not None:
+                        w_mask = (sample.input_ids == self.wait_token_id) & (lw > 0.0)
+                        lw = torch.where(w_mask, lw * self.b2r_wait_weight_scale, lw)
+                    if self.b2r_say_open_weight_scale != 1.0 and self.say_start_token_id is not None:
+                        s_mask = (sample.input_ids == self.say_start_token_id) & (lw > 0.0)
+                        lw = torch.where(s_mask, lw * self.b2r_say_open_weight_scale, lw)
+                if scale != 1.0:
+                    if is_scen:
+                        # Scale ONLY regular 1.0 tokens; keep 0.0 masked (e.g. R2 misclick) and 0.20 S3 fork exact!
+                        lw = torch.where(lw > 0.5, lw * float(scale), lw)
+                    elif not sample.meta.is_s3_fork:
+                        lw = lw * float(scale)
+                sample = CachedSample(
+                    visual_embeds=sample.visual_embeds,
+                    quad_coords=sample.quad_coords,
+                    input_ids=sample.input_ids,
+                    position_ids=sample.position_ids,
+                    loss_weights=lw.to(torch.float32),
+                    ple_input_ids=sample.ple_input_ids,
+                    meta=sample.meta,
+                )
+            samples.append(sample)
+        return pack_samples(
+            samples,
+            max_seq_len=self.max_seq_len,
+            truncate_oversized=True,
+            sample_max_lens=b.lengths,
+        )

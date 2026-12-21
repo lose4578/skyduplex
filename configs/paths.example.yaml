@@ -1,0 +1,49 @@
+# Example canonical paths configuration for SkyDuplex (https://github.com/lose4578/skyduplex).
+# Copy to `configs/paths.yaml` (gitignored) or set SKY_OSS_CKPT / SKY_OSS_DATA in `.env.local`,
+# and replace defaults with your local or shared cluster storage roots.
+
+repo_root: .
+conda_env: skydive-sft
+
+oss:
+  ckpt_root: ./checkpoints
+  data_root: ./data
+
+models:
+  dir: ./checkpoints/models
+  qwen3_5_4b: ./checkpoints/models/Qwen3.5-4B
+  qwen3_5_35b_a3b_fp8: ./checkpoints/models/Qwen3.5-35B-A3B-FP8
+  qwen4_35b_a3b_fp8: ./checkpoints/models/Qwen4-35B-A3B-FP8
+  qwen4_35b_a3b: ./checkpoints/models/Qwen4-35B-A3B
+
+checkpoints:
+  sft_v1: ./checkpoints/sft_v1
+  sft_v2: ./checkpoints/sft_v2
+  ablations: ./checkpoints/ablations
+
+caches:
+  modelscope: ./checkpoints/modelscope_cache
+  huggingface: ./checkpoints/hf_cache
+  vit_cache: ./data/vit_cache
+
+datasets:
+  raw: ./data/raw
+  dedup: ./data/dedup
+  clean:
+    bucket1_farm: ./data/clean/bucket1_farm
+    bucket3_agentnet: ./data/clean/bucket3_agentnet
+    bucket5_replay: ./data/clean/bucket5_replay
+  research_only:
+    bucket2_onestreamer: ./data/research_only/bucket2_onestreamer
+    bucket4_showui: ./data/research_only/bucket4_showui
+
+mirrors:
+  # Override with regional endpoints / mirrors if needed
+  hf_endpoint: https://huggingface.co
+  pip_index: https://pypi.org/simple/
+  conda_mirror: https://conda.anaconda.org
+
+slurm:
+  partition: <SLURM_PARTITION>
+  gpu_type: <GPU_TYPE>
+  compute_cap: "<COMPUTE_CAP>"

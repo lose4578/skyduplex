@@ -1,0 +1,54 @@
+# Stage 2 SFT (SFT-v2) clean config for SkyDuplex (Qwen/Qwen3.5-4B)
+# Trains on 32+32 symmetrically relabeled + re-rendered data with random think-drop OFF.
+# Starts strictly from the official clean Qwen3.5-4B base checkpoint (never continues from SFT-v1).
+# Model loader enforces use_kernels=False and auto-falls back from flash_attention_2 to PyTorch SDPA.
+stage: sft_v2
+run_name: skydive_sft_v2_4b
+model_path: ./checkpoints/models/Qwen3.5-4B
+output_dir: ./checkpoints/sft_v2/qwen3_5_4b
+train_mode: full
+allow_research_only: true
+enforce_clean_base_for_v2: true
+
+training_manifest: ./data/vit_cache/sft_v2_manifest.json
+expected_vit_model_id: Qwen/Qwen3.5-4B
+
+# 16,384-token cu_seqlens packing + strict S3 mixed-batch enforcement
+max_seq_len: 16384
+forbid_pure_s3_bins: true
+max_s3_fraction_per_bin: 0.50
+min_regular_per_batch: 1
+enforce_mixed_s3_batch: true
+pad_to_multiple_of: 4096
+
+# SFT-v2: random think-drop strictly OFF (uses 32+32 relabeled + re-rendered dataset)
+think_drop_prob: 0.0
+empty_think_token_ids: [271]
+
+# Full-parameter BF16 DDP (80 GB GPU class; adjust gradient_accumulation_steps for your GPU count)
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 2
+num_train_epochs: 1.0
+max_steps: -1
+learning_rate: 1.0e-5
+weight_decay: 0.01
+warmup_ratio: 0.05
+lr_scheduler_type: cosine
+max_grad_norm: 1.0
+bf16: true
+gradient_checkpointing: true
+attn_implementation: flash_attention_2
+seed: 42
+
+logging_steps: 10
+save_steps: 400
+save_total_limit: 3
+dataloader_num_workers: 4
+
+# Hooks 1-4 (all 8 protocol tokens bound zero-resize; valid-only chunked float32 CE)
+drop_visual: true
+drop_mtp: true
+strict_4d_position_ids: true
+offload_ple_to_cpu_pinned: false
+monitor_router_entropy: false
+trainer_backend: torch_ddp
