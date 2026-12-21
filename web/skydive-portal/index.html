@@ -1,0 +1,2319 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Qwen-Skydive · Full-Duplex Telemetry Console</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%2310b981'/%3E%3Cpolygon points='13 3 5 14 12 14 11 21 19 10 12 10 13 3' fill='%2309090b'/%3E%3C/svg%3E" />
+  <meta name="description" content="Qwen-Skydive 全双工流式多模态交互式研究控制台 — 100% 纯净原画视频 + 原生实时遥测叠加" />
+  <style>
+    :root {
+      --bg: #08080a;
+      --surface: #101014;
+      --surface-2: #17171d;
+      --surface-3: #202029;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #f4f4f6;
+      --text-2: #a1a1aa;
+      --text-3: #686875;
+      --emerald: #10b981;
+      --emerald-soft: rgba(16, 185, 129, 0.14);
+      --emerald-bd: rgba(16, 185, 129, 0.36);
+      --indigo: #818cf8;
+      --indigo-soft: rgba(99, 102, 241, 0.16);
+      --indigo-bd: rgba(99, 102, 241, 0.38);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.15);
+      --amber-bd: rgba(245, 158, 11, 0.38);
+      --rose: #f43f5e;
+      --rose-soft: rgba(244, 63, 94, 0.16);
+      --rose-bd: rgba(244, 63, 94, 0.42);
+      --sky: #38bdf8;
+      --sky-soft: rgba(56, 189, 248, 0.15);
+      --sky-bd: rgba(56, 189, 248, 0.36);
+      --purple: #c084fc;
+      --radius: 10px;
+      --radius-sm: 6px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+      --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%; background: var(--bg); color: var(--text);
+      font-family: var(--font-sans); -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+    body {
+      display: flex; flex-direction: column;
+      background: radial-gradient(1200px 520px at 50% -220px, rgba(99, 102, 241, 0.08), transparent 68%), var(--bg);
+    }
+    body.fixed-console { height: 100vh; max-height: 100vh; overflow: hidden; }
+    button { font-family: inherit; color: inherit; background: none; border: none; cursor: pointer; }
+    select { font-family: inherit; color: inherit; }
+    a { color: inherit; text-decoration: none; }
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 99px; }
+
+    /* Topbar (46px fixed) */
+    .topbar {
+      flex-shrink: 0; height: 46px; z-index: 40;
+      background: rgba(8, 8, 10, 0.92); backdrop-filter: blur(16px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1840px; height: 100%; margin: 0 auto; padding: 0 14px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .brand-group { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .brand { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+    .brand-mark {
+      width: 22px; height: 22px; border-radius: 6px;
+      background: linear-gradient(135deg, #fafafa 0%, #9ca3af 100%);
+      display: grid; place-items: center; color: #09090b;
+    }
+    .brand-title { font-size: 13.5px; font-weight: 600; letter-spacing: 0.01em; }
+    .demo-select-wrap { position: relative; display: flex; align-items: center; }
+    .demo-select {
+      appearance: none; -webkit-appearance: none;
+      background: var(--surface); border: 1px solid var(--border-strong);
+      border-radius: 7px; padding: 4.5px 28px 4.5px 10px;
+      font-size: 12px; font-weight: 500; color: var(--text);
+      max-width: 340px; cursor: pointer; outline: none;
+    }
+    .demo-select:hover { background: var(--surface-2); }
+    .demo-select option { background: #141419; color: var(--text); }
+    .select-chevron { position: absolute; right: 9px; pointer-events: none; color: var(--text-3); }
+
+    .nav-pills {
+      display: flex; align-items: center; gap: 2px;
+      background: var(--surface); border: 1px solid var(--border);
+      padding: 2px; border-radius: 8px; flex-shrink: 0;
+    }
+    .nav-btn {
+      font-size: 12px; font-weight: 500; color: var(--text-2);
+      padding: 4px 12px; border-radius: 6px; transition: all 0.12s ease;
+    }
+    .nav-btn:hover { color: var(--text); }
+    .nav-btn.active { background: var(--surface-2); color: var(--text); box-shadow: inset 0 0 0 1px var(--border-strong); }
+
+    .top-right { display: flex; align-items: center; gap: 7px; flex-shrink: 0; }
+    .status-chip {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 11px; font-family: var(--font-mono); color: var(--text-2);
+      padding: 3px 9px; border-radius: 99px;
+      background: var(--surface); border: 1px solid var(--border);
+      font-variant-numeric: tabular-nums;
+    }
+    .status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--emerald); }
+    .icon-btn {
+      height: 27px; padding: 0 8px; border-radius: 6px;
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 11.5px; font-weight: 500; color: var(--text-2);
+      background: var(--surface); border: 1px solid var(--border);
+      transition: all 0.12s ease;
+    }
+    .icon-btn:hover { color: var(--text); background: var(--surface-2); border-color: var(--border-strong); }
+    .icon-btn.active-in { color: #c7d2fe; background: var(--indigo-soft); border-color: var(--indigo-bd); }
+
+    /* Main Shell */
+    .main-shell {
+      flex: 1; min-height: 0; width: 100%; max-width: 1840px; margin: 0 auto;
+      padding: 8px 14px 10px; display: flex; flex-direction: column; overflow: hidden;
+    }
+    .view { display: none; flex: 1; min-height: 0; }
+    .view.active { display: flex; flex-direction: column; }
+    .view.scroll-view.active { overflow-y: auto; padding-bottom: 24px; }
+
+    /* Segment & Brief Rail */
+    .segment-rail {
+      flex-shrink: 0; display: flex; align-items: center; gap: 8px;
+      padding: 5px 10px; margin-bottom: 8px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      overflow: hidden;
+    }
+    .rail-main-pinned {
+      display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
+      padding-right: 9px; border-right: 1px solid var(--border);
+    }
+    .rail-sub-scroll {
+      display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0;
+      overflow-x: auto; white-space: nowrap; scrollbar-width: none;
+    }
+    .rail-sub-scroll::-webkit-scrollbar { display: none; }
+    .rail-label { font-size: 10px; font-weight: 600; color: var(--text-3); letter-spacing: 0.06em; margin-right: 2px; flex-shrink: 0; }
+    .seg-pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 11px; font-weight: 500; color: var(--text-2);
+      padding: 3px 8px; border-radius: 6px;
+      background: var(--bg); border: 1px solid var(--border);
+      transition: all 0.12s ease; font-variant-numeric: tabular-nums; flex-shrink: 0;
+    }
+    .seg-pill:hover { color: var(--text); border-color: var(--border-strong); }
+    .seg-pill.active { background: var(--surface-3); color: var(--text); border-color: var(--emerald-bd); }
+    .seg-pill.sub-pass { border-color: rgba(16,185,129,0.28); }
+    .seg-pill.sub-modal { border-color: var(--rose-bd); color: #fda4af; background: rgba(244,63,94,0.1); }
+    .seg-pill.sub-modal:hover { background: rgba(244,63,94,0.22); color: #fff; }
+    .seg-pill.sub-shift { border-color: var(--amber-bd); color: #fcd34d; background: rgba(245,158,11,0.1); }
+
+    .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+    .dot.em { background: var(--emerald); }
+    .dot.in { background: var(--indigo); }
+    .dot.am { background: var(--amber); }
+    .dot.ro { background: var(--rose); }
+    .dot.sk { background: var(--sky); }
+    .dot.pu { background: var(--purple); }
+    .dot.mu { background: var(--text-3); }
+
+    /* Middle Workspace (flex: 1, fills remaining viewport cleanly) */
+    .workspace {
+      flex: 1; min-height: 0;
+      display: grid; grid-template-columns: minmax(0, 1fr) 364px; gap: 8px;
+      margin-bottom: 8px;
+    }
+
+    /* Left: Pure Raw Video Stage */
+    .stage-panel {
+      min-height: 0; min-width: 0;
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .stage-canvas-area {
+      flex: 1; min-height: 0; background: #040406;
+      display: flex; align-items: center; justify-content: center;
+      position: relative; overflow: hidden;
+    }
+    .viewport-stage {
+      position: relative; width: 100%; height: 100%;
+      background: #000; overflow: hidden; user-select: none; cursor: pointer;
+    }
+    .viewport-stage video {
+      position: absolute; inset: 0; width: 100%; height: 100%;
+      object-fit: contain; background: #000; display: block;
+    }
+    .viewport-stage canvas {
+      position: absolute; inset: 0; width: 100%; height: 100%;
+      pointer-events: none; z-index: 5;
+    }
+    .viewport-stage.pure-mode .stage-hud-top,
+    .viewport-stage.pure-mode .event-banner,
+    .viewport-stage.pure-mode .caption-pill {
+      opacity: 0 !important; pointer-events: none;
+    }
+
+    .stage-hud-top {
+      position: absolute; top: 8px; left: 8px; right: 8px; z-index: 8;
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      pointer-events: none; transition: opacity 0.14s ease;
+    }
+    .badge {
+      display: inline-flex; align-items: center; gap: 4px;
+      font-size: 10.5px; font-weight: 500; font-family: var(--font-mono);
+      padding: 2.5px 7px; border-radius: 5px;
+      background: rgba(8, 8, 10, 0.78); backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 255, 255, 0.14); color: var(--text);
+      font-variant-numeric: tabular-nums; white-space: nowrap;
+    }
+    .badge.em { background: rgba(16, 185, 129, 0.18); border-color: var(--emerald-bd); color: #6ee7b7; }
+    .badge.in { background: rgba(99, 102, 241, 0.2); border-color: var(--indigo-bd); color: #c7d2fe; }
+    .badge.am { background: rgba(245, 158, 11, 0.2); border-color: var(--amber-bd); color: #fcd34d; }
+    .badge.ro { background: rgba(244, 63, 94, 0.22); border-color: var(--rose-bd); color: #fda4af; }
+    .badge.sk { background: rgba(56, 189, 248, 0.18); border-color: var(--sky-bd); color: #7dd3fc; }
+    .badge.mu { color: var(--text-2); }
+    .stage-hud-top .badge {
+      background: rgba(9, 10, 14, 0.86);
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+    }
+    .stage-hud-top .badge.em { background: rgba(6, 26, 20, 0.88); border-color: var(--emerald-bd); color: #6ee7b7; }
+    .stage-hud-top .badge.in { background: rgba(15, 16, 36, 0.88); border-color: var(--indigo-bd); color: #c7d2fe; }
+    .stage-hud-top .badge.mu { background: rgba(9, 10, 14, 0.86); color: #e4e4e7; }
+
+    /* Native Live Event Banner Toast over Raw Video */
+    .event-banner {
+      position: absolute; top: 38px; left: 50%; transform: translateX(-50%) translateY(-6px);
+      z-index: 9; pointer-events: none; max-width: min(86%, 640px);
+      padding: 5px 12px; border-radius: 99px;
+      background: rgba(10, 10, 14, 0.88); backdrop-filter: blur(12px);
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+      display: flex; align-items: center; gap: 7px;
+      font-size: 11.5px; font-weight: 500; color: var(--text);
+      opacity: 0; transition: opacity 0.16s ease, transform 0.16s ease;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .event-banner.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+    .event-banner.modal { border-color: var(--rose-bd); background: rgba(45, 10, 18, 0.9); color: #ffe4e6; }
+    .event-banner.shift { border-color: var(--amber-bd); background: rgba(44, 26, 6, 0.9); color: #fef3c7; }
+    .event-banner.goal { border-color: var(--sky-bd); background: rgba(8, 28, 42, 0.9); color: #e0f2fe; }
+    .event-banner.pass { border-color: var(--emerald-bd); background: rgba(6, 36, 26, 0.9); color: #d1fae5; }
+    .event-banner.cmp { border-color: rgba(192,132,252,0.45); background: rgba(30, 16, 48, 0.9); color: #f3e8ff; }
+
+    .caption-pill {
+      position: absolute; left: 10px; right: 10px; bottom: 10px; z-index: 8;
+      padding: 5px 10px; border-radius: 7px;
+      background: rgba(8, 8, 10, 0.86); backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      font-size: 11.5px; font-family: var(--font-mono); color: var(--text);
+      display: flex; align-items: center; gap: 8px;
+      pointer-events: none; transition: opacity 0.12s ease;
+    }
+    .caption-pill.hidden { opacity: 0; }
+    .caption-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+
+    /* Unified Single-Row Control Bar under Video */
+    .control-bar {
+      flex-shrink: 0;
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 5px 9px; border-top: 1px solid var(--border); background: var(--surface);
+      overflow-x: auto; scrollbar-width: none;
+    }
+    .control-bar::-webkit-scrollbar { display: none; }
+    .ctrl-group { display: flex; align-items: center; gap: 3.5px; flex-shrink: 0; }
+    .sep { width: 1px; height: 15px; background: var(--border); margin: 0 2px; flex-shrink: 0; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 3.5px;
+      font-size: 11px; font-weight: 500; color: var(--text-2);
+      padding: 3.5px 7px; border-radius: 6px;
+      background: var(--surface-2); border: 1px solid var(--border);
+      transition: all 0.12s ease; font-variant-numeric: tabular-nums; white-space: nowrap;
+    }
+    .btn:hover { color: var(--text); border-color: var(--border-strong); background: var(--surface-3); }
+    .btn.primary { background: var(--text); color: #09090b; border-color: var(--text); font-weight: 600; padding: 3.5px 10px; }
+    .btn.primary:hover { background: #e4e4e7; }
+    .btn.active-em { color: #6ee7b7; background: var(--emerald-soft); border-color: var(--emerald-bd); }
+    .btn.active-in { color: #c7d2fe; background: var(--indigo-soft); border-color: var(--indigo-bd); }
+    .btn.active-am { color: #fcd34d; background: var(--amber-soft); border-color: var(--amber-bd); }
+    .btn.active-sk { color: #7dd3fc; background: var(--sky-soft); border-color: var(--sky-bd); }
+
+    .speed-group {
+      display: inline-flex; align-items: center; gap: 1px; padding: 1.5px;
+      border-radius: 6px; background: var(--bg); border: 1px solid var(--border);
+    }
+    .speed-btn {
+      font-size: 10px; font-family: var(--font-mono); color: var(--text-2);
+      padding: 2.5px 5px; border-radius: 4px;
+    }
+    .speed-btn:hover { color: var(--text); }
+    .speed-btn.active { background: var(--surface-2); color: var(--text); box-shadow: inset 0 0 0 1px var(--border-strong); }
+    .timecode {
+      font-size: 10.5px; font-family: var(--font-mono); color: var(--text-2);
+      font-variant-numeric: tabular-nums; white-space: nowrap;
+    }
+
+    /* Right: Unified Fixed-Height Inspector */
+    .inspector-panel {
+      min-height: 0; background: var(--surface);
+      border: 1px solid var(--border); border-radius: var(--radius);
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .insp-head {
+      flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
+      padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--surface-2);
+    }
+    .insp-sec {
+      padding: 8px 11px; border-bottom: 1px solid var(--border); flex-shrink: 0;
+    }
+    .sec-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      margin-bottom: 4px;
+    }
+    .sec-label {
+      font-size: 10px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase;
+      color: var(--text-3);
+    }
+    .goal-line {
+      font-size: 12px; font-weight: 500; line-height: 1.38; color: var(--text);
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .stat-inline {
+      display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px;
+      font-size: 10.5px; font-family: var(--font-mono); color: var(--text-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .stat-pill {
+      padding: 1.5px 6px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border);
+    }
+    .stat-pill b { color: var(--text); font-weight: 600; }
+
+    /* Compact Quad Grid + KV Sparkline Side-by-Side */
+    .vision-row {
+      display: grid; grid-template-columns: 126px minmax(0, 1fr); gap: 7px; align-items: stretch;
+    }
+    .patch-box {
+      background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm);
+      padding: 4px 5px; display: flex; flex-direction: column; justify-content: space-between;
+    }
+    .patch-grid {
+      display: grid; grid-template-columns: repeat(10, 1fr); gap: 1px;
+      width: 100%; aspect-ratio: 20 / 11;
+    }
+    .patch-cell {
+      background: rgba(255,255,255,0.045); border-radius: 1px; cursor: pointer;
+      transition: background 0.08s ease;
+    }
+    .patch-cell:hover { outline: 1px solid rgba(255,255,255,0.55); z-index: 2; }
+    .patch-cell.on-sparse { background: var(--indigo); }
+    .patch-cell.on-kf { background: rgba(16, 185, 129, 0.56); }
+    .micro-foot {
+      display: flex; justify-content: space-between; font-size: 9.5px;
+      font-family: var(--font-mono); color: var(--text-3); margin-top: 3px;
+      font-variant-numeric: tabular-nums;
+    }
+    .spark-box {
+      background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm);
+      padding: 4px 7px; display: flex; flex-direction: column; justify-content: space-between;
+      cursor: pointer;
+    }
+    .spark-svg { width: 100%; height: 52px; display: block; overflow: visible; }
+
+    /* Compact Action, Auto-Collapsing <think> & Latency Waterfall */
+    .act-chip-line {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      padding: 5px 8px; border-radius: var(--radius-sm);
+      background: var(--bg); border: 1px solid var(--border);
+      font-family: var(--font-mono); font-size: 11px; color: var(--text);
+      margin-bottom: 5px;
+    }
+    .act-cmd-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; user-select: text; }
+    .think-scroll {
+      max-height: 78px; overflow-y: auto; margin-bottom: 5px;
+      padding: 5px 8px; border-radius: var(--radius-sm);
+      background: var(--bg); border: 1px solid var(--border);
+      font-family: var(--font-mono); font-size: 10.5px; line-height: 1.42; color: var(--text-2);
+      white-space: pre-wrap; word-break: break-word; user-select: text;
+    }
+    .think-scroll.empty { display: none; }
+    .ack-inline {
+      margin-bottom: 5px; font-size: 10.5px; font-family: var(--font-mono); color: #fcd34d;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .think-cursor {
+      display: inline-block; width: 5px; height: 11px; background: var(--indigo);
+      vertical-align: middle; margin-left: 2px; animation: blink 0.9s infinite;
+    }
+    @keyframes blink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+
+    .lat-bar {
+      height: 5px; border-radius: 99px; overflow: hidden; display: flex;
+      background: var(--bg); border: 1px solid var(--border); margin-bottom: 4px;
+    }
+    .lat-seg { height: 100%; transition: width 0.12s ease; }
+    .lat-legend {
+      display: flex; flex-wrap: wrap; gap: 7px;
+      font-size: 10px; font-family: var(--font-mono); color: var(--text-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .lat-item { display: inline-flex; align-items: center; gap: 3.5px; }
+
+    /* Docked Filterable Event Stream (fills remaining height cleanly, scrolls ONLY inside) */
+    .ev-dock {
+      flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+    }
+    .ev-filter-row {
+      flex-shrink: 0; display: flex; flex-wrap: wrap; gap: 4px;
+      padding: 6px 9px; border-bottom: 1px solid var(--border); background: var(--surface-2);
+    }
+    .ev-list-scroll { position: relative; flex: 1; min-height: 0; overflow-y: auto; background: var(--bg); }
+    .ev-row {
+      display: grid; grid-template-columns: 38px 44px minmax(0, 1fr); gap: 6px; align-items: baseline;
+      padding: 6px 9px; border-bottom: 1px solid rgba(255,255,255,0.04);
+      font-size: 10.5px; font-family: var(--font-mono); cursor: pointer;
+      transition: background 0.1s ease;
+    }
+    .ev-row:hover { background: rgba(255,255,255,0.04); }
+    .ev-row.active-row { background: rgba(16, 185, 129, 0.14); }
+    .ev-row-main { color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ev-row-sub { color: var(--text-3); font-size: 9.5px; margin-top: 2px; display: flex; gap: 6px; }
+
+    /* Bottom: Compact Multi-Track Interactive Timeline */
+    .timeline-card {
+      flex-shrink: 0;
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); overflow: hidden;
+    }
+    .tl-head {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 4px 11px; border-bottom: 1px solid var(--border);
+    }
+    .tl-scroll {
+      overflow-x: auto; position: relative; background: var(--bg);
+      padding: 6px 11px 7px;
+    }
+    .tl-canvas-wrap { position: relative; min-width: 100%; user-select: none; cursor: crosshair; }
+    .tl-track {
+      position: relative; display: grid; grid-template-columns: 58px minmax(0, 1fr);
+      align-items: center; gap: 8px; margin-bottom: 3.5px;
+    }
+    .tl-track:last-child { margin-bottom: 0; }
+    .tl-track-label { font-size: 9.5px; font-family: var(--font-mono); color: var(--text-3); text-align: right; }
+    .tl-lane {
+      position: relative; height: 20px; border-radius: 4px;
+      background: rgba(255, 255, 255, 0.025); border: 1px solid rgba(255, 255, 255, 0.05);
+      overflow: hidden;
+    }
+    .tl-lane.vis-lane { height: 28px; }
+    .tl-lane.ev-lane { height: 17px; }
+    .tl-seg-block {
+      position: absolute; top: 1px; bottom: 1px; border-radius: 3px;
+      padding: 0 5px; font-size: 9.5px; font-family: var(--font-mono);
+      display: flex; align-items: center; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+      background: rgba(99, 102, 241, 0.16); border: 1px solid rgba(99, 102, 241, 0.34); color: #e0e7ff;
+      cursor: pointer;
+    }
+    .tl-seg-block.passed { background: rgba(16, 185, 129, 0.16); border-color: rgba(16, 185, 129, 0.38); color: #a7f3d0; }
+    .tl-seg-block.neg { background: rgba(161, 161, 170, 0.14); border-color: rgba(161, 161, 170, 0.28); color: #d4d4d8; }
+    .tl-seg-block:hover { filter: brightness(1.22); }
+
+    .tl-vis-bar {
+      position: absolute; bottom: 0; width: 4px; border-radius: 2px 2px 0 0;
+      transform: translateX(-50%); cursor: pointer; opacity: 0.85;
+    }
+    .tl-vis-bar.kf { background: var(--emerald); width: 5px; }
+    .tl-vis-bar.sp { background: var(--indigo); }
+    .tl-vis-bar.active { opacity: 1; box-shadow: 0 0 0 1px #fff; }
+
+    .tl-ev-pin {
+      position: absolute; top: 50%; transform: translate(-50%, -50%);
+      width: 8px; height: 8px; border-radius: 50%; cursor: pointer;
+      border: 1.5px solid rgba(0,0,0,0.75);
+    }
+    .tl-ev-pin.goal { background: var(--sky); border-radius: 2px; transform: translate(-50%,-50%) rotate(45deg); width: 7px; height: 7px; }
+    .tl-ev-pin.modal { background: var(--rose); width: 9px; height: 9px; box-shadow: 0 0 7px rgba(244,63,94,0.85); }
+    .tl-ev-pin.act { background: var(--emerald); }
+    .tl-ev-pin.rej { background: var(--amber); }
+    .tl-ev-pin.cmp { background: var(--purple); border-radius: 2px; }
+
+    .tl-loop-shade, .tl-playhead-layer {
+      position: absolute; top: 0; bottom: 0; left: 66px; right: 0; pointer-events: none;
+    }
+    .tl-loop-shade { z-index: 4; }
+    .tl-loop-box {
+      position: absolute; top: 0; bottom: 0;
+      background: rgba(16, 185, 129, 0.08);
+      border-left: 1.5px dashed var(--emerald); border-right: 1.5px dashed var(--emerald);
+    }
+    .tl-playhead-layer { z-index: 10; }
+    .tl-playhead {
+      position: absolute; top: 0; bottom: 0; width: 1.5px; background: #fff;
+      box-shadow: 0 0 6px rgba(255, 255, 255, 0.8);
+    }
+    .tl-playhead::before {
+      content: ""; position: absolute; top: -3px; left: -3.5px;
+      width: 7px; height: 7px; border-radius: 2px; background: #fff; transform: rotate(45deg);
+    }
+    .tl-tooltip {
+      position: fixed; z-index: 90; pointer-events: none; display: none;
+      padding: 5px 8px; border-radius: 6px; font-size: 11px; font-family: var(--font-mono);
+      background: rgba(16, 16, 20, 0.96); border: 1px solid var(--border-strong); color: var(--text);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6); max-width: 340px; line-height: 1.4;
+    }
+
+    /* Compare & Benchmarks Views */
+    .cmp-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+    .cmp-toolbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 12px; border-radius: var(--radius);
+      background: var(--surface); border: 1px solid var(--border); margin-bottom: 10px;
+    }
+    .cmp-scrubber-wrap { flex: 1; min-width: 180px; display: flex; align-items: center; gap: 8px; }
+    .cmp-range { flex: 1; accent-color: var(--emerald); cursor: pointer; height: 4px; }
+    .cmp-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .cmp-pane { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; display: flex; flex-direction: column; }
+    .cmp-pane.after { border-color: var(--emerald-bd); }
+    .cmp-pane-head { padding: 8px 12px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .cmp-stage { position: relative; width: 100%; aspect-ratio: 20 / 11; background: #000; overflow: hidden; }
+    .cmp-stage.ratio-16-9 { aspect-ratio: 16 / 9; }
+    .cmp-stage video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+    .cmp-pane-foot {
+      padding: 6px 12px; border-top: 1px solid var(--border); background: var(--bg);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: 11px; font-family: var(--font-mono); color: var(--text-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .cmp-foot-act { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; color: var(--text); }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+    .kpi-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }
+    .kpi-label { font-size: 11.5px; color: var(--text-2); margin-bottom: 6px; }
+    .kpi-val-row { display: flex; align-items: baseline; gap: 8px; margin-bottom: 5px; }
+    .kpi-val { font-size: 24px; font-weight: 600; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+    .kpi-sub { font-size: 11.5px; color: var(--text-3); line-height: 1.4; }
+    .bench-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+    .bench-head { padding: 11px 16px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .bench-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    .bench-table th {
+      text-align: left; padding: 9px 16px; font-size: 10.5px; font-weight: 500;
+      color: var(--text-3); text-transform: uppercase; letter-spacing: 0.05em;
+      background: var(--bg); border-bottom: 1px solid var(--border);
+    }
+    .bench-table td { padding: 9.5px 16px; border-bottom: 1px solid rgba(255,255,255,0.05); font-variant-numeric: tabular-nums; }
+    .bench-table td.num { font-family: var(--font-mono); font-size: 12px; color: var(--text-2); }
+    .bench-table td.best { font-family: var(--font-mono); font-size: 12px; color: #6ee7b7; font-weight: 600; }
+    .bench-table tr.hi td:first-child { color: var(--text); font-weight: 500; }
+    .notes-card {
+      margin-top: 12px; padding: 13px 16px; background: var(--surface);
+      border: 1px solid var(--border); border-radius: var(--radius);
+    }
+
+    /* Native Experiment Brief Drawer & Shortcuts Modal */
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 100;
+      background: rgba(0, 0, 0, 0.78); backdrop-filter: blur(8px);
+      display: none; align-items: center; justify-content: center; padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .brief-box {
+      width: 100%; max-width: 720px; max-height: 84vh;
+      background: var(--surface); border: 1px solid var(--border-strong);
+      border-radius: 12px; display: flex; flex-direction: column; overflow: hidden;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+    }
+    .brief-head {
+      padding: 14px 18px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+      background: var(--surface-2);
+    }
+    .brief-body { padding: 16px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+    .brief-meta-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+    .brief-stat {
+      padding: 9px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border);
+    }
+    .brief-stat-k { font-size: 10px; color: var(--text-3); margin-bottom: 3px; text-transform: uppercase; letter-spacing: 0.04em; }
+    .brief-stat-v { font-size: 13px; font-weight: 600; font-family: var(--font-mono); color: var(--text); font-variant-numeric: tabular-nums; }
+    .brief-list { list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--text-2); line-height: 1.5; }
+    .brief-subtasks { display: flex; flex-direction: column; gap: 6px; }
+    .brief-sub-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 8px 10px; border-radius: 7px; background: var(--bg); border: 1px solid var(--border);
+      cursor: pointer; transition: border-color 0.12s ease;
+    }
+    .brief-sub-row:hover { border-color: var(--emerald-bd); background: var(--surface-2); }
+
+    .shortcuts-box {
+      width: 100%; max-width: 400px; background: var(--surface);
+      border: 1px solid var(--border-strong); border-radius: var(--radius); padding: 16px 18px;
+    }
+    .sc-row {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 7px 0; border-bottom: 1px solid var(--border); font-size: 12px; color: var(--text-2);
+    }
+    .sc-row:last-child { border-bottom: none; }
+    kbd {
+      font-family: var(--font-mono); font-size: 10.5px; color: var(--text);
+      background: var(--bg); border: 1px solid var(--border-strong); padding: 1.5px 6px; border-radius: 4px;
+    }
+    .toast {
+      position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%) translateY(10px);
+      background: var(--text); color: #09090b; font-size: 11.5px; font-weight: 600;
+      padding: 6px 14px; border-radius: 99px; opacity: 0; pointer-events: none;
+      transition: all 0.16s ease; z-index: 120;
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    @media (max-width: 1099px) {
+      body.fixed-console { height: auto; max-height: none; overflow: auto; }
+      .main-shell { overflow: visible; }
+      .workspace { grid-template-columns: 1fr; flex: none; }
+      .stage-canvas-area { height: auto; }
+      .viewport-stage { aspect-ratio: 20 / 11; height: auto; }
+      .inspector-panel { height: 470px; }
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+      .cmp-grid { grid-template-columns: 1fr; }
+      .brief-meta-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+    @media (max-width: 640px) {
+      .status-chip { display: none; }
+      .demo-select { max-width: 170px; }
+      .kpi-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body class="fixed-console">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+          </div>
+          <span class="brand-title">Qwen-Skydive</span>
+        </div>
+        <div class="demo-select-wrap">
+          <select id="demo-select" class="demo-select" aria-label="选择实验视频"></select>
+          <svg class="select-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+        </div>
+      </div>
+
+      <nav class="nav-pills" role="tablist">
+        <button class="nav-btn active" data-tab="console" role="tab">精洗控制台</button>
+        <button class="nav-btn" data-tab="compare" role="tab">前后对比</button>
+        <button class="nav-btn" data-tab="metrics" role="tab">量化基准</button>
+      </nav>
+
+      <div class="top-right">
+        <span class="status-chip"><span class="status-dot"></span><span id="hdr-status">纯净原画 · 1.0×</span></span>
+        <button class="icon-btn" id="btn-brief" title="实验任务与结论说明 (B)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+          <span>实验说明</span>
+        </button>
+        <button class="icon-btn" id="btn-shortcuts" title="快捷键 (?)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-shell">
+    <!-- TAB 1: FIXED-VIEWPORT TELEMETRY CONSOLE -->
+    <section class="view active" id="view-console">
+      <!-- Compact Segment & Subtask Jump Rail -->
+      <div class="segment-rail">
+        <div class="rail-main-pinned" id="main-seg-pills">
+          <span class="rail-label">主段</span>
+        </div>
+        <div class="rail-sub-scroll" id="sub-seg-pills"></div>
+      </div>
+
+      <!-- Fixed Middle Workspace: Pure Raw Stage (Left) + Unified Compact Inspector (Right) -->
+      <div class="workspace">
+        <div class="stage-panel">
+          <div class="stage-canvas-area">
+            <div class="viewport-stage" id="viewport-stage">
+              <video id="main-video" playsinline preload="auto"></video>
+              <canvas id="overlay-canvas"></canvas>
+              <div class="stage-hud-top">
+                <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+                  <span class="badge em" id="ov-model-badge">Tier A SFT-v2</span>
+                  <span class="badge in" id="ov-gate-badge">等待遥测</span>
+                </div>
+                <span class="badge mu" id="ov-time-badge">0.00s</span>
+              </div>
+              <div class="event-banner" id="event-banner">
+                <span class="dot ro" id="ev-banner-dot"></span>
+                <span id="ev-banner-text"></span>
+              </div>
+              <div class="caption-pill hidden" id="caption-pill">
+                <span class="badge em" id="cap-mode">WAIT</span>
+                <span class="caption-text" id="cap-text">—</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Unified Single-Row Control & Native Overlay Bar -->
+          <div class="control-bar">
+            <div class="ctrl-group">
+              <button class="btn primary" id="btn-play">播放</button>
+              <button class="btn" id="btn-frame-prev" title="后退 1 帧 (,)">-1帧</button>
+              <button class="btn" id="btn-frame-next" title="前进 1 帧 (.)">+1帧</button>
+              <button class="btn" id="btn-tick-prev" title="上一 Tick ([)">上Tick</button>
+              <button class="btn" id="btn-tick-next" title="下一 Tick (])">下Tick</button>
+              <button class="btn" id="btn-next-key" title="下个关键事件">下事件</button>
+              <div class="speed-group" id="speed-group">
+                <button class="speed-btn" data-rate="0.25">0.25×</button>
+                <button class="speed-btn" data-rate="0.5">0.5×</button>
+                <button class="speed-btn active" data-rate="1">1×</button>
+                <button class="speed-btn" data-rate="1.5">1.5×</button>
+                <button class="speed-btn" data-rate="2">2×</button>
+              </div>
+              <button class="btn" id="btn-loop" title="单段循环 (L)">循环</button>
+            </div>
+            <div class="ctrl-group">
+              <button class="btn active-in" id="tog-quads" title="Dual-Key 脏块网格 (G)">脏块</button>
+              <button class="btn" id="tog-spotlight" title="模型视野聚光灯 (S)">聚光灯</button>
+              <button class="btn active-em" id="tog-cursor" title="鼠标靶心 / 轨迹 / Guard [ack] (C)">靶心</button>
+              <button class="btn active-sk" id="tog-banner" title="实时事件横幅 (E)">横幅</button>
+              <button class="btn" id="tog-caption" title="底部实时字幕 (T)">字幕</button>
+              <button class="btn" id="tog-pure" title="隐藏全部叠加，仅看 100% 纯净原画 (V)">纯净</button>
+              <span class="sep"></span>
+              <span class="timecode" id="timecode">00.00s / 00.00s</span>
+              <button class="btn" id="btn-copy-link" title="复制当前精确时刻直链">直链</button>
+              <a class="btn" id="btn-download" download title="下载纯净原画 MP4">MP4</a>
+            </div>
+          </div>
+        </div>
+
+        <!-- Unified Fixed-Height Right Inspector -->
+        <aside class="inspector-panel">
+          <div class="insp-head">
+            <span class="sec-label" style="color:var(--text-2);letter-spacing:0.06em;">实时遥测 & 事件流</span>
+            <div style="display:flex;align-items:center;gap:5px;">
+              <span class="badge mu" id="insp-guard">IDLE</span>
+              <span class="badge in" id="insp-tick-badge">Tick —</span>
+            </div>
+          </div>
+
+          <!-- Active Goal & Core Counters -->
+          <div class="insp-sec">
+            <div class="sec-row" style="margin-bottom:3px;">
+              <span class="sec-label" id="insp-session-label">当前目标</span>
+              <span class="timecode" id="insp-res-badge">—</span>
+            </div>
+            <div class="goal-line" id="insp-goal">加载遥测中...</div>
+            <div class="stat-inline">
+              <span class="stat-pill">门控 <b id="insp-mode">—</b></span>
+              <span class="stat-pill">KV <b id="insp-kv">—</b></span>
+              <span class="stat-pill">脏区 <b id="insp-dirty">—</b></span>
+              <span class="stat-pill">省 <b id="insp-saved" style="color:#6ee7b7;">—</b></span>
+            </div>
+          </div>
+
+          <!-- Interactive Quad Grid + Clickable KV Curve -->
+          <div class="insp-sec">
+            <div class="sec-row">
+              <span class="sec-label">视觉门控 & KV 曲线</span>
+              <span class="timecode" id="insp-vis-tok">— tok</span>
+            </div>
+            <div class="vision-row">
+              <div class="patch-box">
+                <div class="patch-grid" id="mini-patch-grid"></div>
+                <div class="micro-foot"><span id="patch-grid-label">22×10</span><span id="patch-quad-cnt">0/220</span></div>
+              </div>
+              <div class="spark-box" id="kv-spark-wrap" title="点击 KV 曲线任意位置跳转">
+                <div class="micro-foot" style="margin-top:0;margin-bottom:2px;"><span>KV 趋势 (点击跳转)</span><span id="kv-max-label">max —</span></div>
+                <svg class="spark-svg" id="kv-spark-svg" viewBox="0 0 200 52" preserveAspectRatio="none"></svg>
+              </div>
+            </div>
+          </div>
+
+          <!-- Current Output, Auto-Collapsing <think>, Guard Ack & Latency Waterfall -->
+          <div class="insp-sec">
+            <div class="sec-row">
+              <span class="sec-label">本轮输出 & 推理延迟</span>
+              <div style="display:flex;align-items:center;gap:5px;">
+                <span class="timecode" id="insp-lat-total">— ms</span>
+                <button class="btn" id="btn-copy-raw" style="padding:1px 6px;font-size:10px;">复制</button>
+              </div>
+            </div>
+            <div class="act-chip-line">
+              <span class="act-cmd-txt" id="insp-act">—</span>
+            </div>
+            <div class="think-scroll empty" id="insp-think"></div>
+            <div class="ack-inline" id="insp-ack" style="display:none;"></div>
+            <div class="lat-bar">
+              <div class="lat-seg" id="lat-vit" style="background:var(--emerald);width:0%;"></div>
+              <div class="lat-seg" id="lat-ext" style="background:var(--indigo);width:0%;"></div>
+              <div class="lat-seg" id="lat-dec" style="background:var(--sky);width:0%;"></div>
+              <div class="lat-seg" id="lat-grd" style="background:var(--amber);width:0%;"></div>
+            </div>
+            <div class="lat-legend">
+              <span class="lat-item"><span class="dot em"></span>ViT <b id="lv-vit">0</b></span>
+              <span class="lat-item"><span class="dot in"></span>Ext <b id="lv-ext">0</b></span>
+              <span class="lat-item"><span class="dot sk"></span>Dec <b id="lv-dec">0</b></span>
+              <span class="lat-item"><span class="dot am"></span>Grd <b id="lv-grd">0</b></span>
+            </div>
+          </div>
+
+          <!-- Docked Filterable Event Stream -->
+          <div class="ev-dock">
+            <div class="ev-filter-row" id="ledger-filters">
+              <button class="btn active-in" data-lf="all">全 <span id="ev-tab-cnt" style="opacity:.75;">(0)</span></button>
+              <button class="btn" data-lf="action">动作</button>
+              <button class="btn" data-lf="kf">KF</button>
+              <button class="btn" data-lf="special">弹窗/拒收</button>
+              <button class="btn" data-lf="think">思考</button>
+            </div>
+            <div class="ev-list-scroll" id="ledger-wrap"></div>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Bottom Fixed Compact Multi-Track Interactive Timeline -->
+      <div class="timeline-card">
+        <div class="tl-head">
+          <div class="ctrl-group">
+            <span class="sec-label" style="color:var(--text-2);">多轨精洗时间轴</span>
+            <span style="font-size:10px;color:var(--text-3);">点击/拖拽精洗 · 双击任务块单段循环</span>
+          </div>
+          <div class="ctrl-group">
+            <div class="lat-legend" style="margin-right:8px;">
+              <span class="lat-item"><span class="dot em"></span>KF</span>
+              <span class="lat-item"><span class="dot in"></span>Sparse</span>
+              <span class="lat-item"><span class="dot ro"></span>弹窗/事件</span>
+              <span class="lat-item"><span class="dot am"></span>拒收</span>
+              <span class="lat-item"><span class="dot pu"></span>压缩</span>
+            </div>
+            <div class="speed-group" id="tl-zoom-group">
+              <button class="speed-btn active" data-zoom="1">1×</button>
+              <button class="speed-btn" data-zoom="2">2×</button>
+              <button class="speed-btn" data-zoom="4">4×</button>
+            </div>
+          </div>
+        </div>
+        <div class="tl-scroll" id="tl-scroll">
+          <div class="tl-canvas-wrap" id="tl-wrap">
+            <div class="tl-loop-shade" id="tl-loop-shade"></div>
+            <div class="tl-playhead-layer"><div class="tl-playhead" id="tl-playhead" style="left:0%;"></div></div>
+            <div class="tl-track">
+              <div class="tl-track-label">任务段落</div>
+              <div class="tl-lane" id="lane-segments"></div>
+            </div>
+            <div class="tl-track">
+              <div class="tl-track-label">流式视觉</div>
+              <div class="tl-lane vis-lane" id="lane-vision"></div>
+            </div>
+            <div class="tl-track">
+              <div class="tl-track-label">事件标记</div>
+              <div class="tl-lane ev-lane" id="lane-events"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: SYNCHRONIZED BEFORE/AFTER COMPARE (100% PURE RAW VIDEOS) -->
+    <section class="view scroll-view" id="view-compare">
+      <div class="cmp-header">
+        <div>
+          <h2 style="font-size:15.5px;font-weight:600;letter-spacing:-0.02em;" id="cmp-title">前后同步对比</h2>
+          <p style="font-size:12px;color:var(--text-2);margin-top:2px;" id="cmp-subtitle"></p>
+        </div>
+        <div class="ctrl-group" id="cmp-tabs"></div>
+      </div>
+
+      <div class="cmp-toolbar">
+        <div class="ctrl-group">
+          <button class="btn primary" id="cmp-play">同步播放</button>
+          <button class="btn" id="cmp-restart">归零</button>
+          <button class="btn" id="cmp-fprev">-1帧</button>
+          <button class="btn" id="cmp-fnext">+1帧</button>
+        </div>
+        <div class="cmp-scrubber-wrap">
+          <input type="range" class="cmp-range" id="cmp-range" min="0" max="1000" value="0" />
+          <span class="timecode" id="cmp-time">00.0s / 00.0s</span>
+        </div>
+        <div class="speed-group" id="cmp-speed-group">
+          <button class="speed-btn" data-rate="0.5">0.5×</button>
+          <button class="speed-btn active" data-rate="1">1×</button>
+          <button class="speed-btn" data-rate="1.5">1.5×</button>
+          <button class="speed-btn" data-rate="2">2×</button>
+        </div>
+      </div>
+
+      <div class="cmp-grid">
+        <div class="cmp-pane">
+          <div class="cmp-pane-head">
+            <span style="font-size:12.5px;font-weight:500;" id="cmp-left-title">BEFORE</span>
+            <span class="badge mu" id="cmp-left-badge">BEFORE · Batch-0</span>
+          </div>
+          <div class="cmp-stage" id="cmp-stage-left">
+            <video id="cmp-left" playsinline preload="metadata"></video>
+          </div>
+          <div class="cmp-pane-foot">
+            <span class="badge mu" id="cmp-left-gate">—</span>
+            <span class="cmp-foot-act" id="cmp-left-act">加载中...</span>
+            <span id="cmp-left-kv">KV —</span>
+          </div>
+        </div>
+        <div class="cmp-pane after">
+          <div class="cmp-pane-head">
+            <span style="font-size:12.5px;font-weight:500;" id="cmp-right-title">AFTER</span>
+            <span class="badge em" id="cmp-right-badge">AFTER · Tier A 最新</span>
+          </div>
+          <div class="cmp-stage" id="cmp-stage-right">
+            <video id="cmp-right" playsinline preload="metadata"></video>
+          </div>
+          <div class="cmp-pane-foot">
+            <span class="badge em" id="cmp-right-gate">—</span>
+            <span class="cmp-foot-act" id="cmp-right-act">加载中...</span>
+            <span id="cmp-right-kv">KV —</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="bench-card" style="margin-top:12px;padding:12px 16px;">
+        <div class="sec-label" style="margin-bottom:6px;">核心修复要点</div>
+        <ul id="cmp-takeaways" class="brief-list"></ul>
+      </div>
+    </section>
+
+    <!-- TAB 3: QUANTITATIVE BENCHMARKS -->
+    <section class="view scroll-view" id="view-metrics">
+      <div class="kpi-grid" id="kpi-grid"></div>
+      <div class="bench-card">
+        <div class="bench-head">
+          <h2 style="font-size:14px;font-weight:600;" id="bench-title">全套评测对比（Batch-0 vs Tier A SFT-v1 vs Tier A SFT-v2）</h2>
+          <span class="badge in" id="bench-subtitle">seed=42 · 独立审计通过</span>
+        </div>
+        <table class="bench-table">
+          <thead>
+            <tr id="bench-thead"><th>评测维度</th><th>Batch-0 SFT-v2</th><th>Tier A SFT-v1</th><th>Tier A SFT-v2</th></tr>
+          </thead>
+          <tbody id="bench-tbody"></tbody>
+        </table>
+      </div>
+      <div class="notes-card" id="bench-notes-card" style="display:none;">
+        <div class="sec-label" style="margin-bottom:7px;">实验诊断与下一阶段计划</div>
+        <ul id="bench-notes" class="brief-list"></ul>
+      </div>
+    </section>
+  </main>
+
+  <div class="tl-tooltip" id="tl-tooltip"></div>
+
+  <!-- Native Experiment Brief Modal -->
+  <div class="modal-backdrop" id="brief-modal">
+    <div class="brief-box">
+      <div class="brief-head">
+        <div>
+          <div style="display:flex;align-items:center;gap:7px;margin-bottom:4px;">
+            <span class="badge em" id="brief-tag">Tier A SFT-v2</span>
+            <span class="badge mu" id="brief-mode-badge">100% 纯净原画 · 1.0×</span>
+          </div>
+          <h2 style="font-size:15px;font-weight:600;letter-spacing:-0.01em;" id="brief-title">实验说明</h2>
+        </div>
+        <button class="btn" id="close-brief">关闭 (Esc)</button>
+      </div>
+      <div class="brief-body">
+        <p style="font-size:12.5px;color:var(--text-2);line-height:1.55;" id="brief-summary"></p>
+        <div class="brief-meta-grid" id="brief-stats"></div>
+        <div id="brief-findings-wrap" style="display:none;">
+          <div class="sec-label" style="margin-bottom:6px;">关键发现</div>
+          <ul class="brief-list" id="brief-findings"></ul>
+        </div>
+        <div>
+          <div class="sec-label" style="margin-bottom:6px;">任务段落与评测结果（点击跳转至对应时刻）</div>
+          <div class="brief-subtasks" id="brief-subtasks"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Shortcuts Modal -->
+  <div class="modal-backdrop" id="shortcuts-modal">
+    <div class="shortcuts-box">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <strong style="font-size:13px;">精洗控制台快捷键</strong>
+        <button class="btn" id="close-shortcuts">Esc</button>
+      </div>
+      <div class="sc-row"><span>播放 / 暂停</span><kbd>Space</kbd></div>
+      <div class="sc-row"><span>逐帧步进（±1 帧 / 33ms）</span><span><kbd>,</kbd> <kbd>.</kbd></span></div>
+      <div class="sc-row"><span>逐 Tick 步进（模型唤醒点）</span><span><kbd>[</kbd> <kbd>]</kbd></span></div>
+      <div class="sc-row"><span>快退 / 快进 5 秒</span><span><kbd>←</kbd> <kbd>→</kbd></span></div>
+      <div class="sc-row"><span>单段循环</span><kbd>L</kbd></div>
+      <div class="sc-row"><span>脏块 / 聚光灯 / 靶心 / 横幅 / 字幕</span><span><kbd>G</kbd> <kbd>S</kbd> <kbd>C</kbd> <kbd>E</kbd> <kbd>T</kbd></span></div>
+      <div class="sc-row"><span>100% 纯净原画模式（隐藏全部叠加）</span><kbd>V</kbd></div>
+      <div class="sc-row"><span>打开 / 关闭实验说明</span><kbd>B</kbd></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast">已复制</div>
+
+  <script>
+    const state = {
+      manifest: null,
+      demo: null,
+      norm: null,
+      traceCache: {},
+      tab: "console",
+      rate: 1,
+      fps: 30,
+      zoom: 1,
+      ledgerFilter: "all",
+      activeSegIdx: -1,
+      loopRange: null,
+      loopOn: false,
+      lastTickIdx: -1,
+      overlays: { quads: true, spotlight: false, cursor: true, banner: true, caption: false, pure: false },
+      cmpIndex: 0,
+      cmpRate: 1,
+      cmpLeftNorm: null,
+      cmpRightNorm: null,
+      rafId: null,
+    };
+
+    const $ = (s) => document.querySelector(s);
+    const $$ = (s) => Array.from(document.querySelectorAll(s));
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+    }
+
+    function showToast(msg) {
+      const t = $("#toast");
+      t.textContent = msg;
+      t.classList.add("show");
+      clearTimeout(showToast._id);
+      showToast._id = setTimeout(() => t.classList.remove("show"), 1700);
+    }
+
+    function setTab(tab) {
+      state.tab = tab;
+      $$(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+      $$(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + tab));
+      document.body.classList.toggle("fixed-console", tab === "console");
+      if (tab !== "console") $("#main-video").pause();
+      if (tab !== "compare") {
+        $("#cmp-left").pause(); $("#cmp-right").pause();
+        $("#cmp-play").textContent = "同步播放";
+      }
+      if (tab === "compare") syncCompareFooters();
+    }
+
+    /* Compute exact letterboxed content rect of <video> inside stage (in canvas DPR pixels) */
+    function getVideoContentBox(vid, cw, ch) {
+      const res = state.norm?.videoRes || state.demo?.resolution || [1280, 704];
+      const vw = vid.videoWidth || res[0] || 1280;
+      const vh = vid.videoHeight || res[1] || 704;
+      const vr = vw / Math.max(1, vh);
+      const cr = cw / Math.max(1, ch);
+      let ow, oh, ox, oy;
+      if (cr > vr) {
+        oh = ch; ow = ch * vr;
+        ox = (cw - ow) * 0.5; oy = 0;
+      } else {
+        ow = cw; oh = cw / vr;
+        ox = 0; oy = (ch - oh) * 0.5;
+      }
+      return { ox, oy, ow, oh, vw, vh };
+    }
+
+    function scaleNormCoord(val) {
+      return val <= 1.05 ? val : val / 1000;
+    }
+
+    function normalizeTrace(demo, raw) {
+      const chCard = typeof raw.chapter_card_s === "number" ? raw.chapter_card_s : 0;
+      const parity = raw.render_parity || null;
+      const videoRes = Array.isArray(raw.video_resolution) ? raw.video_resolution
+        : (raw.width && raw.height ? [raw.width, raw.height] : (demo.resolution || (demo.kind === "video" ? [1280, 720] : [1280, 704])));
+      const segments = [];
+      const allTicks = [];
+      const allEvents = [];
+      const subtasks = [];
+
+      /* Special handler for Demo 2 S3 mid-think interrupt (clean_stages + pos_branch / neg_branch) */
+      if (!raw.sessions && !raw.clips && !raw.ticks && (raw.pos_branch || raw.neg_branch)) {
+        const gH = (raw.grid_hw && raw.grid_hw[0]) || 22;
+        const gW = (raw.grid_hw && raw.grid_hw[1]) || 40;
+        const maxQuads = gH * Math.max(1, Math.round(gW / 4));
+        const stages = Array.isArray(raw.clean_stages) && raw.clean_stages.length ? raw.clean_stages : [
+          { stage: "base_open_think", video_t_start_s: 0.0, video_t_end_s: 2.5 },
+          { stage: "pos_blocking_modal", video_t_start_s: 2.5, video_t_end_s: 6.5 },
+          { stage: "neg_benign_corner", video_t_start_s: 6.5, video_t_end_s: 10.0 },
+        ];
+        const totalEst = parity?.mp4_dur_s || stages[stages.length - 1].video_t_end_s || 10.0;
+        const stageDefs = [
+          { key: "base_open_think", label: "阶段 1 · 思考中基准态", branch: null, kind: "base" },
+          { key: "pos_blocking_modal", label: "阶段 2 · 正例未见过弹窗打断", branch: raw.pos_branch, kind: "pos" },
+          { key: "neg_benign_corner", label: "阶段 3 · 负例良性微变化不打断", branch: raw.neg_branch, kind: "neg" },
+        ];
+        stageDefs.forEach((sd, si) => {
+          const st = stages.find((x) => x.stage === sd.key) || stages[si];
+          if (!st) return;
+          const start = st.video_t_start_s;
+          const end = st.video_t_end_s;
+          const dur = Math.max(0.1, end - start);
+          const b = sd.branch;
+          const kvLen = b ? (b.kv_final || b.kv_after_open || 1400) : (raw.pos_branch?.kv_after_open || 1050);
+          const cont = b ? (b.continuation || "") : "";
+          const thinkTxt = b ? ((raw.open_clause || "") + "\n→ 帧注入后续写：\n" + cont) : (raw.open_clause || "");
+          const actTxt = b ? (b.action_cmd || (b.pivoted ? "⚡ PIVOT → 处理未见过弹窗" : "继续原任务（忽略良性刷新）")) : "<think> 正在推理原任务（等待中途帧插入）";
+          const tk = {
+            globalIdx: allTicks.length, segIdx: si, tickIdx: si,
+            vStart: start, vDecStart: start, vDecEnd: end, vEnd: end, relTs: 0,
+            goal: raw.goal || "", subtaskId: raw.modal_template_id || "s3", subtaskIdx: si,
+            gridH: gH, gridW: gW, maxQuads,
+            isKeyframe: b ? Boolean(b.is_keyframe) : true,
+            quadCoords: b && Array.isArray(b.quad_coords) ? b.quad_coords : [],
+            numQuads: b ? (b.num_quads ?? (b.quad_coords?.length || 0)) : maxQuads,
+            dirtyRatio: b ? (typeof b.dirty_ratio === "number" ? b.dirty_ratio : (b.is_keyframe ? 1.0 : 0)) : 1.0,
+            visFed: b ? (b.vis_tokens_fed ?? gH * gW) : gH * gW,
+            visDense: gH * gW, cumVisFed: gH * gW, cumVisDense: gH * gW * (si + 1),
+            kvLen, rawOut: cont || raw.open_clause || "", think: thinkTxt, action: actTxt,
+            actionType: b ? (b.pivoted ? "act" : "wait") : "think",
+            clickXY: b && Array.isArray(b.click_xy_norm) ? b.click_xy_norm : null,
+            prevClickXY: null,
+            guard: sd.kind === "base" ? "MID-THINK" : (b?.pivoted ? "S3 PIVOT ✓" : "BENIGN IGNORE ✓"),
+            guardDelta: null, ack: "",
+            vitMs: raw.vit_ms || 0, extMs: 0, decMs: b?.decode_ms_per_tok ? b.decode_ms_per_tok * 18 : 0,
+            decMsTok: b?.decode_ms_per_tok || 0, grdMs: 0, totMs: raw.vit_ms || 0,
+            isAct: Boolean(b?.pivoted), isSay: false, isRej: false, isComp: false,
+            isModal: sd.kind === "pos", hasThink: true,
+          };
+          allTicks.push(tk);
+          if (sd.kind === "pos") {
+            allEvents.push({ t: start, type: "modal", segIdx: si, banner: true, label: `⚡ 未见过弹窗中途插入：${raw.modal_title || raw.modal_template_id}（模型立即打断转向）` });
+          } else if (sd.kind === "neg") {
+            allEvents.push({ t: start, type: "pass", segIdx: si, banner: true, label: "✓ 良性角落刷新插入：模型精准忽略、零误打断" });
+          } else {
+            allEvents.push({ t: start, type: "goal", segIdx: si, banner: true, label: `原任务思考中：${(raw.goal || "").slice(0, 48)}` });
+          }
+          subtasks.push({
+            segIdx: si, label: sd.label, goal: raw.goal || "",
+            passed: sd.kind === "base" ? true : (sd.kind === "pos" ? Boolean(b?.pivoted) : !Boolean(b?.pivoted)),
+            isNeg: sd.kind === "neg", start, end,
+          });
+          segments.push({ idx: si, label: sd.label, start, end, dur, gridH: gH, gridW: gW, ticks: [tk], passed: 1, total: 1 });
+        });
+        return { totalDur: totalEst, chCard: 0, videoRes, segments, ticks: allTicks, events: allEvents, subtasks };
+      }
+
+      const rawGroups = raw.sessions || raw.clips || (raw.ticks ? [raw] : []);
+      let cursor = 0;
+
+      rawGroups.forEach((g, gi) => {
+        const pInfo = parity && (parity.sessions?.[gi] || parity.clips?.[gi]);
+        const rawTicks = g.ticks || [];
+        const lastTkEnd = rawTicks.length ? Math.max(...rawTicks.map((t) => t.t_turn_end_s || (t.timestamp_s + 0.5) || 0)) : 8;
+        const segDur = pInfo?.rendered_dur_s || g.session_wall_dur_s || g.clip_wall_dur_s || g.rendered_dur_s || g.t_end_s || lastTkEnd || 8;
+        const explicitOff = typeof g.video_offset_s === "number" ? g.video_offset_s : (typeof pInfo?.video_offset_s === "number" ? pInfo.video_offset_s : null);
+        const start = explicitOff !== null ? explicitOff : (cursor + chCard);
+        const end = start + segDur;
+        cursor = end;
+
+        const gridH = (g.grid_hw && g.grid_hw[0]) || (raw.grid_hw && raw.grid_hw[0]) || (demo.kind === "video" ? 11 : 22);
+        const gridW = (g.grid_hw && g.grid_hw[1]) || (raw.grid_hw && raw.grid_hw[1]) || (demo.kind === "video" ? 20 : 40);
+        const maxQuads = gridH * Math.max(1, Math.round(gridW / 4));
+
+        let segLabel = "主段 " + (gi + 1);
+        if (g.session_name) {
+          segLabel = g.session_name.includes("file_manager") ? "会话 A · file_manager"
+            : (g.session_name.includes("crm") ? "会话 B · 复杂 CRM" : (g.session_title_zh || g.session_name));
+        } else if (g.clip_name) {
+          segLabel = `片段 ${gi + 1} · ${g.app_id || g.clip_name}`;
+        } else if (g.id) {
+          segLabel = g.sample_role === "wait_only_negative" ? "Clip A · 静默负例"
+            : (g.sample_role === "positive" ? "Clip B · 真实触发" : g.id);
+        }
+
+        const segTicks = [];
+        let prevKv = 0;
+        rawTicks.forEach((tk, ti) => {
+          const ts = typeof tk.timestamp_s === "number" ? tk.timestamp_s : (ti * (segDur / Math.max(1, rawTicks.length)));
+          const hasExplicitVideoT = typeof tk.video_t_start_s === "number";
+          const vStart = hasExplicitVideoT ? tk.video_t_start_s : (start + ts);
+          const vDecStart = hasExplicitVideoT ? vStart : (start + (typeof tk.t_decode_start_s === "number" ? tk.t_decode_start_s : ts));
+          const vDecEnd = hasExplicitVideoT ? (tk.video_t_end_s ?? (vStart + 0.8)) : (start + (typeof tk.t_decode_end_s === "number" ? tk.t_decode_end_s : ts + 0.15));
+          const vEnd = hasExplicitVideoT ? (tk.video_t_end_s ?? (vStart + 1.0)) : (start + (typeof tk.t_turn_end_s === "number" ? tk.t_turn_end_s : (ts + 0.4)));
+          const rawOut = tk.raw_out_str || tk.action_cmd || "";
+          const think = tk.think_text || "";
+          const action = tk.action_cmd || (rawOut.includes("<|say|>") ? rawOut : "");
+          const guard = tk.guard_status || "";
+          const isRej = guard.toUpperCase().includes("REJECT");
+          const isSay = Boolean(tk.triggered) || rawOut.includes("<|say|>");
+          const isAct = Boolean(action && action !== "<|wait|>") || isSay || rawOut.includes("<|act|>");
+          const kvLen = typeof tk.kv_len === "number" ? tk.kv_len : 0;
+          const isComp = prevKv > 0 && kvLen > 0 && (prevKv - kvLen > 120);
+          prevKv = kvLen;
+
+          const normTk = {
+            globalIdx: allTicks.length,
+            segIdx: gi,
+            tickIdx: tk.tick_idx ?? ti,
+            vStart, vDecStart, vDecEnd, vEnd,
+            relTs: ts,
+            goal: tk.active_goal || g.instruction || g.goal || raw.goal || "",
+            subtaskId: tk.subtask_id || g.template_id || "",
+            subtaskIdx: tk.subtask_idx ?? null,
+            gridH, gridW, maxQuads,
+            isKeyframe: Boolean(tk.is_keyframe),
+            quadCoords: Array.isArray(tk.quad_coords) ? tk.quad_coords : [],
+            numQuads: tk.num_quads ?? (tk.is_keyframe ? maxQuads : (tk.quad_coords?.length || 0)),
+            dirtyRatio: typeof tk.dirty_ratio === "number" ? tk.dirty_ratio : (tk.is_keyframe ? 1.0 : 0),
+            visFed: tk.vis_tokens_fed ?? 0,
+            visDense: tk.vis_tokens_dense ?? (gridH * gridW),
+            cumVisFed: tk.cum_vis_fed ?? 0,
+            cumVisDense: tk.cum_vis_dense ?? 0,
+            kvLen,
+            rawOut, think, action,
+            actionType: tk.action_type || (isSay ? "say" : (isAct ? "act" : "wait")),
+            clickXY: Array.isArray(tk.click_xy_norm) ? tk.click_xy_norm : null,
+            prevClickXY: Array.isArray(tk.prev_click_xy_norm) ? tk.prev_click_xy_norm : null,
+            guard, guardDelta: tk.guard_delta,
+            ack: tk.ack_text || "",
+            vitMs: tk.vit_ms || 0,
+            extMs: tk.extend_ms || 0,
+            decMs: tk.decode_ms || 0,
+            decMsTok: tk.decode_ms_per_tok || 0,
+            grdMs: tk.guard_ms || 0,
+            totMs: tk.turn_total_ms || ((tk.vit_ms || 0) + (tk.extend_ms || 0) + (tk.decode_ms || 0) + (tk.guard_ms || 0)),
+            isAct, isSay, isRej, isComp, isModal: false,
+            hasThink: think.trim().length > 0,
+          };
+          segTicks.push(normTk);
+          allTicks.push(normTk);
+
+          if (isComp) allEvents.push({ t: vStart, type: "cmp", segIdx: gi, banner: true, label: `主动 KV 压缩 → ${kvLen.toLocaleString()} tok` });
+          if (isRej) allEvents.push({ t: vStart, type: "rej", segIdx: gi, banner: true, label: `Fresh-Frame Guard 拒收 (${action || "act"})` });
+          else if (isSay) allEvents.push({ t: vStart, type: "pass", segIdx: gi, banner: true, label: `实时播报：${(action || rawOut).replace(/<\|\/?say\|>/g, "").slice(0, 56)}` });
+          else if (isAct) allEvents.push({ t: vStart, type: "act", segIdx: gi, banner: false, label: action || rawOut.slice(0, 48) });
+        });
+
+        (g.user_events || []).forEach((ev) => {
+          const evT = start + (ev.t_s || 0);
+          const kind = ev.kind || "";
+          const lbl = ev.label_zh || ev.text || kind;
+          const isModal = kind.includes("modal") || lbl.includes("弹窗");
+          const isShift = kind.includes("shift") || lbl.includes("漂移");
+          const isPass = kind === "subtask_pass" || lbl.includes("校验通过");
+          allEvents.push({
+            t: evT,
+            type: isModal ? "modal" : (isShift ? "shift" : (isPass ? "pass" : "goal")),
+            segIdx: gi, banner: true, label: lbl,
+          });
+          if (isModal) {
+            const near = segTicks.find((tk) => tk.vStart >= evT - 0.12);
+            if (near) near.isModal = true;
+          }
+        });
+
+        if (typeof g.t_vis_s === "number") {
+          allEvents.push({ t: start + g.t_vis_s, type: "modal", segIdx: gi, banner: true, label: `真值事件起点 t_vis = ${g.t_vis_s.toFixed(1)}s` });
+        }
+
+        if (Array.isArray(g.subtask_results) && g.subtask_results.length) {
+          let prevEnd = start;
+          g.subtask_results.forEach((sr, si) => {
+            const subTicks = segTicks.filter((tk) => tk.subtaskIdx === si);
+            const sStart = subTicks.length ? subTicks[0].vStart : prevEnd;
+            const sEnd = typeof sr.t_done_s === "number" ? (start + sr.t_done_s) : (subTicks.length ? subTicks[subTicks.length - 1].vEnd : end);
+            prevEnd = Math.max(sEnd, sStart + 0.4);
+            subtasks.push({
+              segIdx: gi,
+              label: `${si + 1}. ${sr.template_id}${sr.passed ? " ✓" : ""}`,
+              goal: sr.goal,
+              passed: Boolean(sr.passed),
+              start: sStart,
+              end: Math.min(end, Math.max(sStart + 0.35, sEnd)),
+            });
+          });
+        } else {
+          subtasks.push({
+            segIdx: gi,
+            label: segLabel + (g.solved ? " ✓" : ""),
+            goal: g.instruction || g.goal || raw.goal || "",
+            passed: typeof g.solved === "boolean" ? g.solved : (g.sample_role === "wait_only_negative" ? ((g.num_triggers || 0) === 0) : ((g.num_triggers || 0) > 0)),
+            isNeg: g.sample_role === "wait_only_negative",
+            start, end,
+          });
+        }
+
+        segments.push({
+          idx: gi, label: segLabel, start, end, dur: segDur,
+          gridH, gridW, ticks: segTicks,
+          passed: g.subtasks_passed ?? (g.solved ? 1 : null),
+          total: g.subtasks_total ?? (typeof g.solved === "boolean" ? 1 : null),
+          visSavedPct: g.vis_saved_pct,
+          finalKv: g.final_kv_len,
+          numTriggers: g.num_triggers,
+          sampleRole: g.sample_role,
+        });
+      });
+
+      allEvents.sort((a, b) => a.t - b.t);
+      const totalDur = parity?.mp4_dur_s || cursor || 10;
+      return { totalDur, chCard, videoRes, segments, ticks: allTicks, events: allEvents, subtasks };
+    }
+
+    function buildMiniPatchGrid(gridH = 22, gridW = 40) {
+      const qCols = Math.max(1, Math.round(gridW / 4));
+      const el = $("#mini-patch-grid");
+      const key = `${gridH}x${qCols}`;
+      if (el.dataset.hw === key) return;
+      el.dataset.hw = key;
+      el.style.gridTemplateColumns = `repeat(${qCols}, 1fr)`;
+      el.style.aspectRatio = `${gridW} / ${gridH}`;
+      let html = "";
+      for (let r = 0; r < gridH; r++) {
+        for (let qc = 0; qc < qCols; qc++) {
+          const c = qc * 4;
+          html += `<div class="patch-cell" data-r="${r}" data-c="${c}" title="Quad [${r}, ${c}..${c+3}] — 点击跳转至该区域变脏的 Tick"></div>`;
+        }
+      }
+      el.innerHTML = html;
+      $("#patch-grid-label").textContent = `${gridH}×${qCols}q`;
+
+      el.querySelectorAll(".patch-cell").forEach((cell) => {
+        cell.addEventListener("click", () => {
+          if (!state.norm) return;
+          const tr = Number(cell.dataset.r), tc = Number(cell.dataset.c);
+          const ticks = state.activeSegIdx >= 0 ? state.norm.segments[state.activeSegIdx].ticks : state.norm.ticks;
+          const curT = $("#main-video").currentTime || 0;
+          const matches = ticks.filter((tk) => !tk.isKeyframe && tk.quadCoords.some(([r, c]) => r === tr && c === tc));
+          if (!matches.length) { showToast(`区域 [${tr},${tc}] 在当前段无稀疏脏块命中`); return; }
+          const next = matches.find((tk) => tk.vStart > curT + 0.06) || matches[0];
+          seekTo(next.vStart, true);
+          showToast(`定位脏块 [${tr},${tc}] → Tick #${next.tickIdx} (${next.relTs.toFixed(2)}s)`);
+        });
+      });
+    }
+
+    function renderSegmentRail() {
+      const mainBox = $("#main-seg-pills");
+      const subBox = $("#sub-seg-pills");
+      const norm = state.norm;
+      if (!norm) {
+        mainBox.innerHTML = '<span class="rail-label">主段</span><span class="badge mu">无分段遥测</span>';
+        subBox.innerHTML = "";
+        return;
+      }
+
+      let mHtml = '<span class="rail-label">主段</span>';
+      mHtml += `<button class="seg-pill ${state.activeSegIdx === -1 ? "active" : ""}" data-seg="-1">全程 ${norm.totalDur.toFixed(1)}s</button>`;
+      norm.segments.forEach((s) => {
+        const extra = s.total ? ` ${s.passed}/${s.total}` : "";
+        mHtml += `<button class="seg-pill ${state.activeSegIdx === s.idx ? "active" : ""}" data-seg="${s.idx}"><span class="dot em"></span>${esc(s.label)} (${s.dur.toFixed(1)}s${extra})</button>`;
+      });
+      mainBox.innerHTML = mHtml;
+
+      mainBox.querySelectorAll("button").forEach((b) => {
+        b.addEventListener("click", () => {
+          const idx = Number(b.dataset.seg);
+          state.activeSegIdx = idx;
+          if (idx === -1) {
+            state.loopRange = null; state.loopOn = false;
+            $("#btn-loop").classList.remove("active-em");
+          } else {
+            const seg = norm.segments[idx];
+            state.loopRange = [seg.start, seg.end];
+            seekTo(seg.start, false);
+          }
+          renderSegmentRail(); renderTimeline(); renderKvSparkline();
+        });
+      });
+
+      let sHtml = '<span class="rail-label">快跳</span>';
+      const visibleSubs = state.activeSegIdx === -1 ? norm.subtasks : norm.subtasks.filter((x) => x.segIdx === state.activeSegIdx);
+      visibleSubs.slice(0, 8).forEach((st) => {
+        sHtml += `<button class="seg-pill ${st.passed ? "sub-pass" : ""}" data-st-start="${st.start}" data-st-end="${st.end}" title="${esc(st.goal)}">${esc(st.label)}</button>`;
+      });
+      const specialEvs = norm.events.filter((e) => (e.type === "modal" || e.type === "shift") && (state.activeSegIdx === -1 || e.segIdx === state.activeSegIdx));
+      specialEvs.forEach((m) => {
+        const cls = m.type === "modal" ? "sub-modal" : "sub-shift";
+        const icon = m.type === "modal" ? "⚡" : "⚠";
+        let shortLbl = m.label;
+        if (shortLbl.includes("S3 阻塞弹窗")) shortLbl = "S3 阻塞弹窗";
+        else if (shortLbl.includes("S1 布局漂移")) shortLbl = "S1 布局漂移";
+        else if (shortLbl.includes("真值事件起点")) shortLbl = "t_vis 真值起点";
+        else if (shortLbl.length > 14) shortLbl = shortLbl.slice(0, 13) + "…";
+        sHtml += `<button class="seg-pill ${cls}" data-jump="${m.t}" title="跳转精洗：${esc(m.label)}">${icon} ${esc(shortLbl)}</button>`;
+      });
+      subBox.innerHTML = sHtml;
+
+      subBox.querySelectorAll("[data-st-start]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const s = Number(b.dataset.stStart), e = Number(b.dataset.stEnd);
+          state.loopRange = [s, e]; seekTo(s, false); renderLoopShade();
+          showToast(`定位子段 ${s.toFixed(1)}s – ${e.toFixed(1)}s`);
+        });
+      });
+      subBox.querySelectorAll("[data-jump]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const t = Number(b.dataset.jump);
+          state.loopRange = [Math.max(0, t - 1.5), Math.min(norm.totalDur, t + 4.5)];
+          seekTo(Math.max(0, t - 0.12), true); renderLoopShade();
+          showToast(`定位关键事件 t=${t.toFixed(2)}s`);
+        });
+      });
+    }
+
+    function renderBriefModal() {
+      const demo = state.demo;
+      const norm = state.norm;
+      if (!demo) return;
+      $("#brief-tag").textContent = demo.tag;
+      $("#brief-tag").className = "badge " + (demo.is_latest ? "em" : "mu");
+      const res = norm?.videoRes || demo.resolution || [1280, 704];
+      $("#brief-mode-badge").textContent = `100% 纯净原画 · ${res[0]}×${res[1]} · ${demo.fps || 30}fps · ${demo.is_realtime ? "1.0× 实时" : "演示"}`;
+      $("#brief-title").textContent = demo.title;
+      $("#brief-summary").textContent = demo.summary || "";
+
+      const ticks = norm?.ticks || [];
+      const kfCnt = ticks.filter((t) => t.isKeyframe).length;
+      const spCnt = ticks.length - kfCnt;
+      const lastTk = ticks[ticks.length - 1];
+      const savedPct = lastTk && lastTk.cumVisDense > 0
+        ? ((1 - lastTk.cumVisFed / lastTk.cumVisDense) * 100).toFixed(1) + "%"
+        : "—";
+      const maxKv = ticks.length ? Math.max(...ticks.map((t) => t.kvLen || 0)).toLocaleString() : "—";
+      const lats = ticks.map((t) => t.totMs).filter((x) => x > 0).sort((a, b) => a - b);
+      const medLat = lats.length ? lats[Math.floor(lats.length / 2)].toFixed(0) + " ms" : "—";
+
+      $("#brief-stats").innerHTML = [
+        { k: "总时长 / Tick", v: `${(norm?.totalDur || 0).toFixed(1)}s · ${ticks.length} ticks` },
+        { k: "门控分布", v: `KF ${kfCnt} / Sparse ${spCnt}` },
+        { k: "累计视觉节省", v: savedPct },
+        { k: "峰值 KV / 中位延迟", v: `${maxKv} · ${medLat}` },
+      ].map((s) => `<div class="brief-stat"><div class="brief-stat-k">${esc(s.k)}</div><div class="brief-stat-v">${esc(s.v)}</div></div>`).join("");
+
+      const findings = demo.findings || [];
+      if (findings.length) {
+        $("#brief-findings-wrap").style.display = "block";
+        $("#brief-findings").innerHTML = findings.map((f) => `<li>· ${esc(f)}</li>`).join("");
+      } else {
+        $("#brief-findings-wrap").style.display = "none";
+      }
+
+      const subs = norm?.subtasks || [];
+      $("#brief-subtasks").innerHTML = subs.map((st) => `
+        <div class="brief-sub-row" data-jump="${st.start}">
+          <div style="min-width:0;">
+            <div style="font-size:12px;font-weight:500;color:var(--text);">${esc(st.label)}</div>
+            <div style="font-size:11px;color:var(--text-3);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(st.goal || "—")}</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <span class="timecode">${st.start.toFixed(1)}s–${st.end.toFixed(1)}s</span>
+            <span class="badge ${st.passed ? "em" : "mu"}">${st.passed ? "PASS" : (st.isNeg ? "WAIT" : "INCOMPLETE")}</span>
+          </div>
+        </div>
+      `).join("");
+
+      $$("#brief-subtasks .brief-sub-row").forEach((el) => {
+        el.addEventListener("click", () => {
+          $("#brief-modal").classList.remove("open");
+          seekTo(Number(el.dataset.jump), false);
+        });
+      });
+    }
+
+    function getViewWindow() {
+      const norm = state.norm;
+      if (!norm) return [0, $("#main-video").duration || 10];
+      if (state.activeSegIdx >= 0 && norm.segments[state.activeSegIdx]) {
+        const s = norm.segments[state.activeSegIdx];
+        return [s.start, s.end];
+      }
+      return [0, norm.totalDur];
+    }
+
+    function renderLoopShade() {
+      const box = $("#tl-loop-shade");
+      if (!state.loopOn || !state.loopRange) { box.innerHTML = ""; return; }
+      const [w0, w1] = getViewWindow();
+      const span = Math.max(0.01, w1 - w0);
+      const l = Math.max(0, Math.min(100, ((state.loopRange[0] - w0) / span) * 100));
+      const r = Math.max(0, Math.min(100, ((state.loopRange[1] - w0) / span) * 100));
+      box.innerHTML = `<div class="tl-loop-box" style="left:${l}%;width:${Math.max(0.5, r - l)}%;"></div>`;
+    }
+
+    function renderTimeline() {
+      const norm = state.norm;
+      const laneSeg = $("#lane-segments");
+      const laneVis = $("#lane-vision");
+      const laneEv = $("#lane-events");
+      const wrap = $("#tl-wrap");
+      wrap.style.width = (state.zoom * 100) + "%";
+
+      if (!norm) { laneSeg.innerHTML = ""; laneVis.innerHTML = ""; laneEv.innerHTML = ""; return; }
+      const [w0, w1] = getViewWindow();
+      const span = Math.max(0.01, w1 - w0);
+      const pct = (t) => ((t - w0) / span) * 100;
+
+      const subs = norm.subtasks.filter((s) => s.end >= w0 && s.start <= w1);
+      laneSeg.innerHTML = subs.map((s) => {
+        const l = Math.max(0, pct(s.start)), r = Math.min(100, pct(s.end));
+        const cls = s.isNeg ? "neg" : (s.passed ? "passed" : "");
+        return `<div class="tl-seg-block ${cls}" style="left:${l}%;width:${Math.max(0.8, r - l)}%;" data-s="${s.start}" data-e="${s.end}" data-tip="${esc(s.label + " · " + s.goal)}">${esc(s.label)}</div>`;
+      }).join("");
+      laneSeg.querySelectorAll(".tl-seg-block").forEach((el) => {
+        el.addEventListener("click", (ev) => { ev.stopPropagation(); seekTo(Number(el.dataset.s), false); });
+        el.addEventListener("dblclick", (ev) => {
+          ev.stopPropagation();
+          state.loopRange = [Number(el.dataset.s), Number(el.dataset.e)];
+          state.loopOn = true; $("#btn-loop").classList.add("active-em");
+          renderLoopShade(); seekTo(state.loopRange[0], false);
+          showToast("已开启该子段单段循环");
+        });
+      });
+
+      const visTicks = norm.ticks.filter((tk) => tk.vStart >= w0 && tk.vStart <= w1);
+      const maxVis = Math.max(220, ...visTicks.map((tk) => tk.visFed || 0));
+      laneVis.innerHTML = visTicks.map((tk) => {
+        const x = pct(tk.vStart);
+        const h = Math.max(14, Math.round(((tk.visFed || 16) / maxVis) * 100));
+        const tip = `#${tk.tickIdx} · t=${tk.relTs.toFixed(2)}s · ${tk.isKeyframe ? "KF" : "Sparse"} (${tk.visFed} tok, ${(tk.dirtyRatio*100).toFixed(0)}%) · ${tk.action || "<|wait|>"}`;
+        return `<div class="tl-vis-bar ${tk.isKeyframe ? "kf" : "sp"}" data-gidx="${tk.globalIdx}" style="left:${x}%;height:${h}%;" data-t="${tk.vStart}" data-tip="${esc(tip)}"></div>`;
+      }).join("");
+      laneVis.querySelectorAll(".tl-vis-bar").forEach((el) => {
+        el.addEventListener("click", (ev) => { ev.stopPropagation(); seekTo(Number(el.dataset.t), true); });
+      });
+
+      const evs = norm.events.filter((e) => e.t >= w0 && e.t <= w1);
+      laneEv.innerHTML = evs.map((e) => {
+        const pinCls = e.type === "shift" ? "rej" : (e.type === "pass" ? "act" : e.type);
+        return `<div class="tl-ev-pin ${pinCls}" style="left:${pct(e.t)}%;" data-t="${e.t}" data-tip="${esc(e.label)}"></div>`;
+      }).join("");
+      laneEv.querySelectorAll(".tl-ev-pin").forEach((el) => {
+        el.addEventListener("click", (ev) => { ev.stopPropagation(); seekTo(Number(el.dataset.t), true); });
+      });
+
+      bindTooltips(wrap);
+      renderLoopShade();
+      renderLedger();
+    }
+
+    function bindTooltips(root) {
+      const tip = $("#tl-tooltip");
+      root.querySelectorAll("[data-tip]").forEach((el) => {
+        el.addEventListener("mouseenter", (e) => {
+          tip.textContent = el.dataset.tip; tip.style.display = "block";
+          tip.style.left = Math.min(window.innerWidth - 350, e.clientX + 12) + "px";
+          tip.style.top = Math.max(12, e.clientY - 36) + "px";
+        });
+        el.addEventListener("mousemove", (e) => {
+          tip.style.left = Math.min(window.innerWidth - 350, e.clientX + 12) + "px";
+          tip.style.top = Math.max(12, e.clientY - 36) + "px";
+        });
+        el.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+      });
+    }
+
+    function renderKvSparkline() {
+      const svg = $("#kv-spark-svg");
+      const norm = state.norm;
+      if (!norm || !norm.ticks.length) { svg.innerHTML = ""; return; }
+      const ticks = state.activeSegIdx >= 0 ? norm.segments[state.activeSegIdx].ticks : norm.ticks;
+      if (!ticks.length) { svg.innerHTML = ""; return; }
+      const maxKv = Math.max(1000, ...ticks.map((t) => t.kvLen || 0));
+      $("#kv-max-label").textContent = "max " + maxKv.toLocaleString();
+      const pts = ticks.map((t, i) => {
+        const x = ticks.length > 1 ? (i / (ticks.length - 1)) * 200 : 0;
+        const y = 48 - ((t.kvLen || 0) / maxKv) * 42;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      });
+      const area = `0,50 ${pts.join(" ")} 200,50`;
+      const compLines = ticks.map((t, i) => {
+        if (!t.isComp) return "";
+        const x = ticks.length > 1 ? (i / (ticks.length - 1)) * 200 : 0;
+        return `<line x1="${x.toFixed(1)}" y1="2" x2="${x.toFixed(1)}" y2="50" stroke="#c084fc" stroke-width="1.2" stroke-dasharray="2,2" />`;
+      }).join("");
+      svg.innerHTML = `
+        <polygon points="${area}" fill="rgba(99,102,241,0.14)" />
+        ${compLines}
+        <polyline points="${pts.join(" ")}" fill="none" stroke="#818cf8" stroke-width="1.5" stroke-linejoin="round" />
+        <line id="kv-spark-cursor" x1="0" y1="0" x2="0" y2="52" stroke="#10b981" stroke-width="1.5" />
+      `;
+    }
+
+    function renderLedger() {
+      const wrap = $("#ledger-wrap");
+      const norm = state.norm;
+      if (!norm) { wrap.innerHTML = ""; $("#ev-tab-cnt").textContent = "(0)"; return; }
+      const ticks = state.activeSegIdx >= 0 ? norm.segments[state.activeSegIdx].ticks : norm.ticks;
+      const filtered = ticks.filter((tk) => {
+        if (state.ledgerFilter === "action") return tk.isAct;
+        if (state.ledgerFilter === "kf") return tk.isKeyframe;
+        if (state.ledgerFilter === "special") return tk.isModal || tk.isRej || tk.isComp;
+        if (state.ledgerFilter === "think") return tk.hasThink;
+        return true;
+      });
+      $("#ev-tab-cnt").textContent = `(${ticks.length})`;
+      wrap.innerHTML = filtered.map((tk) => {
+        const tags = [tk.isKeyframe ? '<span style="color:#6ee7b7;">KF</span>' : 'SP'];
+        if (tk.isModal) tags.push('<span style="color:#fda4af;">弹窗</span>');
+        if (tk.isRej) tags.push('<span style="color:#fcd34d;">拒收</span>');
+        if (tk.isComp) tags.push('<span style="color:#c084fc;">压缩</span>');
+        const mainTxt = tk.action || (tk.think ? ("💭 " + tk.think) : (tk.rawOut || "<|wait|>"));
+        return `
+          <div class="ev-row" data-gidx="${tk.globalIdx}" data-t="${tk.vStart}">
+            <span style="color:var(--text-3);">#${tk.tickIdx}</span>
+            <span style="color:var(--text-2);">${tk.relTs.toFixed(1)}s</span>
+            <div>
+              <div class="ev-row-main">${esc(mainTxt)}</div>
+              <div class="ev-row-sub"><span>${tags.join(" ")}</span><span>vis:${tk.visFed}</span><span>kv:${tk.kvLen}</span>${tk.totMs ? `<span>${tk.totMs.toFixed(0)}ms</span>` : ""}</div>
+            </div>
+          </div>
+        `;
+      }).join("");
+      wrap.querySelectorAll(".ev-row").forEach((el) => {
+        el.addEventListener("click", () => seekTo(Number(el.dataset.t), true));
+      });
+    }
+
+    function findTickInNorm(norm, t) {
+      if (!norm || !norm.ticks.length) return null;
+      let best = null;
+      for (let i = 0; i < norm.ticks.length; i++) {
+        if (norm.ticks[i].vStart <= t + 0.04) best = norm.ticks[i];
+        else break;
+      }
+      return best || norm.ticks[0];
+    }
+
+    function findTickAtTime(t) {
+      return findTickInNorm(state.norm, t);
+    }
+
+    function drawRoundRect(ctx, x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.roundRect ? ctx.roundRect(x, y, w, h, r) : ctx.rect(x, y, w, h);
+    }
+
+    function drawOverlay(tk) {
+      const canvas = $("#overlay-canvas");
+      const stage = $("#viewport-stage");
+      const vid = $("#main-video");
+      const rect = stage.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cw = Math.max(1, Math.round(rect.width * dpr));
+      const ch = Math.max(1, Math.round(rect.height * dpr));
+      if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+      const ctx = canvas.getContext("2d");
+      ctx.clearRect(0, 0, cw, ch);
+      if (!tk || state.overlays.pure) return;
+
+      const { ox, oy, ow, oh } = getVideoContentBox(vid, cw, ch);
+      const patchW = ow / Math.max(1, tk.gridW);
+      const patchH = oh / Math.max(1, tk.gridH);
+
+      /* 1. Model Vision Spotlight (dims regions NOT fed to ViT on sparse ticks) */
+      if (state.overlays.spotlight && !tk.isKeyframe) {
+        ctx.save();
+        ctx.fillStyle = "rgba(4, 6, 12, 0.62)";
+        ctx.fillRect(ox, oy, ow, oh);
+        ctx.globalCompositeOperation = "destination-out";
+        tk.quadCoords.forEach(([r, c]) => {
+          ctx.fillRect(ox + c * patchW, oy + r * patchH, 4 * patchW, patchH);
+        });
+        ctx.restore();
+      }
+
+      /* 2. Exact Dual-Key Dirty-Quad Grid ([c, c+4) x [r, r+1) in grid_hw patch space) */
+      if (state.overlays.quads) {
+        ctx.save();
+        if (tk.isKeyframe) {
+          ctx.strokeStyle = "rgba(16, 185, 129, 0.78)";
+          ctx.lineWidth = 2 * dpr;
+          ctx.strokeRect(ox + 1.5 * dpr, oy + 1.5 * dpr, ow - 3 * dpr, oh - 3 * dpr);
+        } else if (tk.quadCoords.length) {
+          ctx.fillStyle = "rgba(99, 102, 241, 0.16)";
+          ctx.strokeStyle = "rgba(129, 140, 248, 0.88)";
+          ctx.lineWidth = 1.2 * dpr;
+          tk.quadCoords.forEach(([r, c]) => {
+            const x = ox + c * patchW;
+            const y = oy + r * patchH;
+            const w = 4 * patchW;
+            const h = patchH;
+            ctx.fillRect(x, y, w, h);
+            ctx.strokeRect(x, y, w, h);
+          });
+        }
+        ctx.restore();
+      }
+
+      /* 3. Click Crosshair + Previous-to-Current Vector + Floating Guard [ack] Pill */
+      if (state.overlays.cursor) {
+        if (tk.clickXY && tk.clickXY.length >= 2) {
+          const nx = scaleNormCoord(tk.clickXY[0]);
+          const ny = scaleNormCoord(tk.clickXY[1]);
+          const cx = ox + nx * ow;
+          const cy = oy + ny * oh;
+          const color = tk.isRej ? "#f59e0b" : "#10b981";
+          ctx.save();
+
+          if (tk.prevClickXY && tk.prevClickXY.length >= 2) {
+            const px = ox + scaleNormCoord(tk.prevClickXY[0]) * ow;
+            const py = oy + scaleNormCoord(tk.prevClickXY[1]) * oh;
+            ctx.beginPath();
+            ctx.setLineDash([5 * dpr, 4 * dpr]);
+            ctx.moveTo(px, py); ctx.lineTo(cx, cy);
+            ctx.strokeStyle = "rgba(255,255,255,0.62)";
+            ctx.lineWidth = 1.6 * dpr;
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.beginPath(); ctx.arc(px, py, 3.5 * dpr, 0, Math.PI * 2);
+            ctx.fillStyle = "rgba(255,255,255,0.8)"; ctx.fill();
+          }
+
+          ctx.beginPath(); ctx.arc(cx, cy, 15 * dpr, 0, Math.PI * 2);
+          ctx.fillStyle = tk.isRej ? "rgba(245,158,11,0.2)" : "rgba(16,185,129,0.2)";
+          ctx.fill(); ctx.strokeStyle = color; ctx.lineWidth = 2 * dpr; ctx.stroke();
+
+          ctx.beginPath();
+          ctx.moveTo(cx - 21 * dpr, cy); ctx.lineTo(cx - 7 * dpr, cy);
+          ctx.moveTo(cx + 7 * dpr, cy); ctx.lineTo(cx + 21 * dpr, cy);
+          ctx.moveTo(cx, cy - 21 * dpr); ctx.lineTo(cx, cy - 7 * dpr);
+          ctx.moveTo(cx, cy + 7 * dpr); ctx.lineTo(cx, cy + 21 * dpr);
+          ctx.stroke();
+
+          ctx.beginPath(); ctx.arc(cx, cy, 2.8 * dpr, 0, Math.PI * 2);
+          ctx.fillStyle = "#fff"; ctx.fill();
+
+          const lbl = `${tk.isRej ? "REJECTED" : "CLICK"} (${Math.round(nx * 1000)}, ${Math.round(ny * 1000)})`;
+          ctx.font = `600 ${10.5 * dpr}px ui-monospace, Menlo, monospace`;
+          const tw = ctx.measureText(lbl).width + 12 * dpr, th = 19 * dpr;
+          const bx = Math.min(ox + ow - tw - 8 * dpr, Math.max(ox + 8 * dpr, cx + 18 * dpr));
+          const by = Math.max(oy + 8 * dpr, cy - 26 * dpr);
+          drawRoundRect(ctx, bx, by, tw, th, 4 * dpr);
+          ctx.fillStyle = "rgba(8,8,10,0.9)"; ctx.fill();
+          ctx.strokeStyle = color; ctx.lineWidth = 1.2 * dpr; ctx.stroke();
+          ctx.fillStyle = color; ctx.fillText(lbl, bx + 6 * dpr, by + 13 * dpr);
+          ctx.restore();
+        }
+
+        /* Floating Guard [ack] pill in bottom-right of video content box */
+        if (tk.ack || tk.isRej) {
+          ctx.save();
+          const isRej = tk.isRej;
+          const color = isRej ? "#fcd34d" : "#6ee7b7";
+          const bd = isRej ? "rgba(245,158,11,0.65)" : "rgba(16,185,129,0.55)";
+          const rawAck = (tk.ack || (isRej ? "Guard REJECTED" : "")).slice(0, 62);
+          const deltaStr = tk.guardDelta != null ? ` Δ=${Number(tk.guardDelta).toFixed(4)}` : "";
+          const pillTxt = (rawAck.startsWith("[") ? rawAck : `[ack] ${rawAck}`) + deltaStr;
+          ctx.font = `500 ${10.5 * dpr}px ui-monospace, Menlo, monospace`;
+          const pw = Math.min(ow - 24 * dpr, ctx.measureText(pillTxt).width + 16 * dpr);
+          const ph = 22 * dpr;
+          const px = ox + ow - pw - 10 * dpr;
+          const py = oy + oh - ph - (state.overlays.caption ? 42 * dpr : 10 * dpr);
+          drawRoundRect(ctx, px, py, pw, ph, 5 * dpr);
+          ctx.fillStyle = "rgba(8, 8, 12, 0.88)"; ctx.fill();
+          ctx.strokeStyle = bd; ctx.lineWidth = 1.2 * dpr; ctx.stroke();
+          ctx.fillStyle = color;
+          ctx.fillText(pillTxt, px + 8 * dpr, py + 14.5 * dpr, pw - 14 * dpr);
+          ctx.restore();
+        }
+      }
+    }
+
+    function updateEventBanner(currentTime) {
+      const banner = $("#event-banner");
+      if (!state.overlays.banner || state.overlays.pure || !state.norm) {
+        banner.classList.remove("show");
+        return;
+      }
+      let active = null;
+      for (let i = state.norm.events.length - 1; i >= 0; i--) {
+        const e = state.norm.events[i];
+        if (!e.banner) continue;
+        const dt = currentTime - e.t;
+        if (dt >= -0.1 && dt <= 2.6) { active = e; break; }
+      }
+      if (!active) {
+        banner.classList.remove("show");
+        return;
+      }
+      const clsMap = { modal: "modal", shift: "shift", rej: "shift", goal: "goal", pass: "pass", cmp: "cmp" };
+      const dotMap = { modal: "ro", shift: "am", rej: "am", goal: "sk", pass: "em", cmp: "pu" };
+      banner.className = "event-banner show " + (clsMap[active.type] || "goal");
+      $("#ev-banner-dot").className = "dot " + (dotMap[active.type] || "sk");
+      $("#ev-banner-text").textContent = active.label;
+    }
+
+    function updateInspector(tk, currentTime) {
+      updateEventBanner(currentTime);
+      if (!tk) return;
+      const vid = $("#main-video");
+      const isPlaying = !vid.paused;
+
+      $("#ov-gate-badge").textContent = tk.isKeyframe
+        ? `KF · ${tk.visFed} tok`
+        : `Sparse ${tk.numQuads}q · ${tk.visFed} tok (${(tk.dirtyRatio * 100).toFixed(0)}%)`;
+      $("#ov-gate-badge").className = "badge " + (tk.isKeyframe ? "em" : "in");
+      $("#ov-time-badge").textContent = `#${tk.tickIdx} · ${tk.relTs.toFixed(2)}s`;
+
+      const cap = $("#caption-pill");
+      if (!state.overlays.caption || state.overlays.pure) {
+        cap.classList.add("hidden");
+      } else {
+        cap.classList.remove("hidden");
+        $("#cap-mode").textContent = tk.isRej ? "REJECTED" : (tk.isAct ? tk.actionType.toUpperCase() : "WAIT");
+        $("#cap-mode").className = "badge " + (tk.isRej ? "am" : (tk.isAct ? "em" : "mu"));
+        $("#cap-text").textContent = tk.action || (tk.think ? tk.think : (tk.rawOut || "<|wait|>"));
+      }
+
+      /* Progressive reasoning reveal while playing; auto-collapses to 0px on 0-CoT ticks */
+      const thinkEl = $("#insp-think");
+      let showCursor = false;
+      if (tk.think) {
+        let txt = tk.think;
+        if (isPlaying && currentTime >= tk.vDecStart && currentTime < tk.vDecEnd) {
+          const frac = Math.max(0.05, Math.min(1, (currentTime - tk.vDecStart) / Math.max(0.05, tk.vDecEnd - tk.vDecStart)));
+          txt = tk.think.slice(0, Math.max(1, Math.round(tk.think.length * frac)));
+          showCursor = true;
+        }
+        if (state.lastTickIdx !== tk.globalIdx || showCursor) {
+          thinkEl.classList.remove("empty");
+          thinkEl.innerHTML = esc(txt) + (showCursor ? '<span class="think-cursor"></span>' : "");
+        }
+      } else if (state.lastTickIdx !== tk.globalIdx) {
+        thinkEl.classList.add("empty");
+        thinkEl.textContent = "";
+      }
+
+      if (state.lastTickIdx === tk.globalIdx) return;
+      state.lastTickIdx = tk.globalIdx;
+
+      const seg = state.norm?.segments[tk.segIdx];
+      $("#insp-session-label").textContent = seg ? seg.label : "当前目标";
+      const res = state.norm?.videoRes || [1280, 704];
+      $("#insp-res-badge").textContent = `${res[0]}×${res[1]}`;
+      $("#insp-tick-badge").textContent = `Tick #${tk.tickIdx}`;
+      $("#insp-goal").textContent = tk.goal || "—";
+      $("#insp-mode").textContent = tk.isKeyframe ? "KF" : "SPARSE";
+      $("#insp-mode").style.color = tk.isKeyframe ? "#6ee7b7" : "#c7d2fe";
+      $("#insp-guard").textContent = tk.guard || (tk.isAct ? "DISPATCHED" : "IDLE");
+      $("#insp-guard").className = "badge " + (tk.isRej ? "am" : (tk.isAct ? "em" : "mu"));
+      $("#insp-kv").textContent = tk.kvLen ? tk.kvLen.toLocaleString() : "—";
+      $("#insp-dirty").textContent = `${(tk.dirtyRatio * 100).toFixed(1)}%`;
+      const saved = tk.cumVisDense > 0 ? ((1 - tk.cumVisFed / tk.cumVisDense) * 100).toFixed(1) : "0.0";
+      $("#insp-saved").textContent = `${saved}%`;
+      $("#insp-vis-tok").textContent = `${tk.visFed}/${tk.visDense} tok`;
+      const maxQ = tk.maxQuads || (tk.gridH * Math.max(1, Math.round(tk.gridW / 4)));
+      $("#patch-quad-cnt").textContent = `${tk.numQuads}/${maxQ}`;
+
+      buildMiniPatchGrid(tk.gridH, tk.gridW);
+      const quadSet = new Set(tk.quadCoords.map(([r, c]) => r + "," + c));
+      $$("#mini-patch-grid .patch-cell").forEach((cell) => {
+        if (tk.isKeyframe) cell.className = "patch-cell on-kf";
+        else cell.className = quadSet.has(cell.dataset.r + "," + cell.dataset.c) ? "patch-cell on-sparse" : "patch-cell";
+      });
+
+      const norm = state.norm;
+      const segTicks = state.activeSegIdx >= 0 ? norm.segments[state.activeSegIdx].ticks : norm.ticks;
+      const posIdx = segTicks.findIndex((x) => x.globalIdx === tk.globalIdx);
+      const cursorLine = $("#kv-spark-cursor");
+      if (cursorLine && posIdx >= 0 && segTicks.length > 1) {
+        const cx = (posIdx / (segTicks.length - 1)) * 200;
+        cursorLine.setAttribute("x1", cx.toFixed(1));
+        cursorLine.setAttribute("x2", cx.toFixed(1));
+      }
+
+      $("#insp-act").textContent = tk.action || tk.rawOut || "<|wait|>";
+      const ackEl = $("#insp-ack");
+      if (tk.ack) {
+        ackEl.style.display = "block";
+        ackEl.textContent = "回执: " + tk.ack + (tk.guardDelta != null ? ` (Δ=${Number(tk.guardDelta).toFixed(4)})` : "");
+      } else {
+        ackEl.style.display = "none";
+      }
+
+      const sum = Math.max(1, tk.vitMs + tk.extMs + tk.decMs + tk.grdMs);
+      $("#insp-lat-total").textContent = (tk.totMs || sum).toFixed(0) + " ms";
+      $("#lat-vit").style.width = ((tk.vitMs / sum) * 100).toFixed(1) + "%";
+      $("#lat-ext").style.width = ((tk.extMs / sum) * 100).toFixed(1) + "%";
+      $("#lat-dec").style.width = ((tk.decMs / sum) * 100).toFixed(1) + "%";
+      $("#lat-grd").style.width = ((tk.grdMs / sum) * 100).toFixed(1) + "%";
+      $("#lv-vit").textContent = tk.vitMs.toFixed(0);
+      $("#lv-ext").textContent = tk.extMs.toFixed(0);
+      $("#lv-dec").textContent = tk.decMs.toFixed(0);
+      $("#lv-grd").textContent = tk.grdMs.toFixed(0);
+
+      $$(".tl-vis-bar.active").forEach((x) => x.classList.remove("active"));
+      const bar = $(`.tl-vis-bar[data-gidx="${tk.globalIdx}"]`);
+      if (bar) bar.classList.add("active");
+
+      /* Scroll strictly INSIDE #ledger-wrap (NEVER scrollIntoView / NEVER scroll window!) */
+      $$("#ledger-wrap .ev-row.active-row").forEach((x) => x.classList.remove("active-row"));
+      const row = $(`#ledger-wrap .ev-row[data-gidx="${tk.globalIdx}"]`);
+      if (row) {
+        row.classList.add("active-row");
+        const wrap = $("#ledger-wrap");
+        const top = row.offsetTop;
+        const bottom = top + row.offsetHeight;
+        if (top < wrap.scrollTop || bottom > wrap.scrollTop + wrap.clientHeight) {
+          wrap.scrollTop = Math.max(0, top - wrap.clientHeight / 2 + row.offsetHeight / 2);
+        }
+      }
+    }
+
+    function syncFrame() {
+      const vid = $("#main-video");
+      const t = vid.currentTime || 0;
+      const dur = vid.duration || (state.norm?.totalDur) || 1;
+
+      if (state.loopOn && state.loopRange && !vid.paused) {
+        if (t >= state.loopRange[1] - 0.04 || t < state.loopRange[0] - 0.1) {
+          vid.currentTime = state.loopRange[0];
+        }
+      }
+
+      const [w0, w1] = getViewWindow();
+      const ph = Math.max(0, Math.min(100, ((t - w0) / Math.max(0.01, w1 - w0)) * 100));
+      $("#tl-playhead").style.left = ph + "%";
+      $("#timecode").textContent = `${t.toFixed(2)}s / ${dur.toFixed(2)}s`;
+
+      const tk = findTickAtTime(t);
+      drawOverlay(tk);
+      updateInspector(tk, t);
+    }
+
+    function startRafLoop() {
+      if (state.rafId) cancelAnimationFrame(state.rafId);
+      const loop = () => {
+        if (state.tab === "console") syncFrame();
+        else if (state.tab === "compare") syncCompareFooters();
+        state.rafId = requestAnimationFrame(loop);
+      };
+      state.rafId = requestAnimationFrame(loop);
+    }
+
+    function seekTo(t, pauseAfter = false) {
+      const vid = $("#main-video");
+      const clamped = Math.max(0, Math.min(vid.duration || state.norm?.totalDur || 999, t));
+      vid.currentTime = clamped;
+      if (pauseAfter) { vid.pause(); $("#btn-play").textContent = "播放"; }
+      state.lastTickIdx = -1;
+      syncFrame();
+    }
+
+    function stepFrame(delta) {
+      const vid = $("#main-video");
+      vid.pause(); $("#btn-play").textContent = "播放";
+      seekTo((vid.currentTime || 0) + delta * (1 / state.fps), true);
+    }
+
+    function stepTick(delta) {
+      const norm = state.norm;
+      if (!norm || !norm.ticks.length) return;
+      const cur = findTickAtTime($("#main-video").currentTime || 0);
+      const idx = cur ? cur.globalIdx : 0;
+      const nextIdx = Math.max(0, Math.min(norm.ticks.length - 1, idx + delta));
+      seekTo(norm.ticks[nextIdx].vStart, true);
+    }
+
+    function jumpNextKeyEvent() {
+      const norm = state.norm;
+      if (!norm) return;
+      const curT = $("#main-video").currentTime || 0;
+      const next = norm.events.find((e) => e.t > curT + 0.08 && (e.type === "modal" || e.type === "shift" || e.type === "rej" || e.type === "act" || e.type === "pass" || e.type === "cmp"));
+      if (next) { seekTo(next.t, true); showToast(next.label); }
+      else showToast("已是最后一条关键事件");
+    }
+
+    async function fetchTraceNormalized(demo) {
+      if (!demo || !demo.trace) return null;
+      let raw = state.traceCache[demo.trace];
+      if (!raw) {
+        const r = await fetch(demo.trace);
+        raw = await r.json();
+        state.traceCache[demo.trace] = raw;
+      }
+      return normalizeTrace(demo, raw);
+    }
+
+    async function loadDemo(id, initialTime = null) {
+      const demo = state.manifest.demos.find((d) => d.id === id) || state.manifest.demos[0];
+      if (!demo) return;
+      state.demo = demo;
+      state.fps = demo.fps || 30;
+      state.activeSegIdx = -1; state.loopRange = null; state.loopOn = false; state.lastTickIdx = -1;
+      $("#btn-loop").classList.remove("active-em");
+      $("#demo-select").value = demo.id;
+      history.replaceState(null, "", "#" + demo.id);
+
+      const vid = $("#main-video");
+      vid.pause(); $("#btn-play").textContent = "播放";
+      vid.poster = demo.poster || "";
+      vid.src = demo.video;
+      vid.playbackRate = state.rate;
+
+      $("#ov-model-badge").textContent = demo.tag;
+      $("#ov-model-badge").className = "badge " + (demo.is_latest ? "em" : "mu");
+      $("#hdr-status").textContent = (demo.video_mode === "clean" ? "纯净原画 · " : "") + (demo.is_realtime ? "1.0× 实时" : "演示实录");
+      $("#btn-download").href = demo.video;
+      $("#btn-download").setAttribute("download", demo.video.split("/").pop());
+
+      state.norm = null;
+      try {
+        state.norm = await fetchTraceNormalized(demo);
+      } catch (err) { console.error("trace err", err); }
+
+      renderSegmentRail(); renderTimeline(); renderKvSparkline(); renderBriefModal();
+      const startAt = initialTime !== null ? initialTime : (state.norm && state.norm.segments.length ? state.norm.segments[0].start : 0);
+      vid.addEventListener("loadedmetadata", () => { seekTo(startAt, false); }, { once: true });
+      syncFrame();
+    }
+
+    function syncCompareFooters() {
+      const vl = $("#cmp-left"), vr = $("#cmp-right");
+      const updateOne = (norm, t, gateId, actId, kvId) => {
+        const tk = findTickInNorm(norm, t);
+        if (!tk) return;
+        $(gateId).textContent = tk.isKeyframe ? `KF #${tk.tickIdx}` : `SP ${tk.numQuads}q #${tk.tickIdx}`;
+        $(gateId).className = "badge " + (tk.isRej ? "am" : (tk.isKeyframe ? "em" : "in"));
+        $(actId).textContent = tk.action || tk.rawOut || "<|wait|>";
+        $(kvId).textContent = tk.kvLen ? `KV ${tk.kvLen.toLocaleString()}` : "—";
+      };
+      updateOne(state.cmpLeftNorm, vl.currentTime || 0, "#cmp-left-gate", "#cmp-left-act", "#cmp-left-kv");
+      updateOne(state.cmpRightNorm, vr.currentTime || 0, "#cmp-right-gate", "#cmp-right-act", "#cmp-right-kv");
+    }
+
+    async function renderCompare(idx) {
+      state.cmpIndex = idx;
+      const cmps = state.manifest.comparisons || [];
+      const cmp = cmps[idx] || cmps[0];
+      if (!cmp) return;
+      $("#cmp-tabs").innerHTML = cmps.map((c, i) => `<button class="btn ${i === idx ? "active-em" : ""}" data-ci="${i}">${esc(c.title.split("·")[0].trim())}</button>`).join("");
+      $$("#cmp-tabs button").forEach((b) => b.addEventListener("click", () => renderCompare(Number(b.dataset.ci))));
+
+      const left = state.manifest.demos.find((d) => d.id === cmp.left_id);
+      const right = state.manifest.demos.find((d) => d.id === cmp.right_id);
+      $("#cmp-title").textContent = cmp.title;
+      $("#cmp-subtitle").textContent = cmp.subtitle;
+      $("#cmp-left-title").textContent = left ? left.short_title : "";
+      $("#cmp-right-title").textContent = right ? right.short_title : "";
+      $("#cmp-left-badge").textContent = left ? `BEFORE · ${left.tag}` : "BEFORE";
+      $("#cmp-right-badge").textContent = right ? `AFTER · ${right.tag}` : "AFTER";
+
+      const isVideoKind = (right?.kind === "video") || (left?.kind === "video");
+      $("#cmp-stage-left").classList.toggle("ratio-16-9", isVideoKind);
+      $("#cmp-stage-right").classList.toggle("ratio-16-9", isVideoKind);
+
+      const vl = $("#cmp-left"), vr = $("#cmp-right");
+      vl.pause(); vr.pause();
+      if (left) { vl.poster = left.poster || ""; vl.src = left.video; vl.playbackRate = state.cmpRate; }
+      if (right) { vr.poster = right.poster || ""; vr.src = right.video; vr.playbackRate = state.cmpRate; }
+      $("#cmp-play").textContent = "同步播放";
+      $("#cmp-range").value = 0;
+      $("#cmp-takeaways").innerHTML = (cmp.takeaways || []).map((t) => `<li>· ${esc(t)}</li>`).join("");
+
+      state.cmpLeftNorm = null; state.cmpRightNorm = null;
+      Promise.all([fetchTraceNormalized(left), fetchTraceNormalized(right)]).then(([nl, nr]) => {
+        state.cmpLeftNorm = nl; state.cmpRightNorm = nr;
+        syncCompareFooters();
+      }).catch(() => {});
+    }
+
+    function updateCmpTime() {
+      const vl = $("#cmp-left"), vr = $("#cmp-right");
+      const maxDur = Math.max(vl.duration || 0, vr.duration || 0);
+      const cur = Math.max(vl.currentTime || 0, vr.currentTime || 0);
+      if (maxDur > 0) {
+        $("#cmp-range").value = Math.round((cur / maxDur) * 1000);
+        $("#cmp-time").textContent = cur.toFixed(1) + "s / " + maxDur.toFixed(1) + "s";
+      }
+    }
+
+    function renderMetrics() {
+      $("#kpi-grid").innerHTML = (state.manifest.summary_kpis || []).map((k) => `
+        <div class="kpi-card">
+          <div class="kpi-label">${esc(k.label)}</div>
+          <div class="kpi-val-row">
+            <span class="kpi-val">${esc(k.value)}</span>
+            <span class="badge ${k.tone === "indigo" ? "in" : "em"}">${esc(k.delta)}</span>
+          </div>
+          <div class="kpi-sub">${esc(k.sub)}</div>
+        </div>
+      `).join("");
+
+      const hasOptB = (state.manifest.benchmarks || []).some((b) => b.option_b !== undefined);
+      if (hasOptB) {
+        $("#bench-title").textContent = "全套 4 项评测对比（Batch-0 vs Tier A SFT-v1 vs Tier A SFT-v2 vs 选项 B 校准）";
+        $("#bench-thead").innerHTML = "<th>评测维度</th><th>Batch-0 SFT-v2</th><th>Tier A SFT-v1</th><th>Tier A SFT-v2</th><th>选项 B (B2R 校准)</th>";
+      }
+      $("#bench-tbody").innerHTML = (state.manifest.benchmarks || []).map((b) => `
+        <tr class="${b.highlight ? "hi" : ""}">
+          <td>${esc(b.metric)}</td>
+          <td class="num">${esc(b.batch0)}</td>
+          <td class="num">${esc(b.tier_a_v1)}</td>
+          <td class="${b.highlight ? "best" : "num"}">${esc(b.tier_a_v2)}</td>
+          ${hasOptB ? `<td class="num">${esc(b.option_b ?? "—")}</td>` : ""}
+        </tr>
+      `).join("");
+
+      const notes = state.manifest.benchmark_notes || [];
+      if (notes.length) {
+        $("#bench-notes-card").style.display = "block";
+        $("#bench-notes").innerHTML = notes.map((n) => `<li>· ${esc(n)}</li>`).join("");
+      }
+    }
+
+    function bindEvents() {
+      $$(".nav-btn").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tab)));
+      $("#demo-select").addEventListener("change", (e) => loadDemo(e.target.value));
+
+      const vid = $("#main-video");
+      const togglePlay = () => {
+        if (vid.paused) { vid.play().catch(() => {}); $("#btn-play").textContent = "暂停"; }
+        else { vid.pause(); $("#btn-play").textContent = "播放"; }
+      };
+      $("#btn-play").addEventListener("click", togglePlay);
+      $("#viewport-stage").addEventListener("click", togglePlay);
+      vid.addEventListener("ended", () => { $("#btn-play").textContent = "重播"; });
+      vid.addEventListener("play", () => { $("#btn-play").textContent = "暂停"; });
+      vid.addEventListener("pause", () => { $("#btn-play").textContent = "播放"; });
+
+      $("#btn-frame-prev").addEventListener("click", () => stepFrame(-1));
+      $("#btn-frame-next").addEventListener("click", () => stepFrame(1));
+      $("#btn-tick-prev").addEventListener("click", () => stepTick(-1));
+      $("#btn-tick-next").addEventListener("click", () => stepTick(1));
+      $("#btn-next-key").addEventListener("click", jumpNextKeyEvent);
+
+      $$("#speed-group .speed-btn").forEach((b) => {
+        b.addEventListener("click", () => {
+          state.rate = Number(b.dataset.rate); vid.playbackRate = state.rate;
+          $$("#speed-group .speed-btn").forEach((x) => x.classList.toggle("active", x === b));
+        });
+      });
+
+      $("#btn-loop").addEventListener("click", () => {
+        state.loopOn = !state.loopOn;
+        if (state.loopOn && !state.loopRange && state.norm) state.loopRange = getViewWindow();
+        $("#btn-loop").classList.toggle("active-em", state.loopOn);
+        renderLoopShade();
+        showToast(state.loopOn ? "已开启单段循环" : "已关闭循环");
+      });
+
+      const bindToggle = (id, key, cls) => {
+        $(id).addEventListener("click", () => {
+          state.overlays[key] = !state.overlays[key];
+          if (key !== "pure" && state.overlays.pure) {
+            state.overlays.pure = false;
+            $("#tog-pure").classList.remove("active-em");
+            $("#viewport-stage").classList.remove("pure-mode");
+          }
+          if (key === "pure") {
+            $("#viewport-stage").classList.toggle("pure-mode", state.overlays.pure);
+            showToast(state.overlays.pure ? "已切换：100% 纯净原画模式" : "已恢复原生叠加遥测");
+          }
+          $(id).classList.toggle(cls, state.overlays[key]);
+          state.lastTickIdx = -1; syncFrame();
+        });
+      };
+      bindToggle("#tog-quads", "quads", "active-in");
+      bindToggle("#tog-spotlight", "spotlight", "active-am");
+      bindToggle("#tog-cursor", "cursor", "active-em");
+      bindToggle("#tog-banner", "banner", "active-sk");
+      bindToggle("#tog-caption", "caption", "active-in");
+      bindToggle("#tog-pure", "pure", "active-em");
+
+      /* Timeline scrubbing */
+      const tlWrap = $("#tl-wrap");
+      let scrubbing = false;
+      const scrubFromClientX = (clientX) => {
+        const lane = $("#lane-vision").getBoundingClientRect();
+        const frac = Math.max(0, Math.min(1, (clientX - lane.left) / Math.max(1, lane.width)));
+        const [w0, w1] = getViewWindow();
+        seekTo(w0 + frac * (w1 - w0), false);
+      };
+      tlWrap.addEventListener("mousedown", (e) => {
+        if (e.target.closest(".tl-seg-block") || e.target.closest(".tl-vis-bar") || e.target.closest(".tl-ev-pin")) return;
+        scrubbing = true; scrubFromClientX(e.clientX);
+      });
+      window.addEventListener("mousemove", (e) => { if (scrubbing) scrubFromClientX(e.clientX); });
+      window.addEventListener("mouseup", () => { scrubbing = false; });
+
+      $$("#tl-zoom-group .speed-btn").forEach((b) => {
+        b.addEventListener("click", () => {
+          state.zoom = Number(b.dataset.zoom);
+          $$("#tl-zoom-group .speed-btn").forEach((x) => x.classList.toggle("active", x === b));
+          renderTimeline();
+        });
+      });
+
+      $("#kv-spark-wrap").addEventListener("click", (e) => {
+        if (!state.norm) return;
+        const rect = $("#kv-spark-svg").getBoundingClientRect();
+        const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+        const ticks = state.activeSegIdx >= 0 ? state.norm.segments[state.activeSegIdx].ticks : state.norm.ticks;
+        if (!ticks.length) return;
+        const tk = ticks[Math.round(frac * (ticks.length - 1))];
+        if (tk) seekTo(tk.vStart, true);
+      });
+
+      $$("#ledger-filters button").forEach((b) => {
+        b.addEventListener("click", () => {
+          state.ledgerFilter = b.dataset.lf;
+          $$("#ledger-filters button").forEach((x) => x.classList.toggle("active-in", x === b));
+          renderLedger();
+        });
+      });
+
+      $("#btn-copy-link").addEventListener("click", () => {
+        const t = (vid.currentTime || 0).toFixed(2);
+        navigator.clipboard?.writeText(`${window.location.origin}/#${state.demo.id}@${t}`).then(() => showToast(`已复制直链 (${t}s)`));
+      });
+      $("#btn-copy-raw").addEventListener("click", () => {
+        const tk = findTickAtTime(vid.currentTime || 0);
+        if (tk) navigator.clipboard?.writeText(tk.rawOut || tk.action || tk.think || "").then(() => showToast("已复制原生输出"));
+      });
+
+      /* Synchronized Compare Controls */
+      const vl = $("#cmp-left"), vr = $("#cmp-right");
+      vl.addEventListener("timeupdate", updateCmpTime);
+      vr.addEventListener("timeupdate", updateCmpTime);
+      $("#cmp-play").addEventListener("click", () => {
+        const playing = !vl.paused || !vr.paused;
+        if (playing) { vl.pause(); vr.pause(); $("#cmp-play").textContent = "同步播放"; }
+        else { vl.play().catch(() => {}); vr.play().catch(() => {}); $("#cmp-play").textContent = "同步暂停"; }
+      });
+      $("#cmp-restart").addEventListener("click", () => {
+        vl.currentTime = 0; vr.currentTime = 0;
+        vl.play().catch(() => {}); vr.play().catch(() => {});
+        $("#cmp-play").textContent = "同步暂停";
+      });
+      $("#cmp-fprev").addEventListener("click", () => {
+        vl.pause(); vr.pause(); $("#cmp-play").textContent = "同步播放";
+        vl.currentTime = Math.max(0, vl.currentTime - 1 / 30);
+        vr.currentTime = Math.max(0, vr.currentTime - 1 / 30);
+        syncCompareFooters();
+      });
+      $("#cmp-fnext").addEventListener("click", () => {
+        vl.pause(); vr.pause(); $("#cmp-play").textContent = "同步播放";
+        vl.currentTime = Math.min(vl.duration || 999, vl.currentTime + 1 / 30);
+        vr.currentTime = Math.min(vr.duration || 999, vr.currentTime + 1 / 30);
+        syncCompareFooters();
+      });
+      $("#cmp-range").addEventListener("input", (e) => {
+        const maxDur = Math.max(vl.duration || 0, vr.duration || 0);
+        const t = (Number(e.target.value) / 1000) * maxDur;
+        if (vl.duration) vl.currentTime = Math.min(t, vl.duration);
+        if (vr.duration) vr.currentTime = Math.min(t, vr.duration);
+        updateCmpTime(); syncCompareFooters();
+      });
+      $$("#cmp-speed-group .speed-btn").forEach((b) => {
+        b.addEventListener("click", () => {
+          state.cmpRate = Number(b.dataset.rate);
+          vl.playbackRate = state.cmpRate; vr.playbackRate = state.cmpRate;
+          $$("#cmp-speed-group .speed-btn").forEach((x) => x.classList.toggle("active", x === b));
+        });
+      });
+
+      /* Modals */
+      $("#btn-brief").addEventListener("click", () => { renderBriefModal(); $("#brief-modal").classList.add("open"); });
+      $("#close-brief").addEventListener("click", () => $("#brief-modal").classList.remove("open"));
+      $("#brief-modal").addEventListener("click", (e) => { if (e.target.id === "brief-modal") $("#brief-modal").classList.remove("open"); });
+
+      $("#btn-shortcuts").addEventListener("click", () => $("#shortcuts-modal").classList.add("open"));
+      $("#close-shortcuts").addEventListener("click", () => $("#shortcuts-modal").classList.remove("open"));
+      $("#shortcuts-modal").addEventListener("click", (e) => { if (e.target.id === "shortcuts-modal") $("#shortcuts-modal").classList.remove("open"); });
+
+      document.addEventListener("keydown", (e) => {
+        if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA") return;
+        if (e.key === "Escape") { $("#shortcuts-modal").classList.remove("open"); $("#brief-modal").classList.remove("open"); return; }
+        if (e.key === "?") { $("#shortcuts-modal").classList.toggle("open"); return; }
+        if (e.key === "b" || e.key === "B") { renderBriefModal(); $("#brief-modal").classList.toggle("open"); return; }
+        if (state.tab !== "console") return;
+        if (e.code === "Space") { e.preventDefault(); togglePlay(); }
+        else if (e.key === ",") { e.preventDefault(); stepFrame(-1); }
+        else if (e.key === ".") { e.preventDefault(); stepFrame(1); }
+        else if (e.key === "[") { e.preventDefault(); stepTick(-1); }
+        else if (e.key === "]") { e.preventDefault(); stepTick(1); }
+        else if (e.key === "ArrowLeft") { seekTo((vid.currentTime || 0) - 5, false); }
+        else if (e.key === "ArrowRight") { seekTo((vid.currentTime || 0) + 5, false); }
+        else if (e.key === "l" || e.key === "L") { $("#btn-loop").click(); }
+        else if (e.key === "s" || e.key === "S") { $("#tog-spotlight").click(); }
+        else if (e.key === "g" || e.key === "G") { $("#tog-quads").click(); }
+        else if (e.key === "c" || e.key === "C") { $("#tog-cursor").click(); }
+        else if (e.key === "e" || e.key === "E") { $("#tog-banner").click(); }
+        else if (e.key === "t" || e.key === "T") { $("#tog-caption").click(); }
+        else if (e.key === "v" || e.key === "V") { $("#tog-pure").click(); }
+      });
+    }
+
+    async function init() {
+      bindEvents();
+      const r = await fetch("/api/manifest");
+      state.manifest = await r.json();
+      $("#demo-select").innerHTML = state.manifest.demos.map((d) => `<option value="${esc(d.id)}">${esc(d.short_title)} (${esc(d.duration)})</option>`).join("");
+      renderMetrics();
+      renderCompare(0);
+      startRafLoop();
+
+      const rawHash = (window.location.hash || "").replace(/^#/, "");
+      if (rawHash === "compare") { await loadDemo(state.manifest.demos[0].id); setTab("compare"); }
+      else if (rawHash === "metrics") { await loadDemo(state.manifest.demos[0].id); setTab("metrics"); }
+      else {
+        const [idPart, tPart] = rawHash.split("@");
+        const match = state.manifest.demos.find((d) => d.id === idPart);
+        const initT = tPart && !isNaN(Number(tPart)) ? Number(tPart) : null;
+        await loadDemo(match ? match.id : state.manifest.demos[0].id, initT);
+      }
+    }
+
+    init().catch((err) => { $("#insp-goal").textContent = "加载失败: " + String(err); });
+  </script>
+</body>
+</html>

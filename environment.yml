@@ -1,0 +1,30 @@
+# Portable Conda / Mamba environment specification for Skydive (streaming-qwen).
+#
+# Quickstart:
+#   mamba env create -f environment.yml
+#   conda activate skydive-sft
+#   pip install -r requirements.txt
+#   # Optional (on a CUDA GPU compute node for linear-attention / fused kernels):
+#   #   TORCH_CUDA_ARCH_LIST="8.9" MAX_JOBS=16 pip install -r requirements-kernels.txt --no-build-isolation
+#   pip install -e . --no-build-isolation --no-deps
+#   playwright install chromium
+#
+# Headless Chromium note (non-root Linux / Slurm compute nodes):
+#   The 6 GTK/Mesa/X11 packages below supply user-space shared libraries required by
+#   Playwright Chromium without system root access. Expose them at runtime via:
+#     export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"
+name: skydive-sft
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - aria2
+  - ffmpeg
+  # User-space shared libraries for Playwright headless Chromium on non-root Linux nodes
+  - atk-1.0
+  - at-spi2-atk
+  - at-spi2-core
+  - mesa-libgallium
+  - xorg-libxcomposite
+  - xorg-libxdamage

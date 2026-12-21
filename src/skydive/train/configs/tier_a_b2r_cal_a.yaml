@@ -1,0 +1,58 @@
+# Option B (#361) Arm A (cal_10to1): Fast Bucket 2R Decision-Boundary Calibration on top of Tier A SFT-v2
+# Warm-started from verified sft_v2/tier_a_full/final/ (enforce_clean_base_for_v2: false strictly for cal)
+# b2r_wait_weight_scale=0.05, b2r_say_open_weight_scale=1.0 -> ~10:1 post-vision <|wait|>:<|say|> ratio (barrier ~2.3)
+# ~36% effective B2R_v2 (4,034 base + 348 O2) + ~64% GUI/VQA anchor replay (zero GUI forgetting!)
+stage: sft_v2
+run_name: skydive_tier_a_b2r_cal_a
+model_path: /oss/stellaredge-sz/ckpt/skydive/sft_v2/tier_a_full/final
+output_dir: /oss/stellaredge-sz/ckpt/skydive/sft_v2/tier_a_b2r_cal_a
+train_mode: full
+allow_research_only: true
+enforce_clean_base_for_v2: false
+
+training_manifest: /oss/stellaredge-sz/datasets/skydive/vit_cache_tier_a/tier_a_b2r_cal_manifest.json
+expected_vit_model_id: Qwen/Qwen3.5-4B
+bucket_loss_scales:
+  bucket2_onestreamer: 18.0
+  bucket5_replay: 0.25
+scenario_loss_scales:
+  recovery_: 2.0
+b2r_wait_weight_scale: 0.05
+b2r_say_open_weight_scale: 1.0
+
+max_seq_len: 16384
+forbid_pure_s3_bins: true
+max_s3_fraction_per_bin: 0.50
+min_regular_per_batch: 1
+enforce_mixed_s3_batch: true
+pad_to_multiple_of: 4096
+
+think_drop_prob: 0.0
+empty_think_token_ids: [271]
+
+# 8x L20Y DDP -> 240 steps (~18 min wall on szgpu03 in parallel with Arm B on szgpu04!)
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 2
+num_train_epochs: 1.0
+max_steps: 240
+learning_rate: 3.0e-6
+weight_decay: 0.01
+warmup_ratio: 0.10
+lr_scheduler_type: cosine
+max_grad_norm: 1.0
+bf16: true
+gradient_checkpointing: true
+attn_implementation: flash_attention_2
+seed: 42
+
+logging_steps: 10
+save_steps: 0
+save_total_limit: 1
+dataloader_num_workers: 4
+
+drop_visual: true
+drop_mtp: true
+strict_4d_position_ids: true
+offload_ple_to_cpu_pinned: false
+monitor_router_entropy: false
+trainer_backend: torch_ddp

@@ -1,0 +1,59 @@
+# Step 1 Tier A (~474.7M unique / ~611.3M seen tok/ep) SFT-v1 config for Qwen/Qwen3.5-4B on 8x L20Y (80GB)
+# Repeat weights in manifest: B1_main x2, B1_recovery x3, B2R x2, B3_270k x1, B4 x1, B5 x1
+# Gradient balance: B1_main=17.9%, B1_recovery=10.0%, B2R=10.8%, B3_270k=36.6%, B4=3.3%, B5=21.4%
+# Bucket 1 gate: upgraded 0.25/48 (gate_params_hash=7d3182c0f05bc698); single-seed (seed=42) policy.
+stage: sft_v1
+run_name: skydive_tier_a_4b_v1
+model_path: /oss/stellaredge-sz/ckpt/skydive/models/Qwen3.5-4B
+output_dir: /oss/stellaredge-sz/ckpt/skydive/sft_v1/tier_a_full
+train_mode: full
+allow_research_only: true
+enforce_clean_base_for_v2: true
+
+training_manifest: /oss/stellaredge-sz/datasets/skydive/vit_cache_tier_a/tier_a_full_v1_manifest.json
+expected_vit_model_id: Qwen/Qwen3.5-4B
+bucket_loss_scales:
+  bucket2_onestreamer: 23.0
+  bucket4_showui: 3.0
+scenario_loss_scales:
+  recovery_: 3.0
+
+# 16,384-token cu_seqlens packing + strict S3 mixed-batch enforcement + fixed-16K cuDNN SDPA fast path
+max_seq_len: 16384
+forbid_pure_s3_bins: true
+max_s3_fraction_per_bin: 0.50
+min_regular_per_batch: 1
+enforce_mixed_s3_batch: true
+pad_to_multiple_of: 4096
+
+# SFT-v1 online think-drop (40%, S3 strictly exempt, mod-4 realigned)
+think_drop_prob: 0.40
+empty_think_token_ids: [271]
+
+# 8x L20Y (80GB) DDP @ 65.1 GB VRAM, ~4.3s/step -> ~2,362 steps / 611M seen tok (~2.8h)
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 2
+num_train_epochs: 1.0
+max_steps: -1
+learning_rate: 1.0e-5
+weight_decay: 0.01
+warmup_ratio: 0.05
+lr_scheduler_type: cosine
+max_grad_norm: 1.0
+bf16: true
+gradient_checkpointing: true
+attn_implementation: flash_attention_2
+seed: 42
+
+logging_steps: 10
+save_steps: 400
+save_total_limit: 3
+dataloader_num_workers: 4
+
+# Hooks 1-4 (all 8 protocol tokens bound zero-resize; valid-only chunked float32 CE)
+drop_visual: true
+drop_mtp: true
+strict_4d_position_ids: true
+offload_ple_to_cpu_pinned: false
+monitor_router_entropy: false
+trainer_backend: torch_ddp

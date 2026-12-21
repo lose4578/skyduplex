@@ -1,0 +1,24 @@
+# Example Cloudflare Worker configuration for the Skydive Research Demo Portal.
+#
+# Deployment steps:
+#   1. Copy to `wrangler.toml` and replace placeholder bucket / endpoint values:
+#        cp wrangler.toml.example wrangler.toml
+#   2. Configure OSS read credentials as encrypted Worker secrets (NEVER put them in this file):
+#        npx wrangler secret put OSS_ACCESS_KEY_ID
+#        npx wrangler secret put OSS_ACCESS_KEY_SECRET
+#   3. Deploy (or test locally with `.dev.vars`, which is gitignored):
+#        npx wrangler deploy
+
+name = "skydive-demos"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+OSS_BUCKET = "<YOUR_OSS_BUCKET>"
+OSS_ENDPOINT = "https://<YOUR_OSS_BUCKET>.<YOUR_OSS_REGION>.aliyuncs.com"
+OSS_PREFIX = "demos/"
+
+# Optional: attach a custom domain
+# routes = [
+#   { pattern = "demos.example.com", custom_domain = true }
+# ]

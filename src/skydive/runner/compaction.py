@@ -1,0 +1,251 @@
+"""`16K` 5-section synchronous compaction at 75%–95% watermark with `s = 0` M-RoPE reset.
+
+Blueprint §4.4 exact specification:
+- Soft watermark: `75%` of `16,384` = `12,288` tokens (enters compaction-ready state).
+  On `Qwen4`, also enters compaction-ready once `>= 2` superseded full keyframes accumulate.
+  If a `>40%` incoming keyframe arrives while ready, compact immediately using it as Section 5.
+  Otherwise compact synchronously at the next safe point (`<|wait|>`, `<|sleep|>`, or closed ack
+  with no open `<think>`, `<|say|>`, `<|act|>`).
+- Hard watermark: `95%` of `16,384` = `15,564` tokens -> force synchronous compaction and carry
+  any unclosed trailing utterance verbatim after Section 5.
+- Deterministic 5-section prefix (~1,400–1,900 tokens) with `s = 0` cursor reset:
+    Section 1: Fixed system prompt
+    Section 2: Engine-maintained VERBATIM original user goal stack (never summarized!)
+    Section 3: Engine-maintained structured action ack ledger
+    Section 4: Past-tense progress summary `<note>...</note>` (<= 150 tokens)
+    Section 5: Latest full-screen static-pair keyframe (mod-4 aligned, syncing `belief_ref`)
+- Production SLA metrics:
+    - Zero-recompute tick ratio >= 99.8%
+    - Token-weighted prefix KV reuse ratio >= 84.0%
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, List, Optional, Sequence, Tuple
+
+import torch
+
+from skydive.protocol.mrope import MRoPECursor, MRoPEMode
+from skydive.protocol.ticks import build_visual_tick, full_grid_quad_coords
+from skydive.protocol.tokens import NOTE_END, NOTE_START, ProtocolTokens
+from skydive.runner.guard import ActionLedgerEntry
+
+
+@dataclass
+class CompactionConfig:
+    """Thresholds and budgets for `16K` single-step synchronous compaction."""
+
+    context_window: int = 16384
+    soft_watermark_ratio: float = 0.75  # 12,288 tokens
+    hard_watermark_ratio: float = 0.95  # 15,564 tokens
+    max_stale_keyframes: int = 3
+    qwen4_max_stale_keyframes: int = 2
+    compact_on_goal_switch_after_stale: int = 2
+    max_note_tokens: int = 150
+    max_ledger_entries: int = 32
+
+    @property
+    def soft_watermark_tokens(self) -> int:
+        return int(self.context_window * self.soft_watermark_ratio)
+
+    @property
+    def hard_watermark_tokens(self) -> int:
+        return int(self.context_window * self.hard_watermark_ratio)
+
+
+@dataclass
+class CompactionMetrics:
+    """Running counters for Blueprint §4.4 SLA verification."""
+
+    total_ticks: int = 0
+    compaction_count: int = 0
+    total_tokens_processed: int = 0
+    recomputed_prefix_tokens: int = 0
+
+    def record_append_tick(self, num_new_tokens: int) -> None:
+        self.total_ticks += 1
+        self.total_tokens_processed += int(num_new_tokens)
+
+    def record_compaction(self, new_prefix_tokens: int) -> None:
+        self.total_ticks += 1
+        self.compaction_count += 1
+        self.total_tokens_processed += int(new_prefix_tokens)
+        self.recomputed_prefix_tokens += int(new_prefix_tokens)
+
+    @property
+    def zero_recompute_tick_ratio(self) -> float:
+        if self.total_ticks == 0:
+            return 1.0
+        return (self.total_ticks - self.compaction_count) / float(self.total_ticks)
+
+    @property
+    def prefix_kv_reuse_ratio(self) -> float:
+        if self.total_tokens_processed == 0:
+            return 1.0
+        return 1.0 - (self.recomputed_prefix_tokens / float(self.total_tokens_processed))
+
+
+@dataclass
+class CompactedPrefix:
+    """Deterministic 5-section rebuilt prefix ready for a single Prefill with `s = 0`."""
+
+    token_ids: List[int]
+    ple_input_ids: List[int]
+    position_ids: torch.Tensor  # [4, L_prefix], starts at s=0
+    visual_embeds: torch.Tensor  # [H_merged * W_merged, D_llm]
+    visual_coords: List[Tuple[int, int]]
+    next_cursor: int
+    next_seq_pos: int
+    reason: str
+    section_token_counts: dict[str, int] = field(default_factory=dict)
+
+
+class SyncCompactor:
+    """Manages 75%-95% compaction triggering and deterministic 5-section prefix construction."""
+
+    def __init__(self, config: Optional[CompactionConfig] = None) -> None:
+        self.config = config or CompactionConfig()
+        self.metrics = CompactionMetrics()
+
+    def should_compact(
+        self,
+        seq_len: int,
+        is_safe_point: bool,
+        incoming_keyframe: bool = False,
+        stale_keyframes: int = 0,
+        is_qwen4: bool = False,
+        goal_switched: bool = False,
+    ) -> Tuple[bool, str]:
+        """Determine whether to synchronously compact on this micro-turn."""
+        cfg = self.config
+        if seq_len >= cfg.hard_watermark_tokens:
+            return (True, "hard_watermark")
+
+        stale_limit = cfg.qwen4_max_stale_keyframes if is_qwen4 else cfg.max_stale_keyframes
+        stale_ready = stale_limit > 0 and stale_keyframes >= stale_limit
+        goal_switch_ready = (
+            goal_switched
+            and cfg.compact_on_goal_switch_after_stale > 0
+            and stale_keyframes >= cfg.compact_on_goal_switch_after_stale
+        )
+        soft_ready = seq_len >= cfg.soft_watermark_tokens or stale_ready
+
+        if not (soft_ready or goal_switch_ready):
+            return (False, "")
+
+        if incoming_keyframe:
+            return (True, "soft_incoming_keyframe")
+        if is_safe_point:
+            if goal_switch_ready and not soft_ready:
+                return (True, "goal_switch_stale_keyframes")
+            return (True, "soft_safe_point")
+        return (False, "")
+
+    def build_prefix(
+        self,
+        system_prompt: str,
+        goal_stack: Sequence[str],
+        ledger_entries: Sequence[ActionLedgerEntry],
+        note_text: str,
+        latest_keyframe_embeds: torch.Tensor,
+        timestamp_sec: float,
+        tokenizer: Any,
+        protocol_tokens: ProtocolTokens,
+        mrope_mode: MRoPEMode = "full_canvas",
+        unclosed_tail_text: Optional[str] = None,
+        reason: str = "soft_safe_point",
+    ) -> CompactedPrefix:
+        """Build the deterministic 5-section compacted prefix and reset M-RoPE to `s = 0`.
+
+        Args:
+            system_prompt: Section 1 fixed system prompt.
+            goal_stack: Section 2 verbatim original user goals (NEVER paraphrased!).
+            ledger_entries: Section 3 structured action ack ledger entries.
+            note_text: Section 4 past-tense progress summary (truncated to `max_note_tokens`).
+            latest_keyframe_embeds: Section 5 `[H_merged, W_merged, D_llm]` latest full frame.
+            timestamp_sec: Current session timestamp for Section 5 anchor frame.
+            tokenizer: Bound tokenizer.
+            protocol_tokens: Bound `ProtocolTokens`.
+            mrope_mode: M-RoPE mode (default `"full_canvas"`).
+            unclosed_tail_text: Verbatim partial utterance carried over on hard-watermark force.
+            reason: Trigger reason string.
+        """
+        if latest_keyframe_embeds.ndim != 3:
+            raise ValueError(
+                f"Expected latest_keyframe_embeds [H, W, D], got {tuple(latest_keyframe_embeds.shape)}"
+            )
+        h_merged, w_merged, d_dim = latest_keyframe_embeds.shape
+
+        def enc(text: str) -> List[int]:
+            return [int(i) for i in tokenizer.encode(text, add_special_tokens=False)]
+
+        # Section 1: Fixed system prompt
+        sec1_ids = enc(system_prompt + "\n")
+
+        # Section 2: Verbatim user goal stack
+        if goal_stack:
+            goals_body = "\n".join(f"- {g}" for g in goal_stack)
+        else:
+            goals_body = "(none)"
+        sec2_ids = enc(f"[GOAL_STACK]\n{goals_body}\n[/GOAL_STACK]\n")
+
+        # Section 3: Structured action ack ledger
+        recent = list(ledger_entries)[-self.config.max_ledger_entries :]
+        if recent:
+            ledger_body = "\n".join(e.format_line() for e in recent)
+        else:
+            ledger_body = "(none)"
+        sec3_ids = enc(f"[ACTION_LEDGER]\n{ledger_body}\n[/ACTION_LEDGER]\n")
+
+        # Section 4: Past-tense progress summary `<note>...</note>` capped at max_note_tokens
+        note_clean = note_text.strip()
+        if note_clean.startswith(NOTE_START):
+            note_clean = note_clean[len(NOTE_START) :]
+        if note_clean.endswith(NOTE_END):
+            note_clean = note_clean[: -len(NOTE_END)]
+        note_body_ids = enc(note_clean.strip())[: self.config.max_note_tokens]
+        sec4_ids = [protocol_tokens.note_start_id] + note_body_ids + [protocol_tokens.note_end_id]
+
+        prefix_before_vis = sec1_ids + sec2_ids + sec3_ids + sec4_ids
+
+        # Section 5: Mod-4 aligned latest full-screen keyframe
+        all_quads = full_grid_quad_coords(h_merged, w_merged)
+        vis_tick = build_visual_tick(
+            l_before=len(prefix_before_vis),
+            timestamp_sec=timestamp_sec,
+            quad_coords=all_quads,
+            tokenizer=tokenizer,
+            protocol_tokens=protocol_tokens,
+            is_keyframe=True,
+        )
+
+        token_ids = prefix_before_vis + vis_tick.token_ids
+        tail_ids: List[int] = []
+        if unclosed_tail_text:
+            tail_ids = enc(unclosed_tail_text)
+            token_ids = token_ids + tail_ids
+
+        # Fresh s = 0 M-RoPE computation
+        cursor = MRoPECursor(grid_hw=(h_merged, w_merged), mode=mrope_mode)
+        mrope_res = cursor.step(token_ids, visual_coords=vis_tick.visual_coords)
+
+        flat_embeds = latest_keyframe_embeds.reshape(h_merged * w_merged, d_dim).detach().clone()
+        return CompactedPrefix(
+            token_ids=token_ids,
+            ple_input_ids=mrope_res.ple_input_ids.tolist(),
+            position_ids=mrope_res.position_ids,
+            visual_embeds=flat_embeds,
+            visual_coords=vis_tick.visual_coords,
+            next_cursor=mrope_res.next_cursor,
+            next_seq_pos=mrope_res.next_seq_pos,
+            reason=reason,
+            section_token_counts={
+                "system": len(sec1_ids),
+                "goal_stack": len(sec2_ids),
+                "action_ledger": len(sec3_ids),
+                "note": len(sec4_ids),
+                "keyframe": len(vis_tick.token_ids),
+                "unclosed_tail": len(tail_ids),
+            },
+        )

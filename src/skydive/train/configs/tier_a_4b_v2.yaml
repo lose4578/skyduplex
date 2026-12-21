@@ -1,0 +1,63 @@
+# Step 1 Tier A (~560M unique / ~716M seen tok/ep) SFT-v2 clean config for Qwen/Qwen3.5-4B on 8x L20Y (80GB)
+# Starts strictly from clean official Qwen3.5-4B checkpoint with random think-drop OFF (seed=42)
+# Includes: B1 (b0v2 + extra_4500_v2 + recovery_pack R1/R2/R3), B2R v2 (4,034 base + O2 348 TimeLens2-93K,
+#   #339 post-vision <|wait|> + t=0 user->kf + 0.25/48 gate), B3 (270K cross-OS AgentNet), B4 (8K ShowUI-pi),
+#   B5 (60K base + O1 60K PixMo-Docs = 120K unique pool)
+# Repeat weights in manifest: B1_main x2, B1_recovery x3, B2R x2, B3_270k x1, B4 x1, B5_120k x1
+# Gradient balance: B1_main~16%, B1_recovery~10.4%, B2R~11.7%, B3_270k~35.8%, B4~3.3%, B5_120k~19.1%
+stage: sft_v2
+run_name: skydive_tier_a_4b_v2
+model_path: /oss/stellaredge-sz/ckpt/skydive/models/Qwen3.5-4B
+output_dir: /oss/stellaredge-sz/ckpt/skydive/sft_v2/tier_a_full
+train_mode: full
+allow_research_only: true
+enforce_clean_base_for_v2: true
+
+training_manifest: /oss/stellaredge-sz/datasets/skydive/vit_cache_tier_a/tier_a_full_v2_manifest.json
+expected_vit_model_id: Qwen/Qwen3.5-4B
+bucket_loss_scales:
+  bucket2_onestreamer: 2.1
+  bucket4_showui: 3.0
+  bucket5_replay: 0.45
+scenario_loss_scales:
+  recovery_: 3.2
+
+# 16,384-token cu_seqlens packing + strict S3 mixed-batch enforcement + fixed-16K cuDNN SDPA fast path
+max_seq_len: 16384
+forbid_pure_s3_bins: true
+max_s3_fraction_per_bin: 0.50
+min_regular_per_batch: 1
+enforce_mixed_s3_batch: true
+pad_to_multiple_of: 4096
+
+# SFT-v2: random think-drop strictly OFF (uses 32+32 relabeled + re-rendered Bucket 1)
+think_drop_prob: 0.0
+empty_think_token_ids: [271]
+
+# 8x L20Y (80GB) DDP @ 65.1 GB VRAM, ~4.5s/step -> ~2,760 steps / ~716M seen tok (~3.5h)
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 2
+num_train_epochs: 1.0
+max_steps: -1
+learning_rate: 1.0e-5
+weight_decay: 0.01
+warmup_ratio: 0.05
+lr_scheduler_type: cosine
+max_grad_norm: 1.0
+bf16: true
+gradient_checkpointing: true
+attn_implementation: flash_attention_2
+seed: 42
+
+logging_steps: 10
+save_steps: 400
+save_total_limit: 3
+dataloader_num_workers: 4
+
+# Hooks 1-4 (all 8 protocol tokens bound zero-resize; valid-only chunked float32 CE)
+drop_visual: true
+drop_mtp: true
+strict_4d_position_ids: true
+offload_ple_to_cpu_pinned: false
+monitor_router_entropy: false
+trainer_backend: torch_ddp

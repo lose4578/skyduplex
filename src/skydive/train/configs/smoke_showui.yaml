@@ -1,0 +1,50 @@
+# Phase 2 ShowUI-pi 8x NVIDIA L20Y (80GB) smoke training config for Qwen/Qwen3.5-4B
+# Verifies offline 1x4 ViT scatter, [4, B, L] M-RoPE passthrough, weighted CE, and loss convergence
+stage: smoke
+run_name: skydive_phase2_smoke_showui
+model_path: /oss/stellaredge-sz/ckpt/skydive/models/Qwen3.5-4B
+output_dir: /oss/stellaredge-sz/ckpt/skydive/ablations/smoke_showui_4b
+train_mode: full
+allow_research_only: true
+enforce_clean_base_for_v2: false
+
+cache_dirs:
+  - /oss/stellaredge-sz/datasets/skydive/vit_cache/research_only/bucket4_showui/205f903edd191a94
+expected_vit_model_id: Qwen/Qwen3.5-4B
+
+max_seq_len: 16384
+forbid_pure_s3_bins: true
+max_s3_fraction_per_bin: 0.50
+min_regular_per_batch: 1
+enforce_mixed_s3_batch: true
+pad_to_multiple_of: 4
+
+think_drop_prob: 0.0
+empty_think_token_ids: [271]
+
+# Fast smoke verification on 8x L20Y
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 1
+num_train_epochs: 1.0
+max_steps: 30
+learning_rate: 1.0e-5
+weight_decay: 0.01
+warmup_ratio: 0.10
+lr_scheduler_type: cosine
+max_grad_norm: 1.0
+bf16: true
+gradient_checkpointing: true
+attn_implementation: flash_attention_2
+seed: 42
+
+logging_steps: 1
+save_steps: 30
+save_total_limit: 1
+dataloader_num_workers: 2
+
+drop_visual: true
+drop_mtp: true
+strict_4d_position_ids: true
+offload_ple_to_cpu_pinned: false
+monitor_router_entropy: false
+trainer_backend: torch_ddp

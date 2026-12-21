@@ -1,0 +1,49 @@
+# Example canonical paths configuration for Skydive (Stage 0 + Batch-0 + Tier A SFT).
+# Copy to `configs/paths.yaml` (or set SKY_OSS_CKPT / SKY_OSS_DATA in `.env.local`)
+# and replace placeholders with your local / cluster storage roots.
+
+repo_root: <REPO_ROOT>
+conda_env: skydive-sft
+
+oss:
+  ckpt_root: <OSS_CKPT_ROOT>
+  data_root: <OSS_DATA_ROOT>
+
+models:
+  dir: <OSS_CKPT_ROOT>/models
+  qwen3_5_4b: <OSS_CKPT_ROOT>/models/Qwen3.5-4B
+  qwen3_5_35b_a3b_fp8: <OSS_CKPT_ROOT>/models/Qwen3.5-35B-A3B-FP8
+  qwen4_35b_a3b_fp8: <OSS_CKPT_ROOT>/models/Qwen4-35B-A3B-FP8
+  qwen4_35b_a3b: <OSS_CKPT_ROOT>/models/Qwen4-35B-A3B
+
+checkpoints:
+  sft_v1: <OSS_CKPT_ROOT>/sft_v1
+  sft_v2: <OSS_CKPT_ROOT>/sft_v2
+  ablations: <OSS_CKPT_ROOT>/ablations
+
+caches:
+  modelscope: <OSS_CKPT_ROOT>/modelscope_cache
+  huggingface: <OSS_CKPT_ROOT>/hf_cache
+  vit_cache: <OSS_DATA_ROOT>/vit_cache
+
+datasets:
+  raw: <OSS_DATA_ROOT>/raw
+  dedup: <OSS_DATA_ROOT>/dedup
+  clean:
+    bucket1_farm: <OSS_DATA_ROOT>/clean/bucket1_farm
+    bucket3_agentnet: <OSS_DATA_ROOT>/clean/bucket3_agentnet
+    bucket5_replay: <OSS_DATA_ROOT>/clean/bucket5_replay
+  research_only:
+    bucket2_onestreamer: <OSS_DATA_ROOT>/research_only/bucket2_onestreamer
+    bucket4_showui: <OSS_DATA_ROOT>/research_only/bucket4_showui
+
+mirrors:
+  # Replace with China mirrors (e.g. https://hf-mirror.com, Aliyun PyPI, TUNA conda) if needed
+  hf_endpoint: https://huggingface.co
+  pip_index: https://pypi.org/simple/
+  conda_mirror: https://conda.anaconda.org
+
+slurm:
+  partition: <SLURM_PARTITION>
+  gpu_type: <GPU_TYPE>
+  compute_cap: "<COMPUTE_CAP>"

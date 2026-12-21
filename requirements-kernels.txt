@@ -1,0 +1,21 @@
+# Optional GPU/CUDA linear-attention & fused kernels for Skydive (streaming-qwen).
+#
+# Run on a GPU compute node with matching CUDA toolkit (`nvcc`) and PyTorch already installed:
+#   export TORCH_CUDA_ARCH_LIST="8.9"   # e.g., 8.9 for NVIDIA L20Y (Ada Lovelace)
+#   export MAX_JOBS=16
+#   pip install -r requirements-kernels.txt --no-build-isolation
+#
+# Notes:
+#   - `ninja` is required by `causal-conv1d` and accelerates CUDA extension compilation.
+#   - `flash-linear-attention` (`fla`) and `causal-conv1d` accelerate Qwen3.5 / Qwen4
+#     Gated DeltaNet layers on GPU.
+#   - `flash-attn` is optional and omitted by default; when absent, `skydive.train.sft_runner`,
+#     `skydive.cache.extractor`, and `skydive.train.relabel_32x32` automatically fall back
+#     from `flash_attention_2` to PyTorch built-in `sdpa`.
+
+ninja>=1.11
+flash-linear-attention>=0.6.0
+causal-conv1d>=1.5.0
+
+# Optional FlashAttention-2 (uncomment if compiling from source or using a matching wheel):
+# flash-attn>=2.7.0

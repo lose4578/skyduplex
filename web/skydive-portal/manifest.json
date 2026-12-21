@@ -1,0 +1,311 @@
+{
+  "project": "Qwen-Skydive",
+  "subtitle": "Full-Duplex Streaming VLM · Qwen3.5-4B",
+  "updated_at": "2026-12-21T14:25:00+08:00",
+  "summary_kpis": [
+    {
+      "label": "未见过 App 闭环成功率",
+      "value": "62.5%",
+      "delta": "+37.5 pts (2.5×)",
+      "sub": "Batch-0 25.0% → Tier A SFT-v2 62.5% (10/16)",
+      "tone": "emerald"
+    },
+    {
+      "label": "零样本平均完成耗时",
+      "value": "5.50s",
+      "delta": "-29.6% 提速",
+      "sub": "Batch-0 7.81s → Tier A 5.50s (32+32 去冗余 CoT)",
+      "tone": "emerald"
+    },
+    {
+      "label": "S3 未见过弹窗中途打断",
+      "value": "+1.000",
+      "delta": "4/4 拦截 · 0 误触",
+      "sub": "净选择度满分 · 0-CoT 自由准确率 100%",
+      "tone": "indigo"
+    },
+    {
+      "label": "自然视频静默误触率",
+      "value": "0.0%",
+      "delta": "85.0% → 0.0%",
+      "sub": "200 条留出集 0/100 误触（B2R v3 均匀采样校准进行中）",
+      "tone": "indigo"
+    }
+  ],
+  "benchmarks": [
+    {
+      "metric": "未见过新 App 闭环成功率（16 任务）",
+      "batch0": "25.0% (4/16)",
+      "tier_a_v1": "56.2% (9/16)",
+      "tier_a_v2": "62.5% (10/16)",
+      "option_b": "50.0% (8/16)",
+      "highlight": true
+    },
+    {
+      "metric": "— code_review（零样本代码审查）",
+      "batch0": "0.0% (0/8)",
+      "tier_a_v1": "87.5% (7/8)",
+      "tier_a_v2": "75.0% (6/8)",
+      "option_b": "50.0% (4/8)",
+      "highlight": false
+    },
+    {
+      "metric": "— file_manager（零样本文件管理）",
+      "batch0": "50.0% (4/8)",
+      "tier_a_v1": "25.0% (2/8)",
+      "tier_a_v2": "50.0% (4/8)",
+      "option_b": "50.0% (4/8)",
+      "highlight": false
+    },
+    {
+      "metric": "新 App 平均完成耗时",
+      "batch0": "7.81s",
+      "tier_a_v1": "—",
+      "tier_a_v2": "5.50s (-29.6%)",
+      "option_b": "—",
+      "highlight": true
+    },
+    {
+      "metric": "S3 未见过弹窗中途打断净选择度",
+      "batch0": "+1.000 (4/4, 0 FP)",
+      "tier_a_v1": "+1.000 (4/4, 0 FP)",
+      "tier_a_v2": "+1.000 (4/4, 0 FP)",
+      "option_b": "+1.000 (4/4, 0 FP)",
+      "highlight": false
+    },
+    {
+      "metric": "0-CoT 校准（直观 / 歧义自由准确率）",
+      "batch0": "100% / 100%",
+      "tier_a_v1": "100% / 100%",
+      "tier_a_v2": "100% / 100%",
+      "option_b": "100% / 100%",
+      "highlight": false
+    },
+    {
+      "metric": "Guard (+16.7ms) 拒收自恢复率",
+      "batch0": "81.2%",
+      "tier_a_v1": "87.0%",
+      "tier_a_v2": "68.4%",
+      "option_b": "—",
+      "highlight": false
+    },
+    {
+      "metric": "Bucket 2R 留出集：静默误触率 (Wait-Only FPR)",
+      "batch0": "85.0%",
+      "tier_a_v1": "100.0% (修前)",
+      "tier_a_v2": "0.0% (0/100)",
+      "option_b": "0.0% (0/100)",
+      "highlight": true
+    },
+    {
+      "metric": "Bucket 2R 留出集：正例抢话率 (Premature)",
+      "batch0": "95.0%",
+      "tier_a_v1": "100.0% (修前)",
+      "tier_a_v2": "0.0% (0/100)",
+      "option_b": "0.0% (0/100)",
+      "highlight": false
+    },
+    {
+      "metric": "训练数据规模（Seen Tokens）",
+      "batch0": "0.137B",
+      "tier_a_v1": "0.619B",
+      "tier_a_v2": "0.720B (0.561B 唯一)",
+      "option_b": "+0.063B 校准",
+      "highlight": false
+    }
+  ],
+  "benchmark_notes": [
+    "全套 7 支演示视频已 100% 升级为纯净原始桌面 / 原画视频（0 烘焙文字、0 裁切、0 章节黑屏），所有门控脏块、聚光灯、点击靶心、Guard [ack] 与实时事件横幅均由浏览器原生 Canvas 实时叠加渲染。",
+    "选项 B（16×L20Y 双档决策边界重加权）验证了静默误触率 0.0% 与 S3 +1.000 满分零退化，并通过 Logit 探针定位了正例召回受抑的精确数据根因：b2r_base_v2 中 force_keep_around_sec=onset_sec 在 100% 正例触发前制造了连续无 <|wait|> 视觉帧快捷路径。",
+    "Track B 正在以 2.0 FPS 均匀节拍重建无快捷路径的 B2R v3 缓存（0 连续无 wait 视觉帧，单元测试强断言）并执行新一轮校准，完成后将直接热更新 Demo 5 与量化基准。"
+  ],
+  "comparisons": [
+    {
+      "id": "cmp_demo4",
+      "title": "Demo 4 长程桌面交互 · 阻塞弹窗根治前后对比",
+      "subtitle": "100% 纯净原画 1280×704 · 严格 1.0× 真实耗时：同场直观对照 Batch-0 灰底盲点 vs Tier A 精准关闭未见过弹窗",
+      "left_id": "demo4_batch0",
+      "right_id": "demo4_tier_a",
+      "takeaways": [
+        "会话 A（未见过文件管理器）：Batch-0 1/4 卡死弹窗 → Tier A 2/4 准确识别并关闭未见过弹窗（40.2% 视觉节省）",
+        "会话 B（复杂 CRM + 布局漂移 + 阻塞弹窗）：Batch-0 1/7 陷入灰底盲点 → Tier A 3/7 漂移与弹窗双双自恢复，主动 KV 压缩至 2,007，节省 67.5% 视觉 Token",
+        "根因修复：0.25/48 视觉 Gate + stale_kf>=3 主动 KV 压缩 + 1,200 条 R1/R2/R3 弹窗恢复包 + 270K 全量 AgentNet"
+      ]
+    },
+    {
+      "id": "cmp_demo5",
+      "title": "Demo 5 长程自然视频 · 抢话根治前后对比",
+      "subtitle": "100% 纯净原画 1280×720 · 严格 1.0× 真实耗时：同场对照 Batch-0 vs Tier A 静默误触抑制效果",
+      "left_id": "demo5_batch0",
+      "right_id": "demo5_tier_a",
+      "takeaways": [
+        "Clip A 静默负例（29.5s）：Batch-0 基线 200 条留出集 85.0% 静默误触 → Tier A 0 次误触（0.0% FPR）",
+        "Clip B 正例触发（26.1s）：Tier A 做到 0 过早抢话；Track B 正在执行 B2R v3 均匀节拍校准以进一步释放正例及时召回率"
+      ]
+    }
+  ],
+  "demos": [
+    {
+      "id": "demo4_tier_a",
+      "title": "Demo 4 · Tier A 长程多目标桌面交互（1.0× 实时纯净原画）",
+      "short_title": "Demo 4 · Tier A 最新",
+      "tag": "Tier A SFT-v2",
+      "category": "tier_a",
+      "kind": "gui",
+      "is_latest": true,
+      "is_realtime": true,
+      "video_mode": "clean",
+      "resolution": [1280, 704],
+      "fps": 30,
+      "duration": "61.5s",
+      "size": "1.4 MB",
+      "video": "/media/demo4_tier_a_clean.mp4",
+      "poster": "/media/previews/demo4_tier_a_poster.png",
+      "trace": "/media/traces/demo4_tier_a_clean_trace.json",
+      "summary": "在单卡 L20Y 上严格按 1.0× 墙钟录制的 100% 纯净桌面原画实录：连续执行未见过应用 file_manager（含突发 S3 阻塞弹窗）与复杂 CRM（含 +72px S1 布局漂移、Guard 拒收自恢复与主动 KV 压缩）。",
+      "findings": [
+        "会话 A（未见过 file_manager，23.4s）：完成 2/4 目标，实时遭遇未见过阻塞弹窗后正确恢复，累计节省 40.2% 视觉 Token。",
+        "会话 B（复杂 CRM，38.1s）：完成 3/7 目标，遭遇 +72px 布局漂移触发 Fresh-Frame Guard 护栏拦截并完成自恢复，主动 KV 压缩将上下文稳定在 2,007，累计节省 67.5% 视觉 Token。",
+        "严格 1.0× 墙钟一致性误差仅 0.0164s，无任何加速、慢放或人工停顿。"
+      ]
+    },
+    {
+      "id": "demo5_tier_a",
+      "title": "Demo 5 · Tier A 长程自然视频监控（1.0× 实时纯净原画）",
+      "short_title": "Demo 5 · Tier A 最新",
+      "tag": "Tier A B2R-Cal",
+      "category": "tier_a",
+      "kind": "video",
+      "is_latest": true,
+      "is_realtime": true,
+      "video_mode": "clean",
+      "resolution": [1280, 720],
+      "fps": 30,
+      "duration": "55.5s",
+      "size": "8.8 MB",
+      "video": "/media/demo5_tier_a_clean.mp4",
+      "poster": "/media/previews/demo5_tier_a_poster.png",
+      "trace": "/media/traces/demo5_tier_a_clean_trace.json",
+      "summary": "100% 纯净 1280×720 原画自然视频流实录：在 29.5s 长程静默负例与 26.1s 正例视频流上严格 1.0× 连续观测，验证 Dual-Key 稀疏门控与零静默误触（0.0% FPR）。",
+      "findings": [
+        "Clip A 静默负例（29.5s，48 ticks）：全程保持 0 次误触发，显著消除基线 85.0% 的高频抢话问题。",
+        "Clip B 正例片段（26.1s，41 ticks）：严格 1.0× 实时误差 0.0001s，全程 0 过早抢话；Track B 正在以 2.0 FPS 均匀节拍 B2R v3 数据进一步提升正例召回。"
+      ]
+    },
+    {
+      "id": "demo4_batch0",
+      "title": "Demo 4 · Batch-0 基线长程桌面交互（修复前对照 · 纯净原画）",
+      "short_title": "Demo 4 · Batch-0 旧版",
+      "tag": "Batch-0 基线",
+      "category": "batch0",
+      "kind": "gui",
+      "is_latest": false,
+      "is_realtime": true,
+      "video_mode": "clean",
+      "resolution": [1280, 704],
+      "fps": 30,
+      "duration": "63.0s",
+      "size": "1.2 MB",
+      "video": "/media/demo4_batch0_clean.mp4",
+      "poster": "/media/previews/demo4_batch0_poster.png",
+      "trace": "/media/traces/demo4_batch0_clean_trace.json",
+      "summary": "Batch-0（0.137B seen tokens）基线模型在相同双会话测试中的 100% 纯净原画 1.0× 实录，清晰呈现修复前突发阻塞弹窗与布局漂移导致的灰底盲点失败模式。",
+      "findings": [
+        "会话 A（file_manager，24.9s）：仅完成 1/4 目标，突发 S3 弹窗后陷入反复无效点击。",
+        "会话 B（CRM，38.1s）：仅完成 1/7 目标，KV 增长至 4,074，与 Tier A（3/7，KV 2,007）形成鲜明对比。"
+      ]
+    },
+    {
+      "id": "demo5_batch0",
+      "title": "Demo 5 · Batch-0 基线长程自然视频（修复前对照 · 纯净原画）",
+      "short_title": "Demo 5 · Batch-0 旧版",
+      "tag": "Batch-0 基线",
+      "category": "batch0",
+      "kind": "video",
+      "is_latest": false,
+      "is_realtime": true,
+      "video_mode": "clean",
+      "resolution": [1280, 720],
+      "fps": 30,
+      "duration": "60.5s",
+      "size": "15.5 MB",
+      "video": "/media/demo5_batch0_clean.mp4",
+      "poster": "/media/previews/demo5_batch0_poster.png",
+      "trace": "/media/traces/demo5_batch0_clean_trace.json",
+      "summary": "Batch-0 基线模型在长程自然视频上的 100% 纯净原画 1.0× 实录，用于与 Tier A 版本同步对照。",
+      "findings": [
+        "覆盖 29.5s 静默负例与 31.1s 正例自然视频，严格 1.0× 墙钟误差 0.0026s。"
+      ]
+    },
+    {
+      "id": "demo1_clean",
+      "title": "Demo 1 · 未见过新应用实时流式闭环（file_manager + code_review）",
+      "short_title": "Demo 1 · 零样本新应用",
+      "tag": "纯净原画",
+      "category": "core",
+      "kind": "gui",
+      "is_latest": false,
+      "is_realtime": false,
+      "video_mode": "clean",
+      "resolution": [1280, 704],
+      "fps": 30,
+      "duration": "12.8s",
+      "size": "140 KB",
+      "video": "/media/demo1_clean.mp4",
+      "poster": "/media/previews/demo1_poster.png",
+      "trace": "/media/traces/demo1_clean_trace.json",
+      "summary": "展示 Skydive 在两个完全未见过的新桌面应用（file_manager 与 code_review）上如何以稀疏视觉块更新（Dual-Key Belief Gate）、内部思考流（<think>）与坐标级动作（<|act|>）完成零样本闭环。",
+      "findings": [
+        "片段 1（file_manager，7.0s，6 ticks）与片段 2（code_review，5.8s，5 ticks）均以纯净 1280×704 画面呈现。",
+        "开启页面“脏块 / 聚光灯 / 靶心”叠加即可逐 Tick 查看每次点击与视觉门控聚焦区域。"
+      ]
+    },
+    {
+      "id": "demo2_clean",
+      "title": "Demo 2 · S3 思考中途突发未见过弹窗即时打断（净选择度 +1.000）",
+      "short_title": "Demo 2 · S3 思考打断",
+      "tag": "纯净原画",
+      "category": "core",
+      "kind": "s3",
+      "is_latest": false,
+      "is_realtime": false,
+      "video_mode": "clean",
+      "resolution": [1280, 704],
+      "fps": 30,
+      "duration": "10.0s",
+      "size": "99 KB",
+      "video": "/media/demo2_clean.mp4",
+      "poster": "/media/previews/demo2_poster.png",
+      "trace": "/media/traces/demo2_clean_trace.json",
+      "summary": "全双工核心能力演示：模型正在 <think> 思考原任务中途，直接向 KV 流注入新视觉帧，对比正例（未见过阻塞弹窗 → 立即打断转向）与负例（良性角落微变化 → 精准忽略不误打断）。",
+      "findings": [
+        "阶段 1（0.0–2.5s）：基准思考态（open <think> clause，正在定位文件 F-4）。",
+        "阶段 2（2.5–6.5s）：突发未见过弹窗“License Seat Limit Reached”，模型立刻中止原思路并转向处理弹窗。",
+        "阶段 3（6.5–10.0s）：良性角落微刷新注入，模型精准识别非阻塞变化并继续执行原任务（净选择度 +1.000）。"
+      ]
+    },
+    {
+      "id": "demo3_clean",
+      "title": "Demo 3 · 自然视频流式观测与稀疏视觉门控（1.0× 纯净原画）",
+      "short_title": "Demo 3 · 自然视频门控",
+      "tag": "纯净原画",
+      "category": "core",
+      "kind": "video",
+      "is_latest": false,
+      "is_realtime": true,
+      "video_mode": "clean",
+      "resolution": [1280, 720],
+      "fps": 30,
+      "duration": "13.9s",
+      "size": "2.6 MB",
+      "video": "/media/demo3_clean.mp4",
+      "poster": "/media/previews/demo3_poster.png",
+      "trace": "/media/traces/demo3_clean_trace.json",
+      "summary": "展示自然视频流中 Dual-Key 语义 / 像素双门控如何按画面真实运动区域动态分配关键帧与稀疏块，并结合 <|wait|> 保持低视觉开销的持续全双工监控。",
+      "findings": [
+        "包含正例事件片段（7.3s，13 ticks）与静默负例片段（6.7s，13 ticks），严格 1.0× 原画帧率。",
+        "开启“聚光灯 (S)”叠加可直观看到每个稀疏 Tick 模型实际消费的极少数变化块。"
+      ]
+    }
+  ]
+}

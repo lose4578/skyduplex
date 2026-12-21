@@ -1,0 +1,47 @@
+# Canonical paths for Skydive (Stage 0 + Batch-0 + Tier A SFT)
+# All large models, datasets, caches, and checkpoints live on Aliyun OSS.
+
+repo_root: /cluster-home/lose4578/code/streaming-qwen
+conda_env: skydive-sft
+
+oss:
+  ckpt_root: /oss/stellaredge-sz/ckpt/skydive
+  data_root: /oss/stellaredge-sz/datasets/skydive
+
+models:
+  dir: /oss/stellaredge-sz/ckpt/skydive/models
+  qwen3_5_4b: /oss/stellaredge-sz/ckpt/skydive/models/Qwen3.5-4B
+  qwen3_5_35b_a3b_fp8: /oss/stellaredge-sz/ckpt/skydive/models/Qwen3.5-35B-A3B-FP8
+  qwen4_35b_a3b_fp8: /oss/stellaredge-sz/ckpt/skydive/models/Qwen4-35B-A3B-FP8
+  qwen4_35b_a3b: /oss/stellaredge-sz/ckpt/skydive/models/Qwen4-35B-A3B
+
+checkpoints:
+  sft_v1: /oss/stellaredge-sz/ckpt/skydive/sft_v1
+  sft_v2: /oss/stellaredge-sz/ckpt/skydive/sft_v2
+  ablations: /oss/stellaredge-sz/ckpt/skydive/ablations
+
+caches:
+  modelscope: /oss/stellaredge-sz/ckpt/skydive/modelscope_cache
+  huggingface: /oss/stellaredge-sz/ckpt/skydive/hf_cache
+  vit_cache: /oss/stellaredge-sz/datasets/skydive/vit_cache
+
+datasets:
+  raw: /oss/stellaredge-sz/datasets/skydive/raw
+  dedup: /oss/stellaredge-sz/datasets/skydive/dedup
+  clean:
+    bucket1_farm: /oss/stellaredge-sz/datasets/skydive/clean/bucket1_farm
+    bucket3_agentnet: /oss/stellaredge-sz/datasets/skydive/clean/bucket3_agentnet
+    bucket5_replay: /oss/stellaredge-sz/datasets/skydive/clean/bucket5_replay
+  research_only:
+    bucket2_onestreamer: /oss/stellaredge-sz/datasets/skydive/research_only/bucket2_onestreamer
+    bucket4_showui: /oss/stellaredge-sz/datasets/skydive/research_only/bucket4_showui
+
+mirrors:
+  hf_endpoint: https://hf-mirror.com
+  pip_index: https://mirrors.aliyun.com/pypi/simple/
+  conda_mirror: https://mirrors.tuna.tsinghua.edu.cn/anaconda
+
+slurm:
+  partition: gpu-l20y-sz-full-rdma
+  gpu_type: L20Y
+  compute_cap: "8.9"
