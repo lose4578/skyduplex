@@ -1,0 +1,986 @@
+"""Resident SkyDuplex console: a foreground window to command the desktop agent across tasks.
+
+Launch: ``skyduplex mac --console --gguf M.gguf --mmproj mmproj.gguf`` (or
+``python -m skydive.mac.console ...``). The window lives on a display other than the
+agent's target display (AppKit window: :mod:`skydive.mac.console_ui`) and offers:
+
+* a chat-like timeline (goal and hints, think / say / actions with outcome badges and the
+  frame the model saw, collapsed waits), a status pill (Running / Waiting N s / Paused / Held)
+  and a banner that says why the agent is held and how to resume;
+* an input box (IME-capable ``NSTextField``): with a task running, text is live user input
+  (``backend.send_user_input``); with no task running, it starts a new task with that goal;
+  slash commands ``/stop /pause /go /new <goal> /dry /compact /quit``;
+* Send, Pause/Resume, Stop task, New task, a Dry-run | Execute switch (Dry-run by default,
+  Execute asks for confirmation), Open replay.
+
+Safety model
+------------
+* **Auto-pause while composing** (:func:`compose_state`). While the user types in the focused
+  box (incl. IME marked text), action dispatch is paused; an empty focused box or a draft left
+  behind only holds briefly (8 s / 15 s). While paused: the in-flight action is rejected through the normal guard path
+  (``verify_action(user_input_pending=True)`` -> ``report_action_result(dispatched=False)``), a
+  last-moment :class:`GatedController` check blocks anything that slips past the guard, and the
+  loop then holds (no new decode) until Send / Esc / Resume.
+* **Mouse takeover** on the target display holds only the action right after a move
+  (movement-based, :class:`ConsoleSafetyMonitor`), never every later action.
+* **Keyboard focus.** After Send / Esc the console hands focus back to the app on the target
+  display; a keyboard action while the console is still active first retries that hand-back and
+  otherwise is rejected through the guard (the model gets ``rejected: user_input_pending``).
+* **Placement.** The console is interactive, so it never sits on the target display unless
+  there is no other display. In that case Execute is refused unless
+  ``--allow-console-on-target``; even then any action whose point lies under the console window
+  is blocked.
+* **Never seen by the model.** Console, overlay and alerts use ``NSWindowSharingNone`` and are
+  dropped from the ScreenCaptureKit filter (by window id and by this process). A startup
+  self-test paints calibration stripes into every window, captures each involved display
+  through :class:`MacScreenCapturer`, and requires them to be absent with a positive control.
+  If it fails, no task can start.
+* Esc+Esc (global + local key monitors) stops the running task; Ctrl+C in the terminal stops
+  the task and quits (twice: force quit).
+
+Backend lifecycle: the backend is created and warmed up once (weights loaded / server reached)
+on the worker thread and reused for every task. Per task only the session is reset:
+``connect(goal=...)`` again; between tasks :func:`end_task_session` ends the session without
+unloading weights. All backend calls run on the single worker thread (AppKit owns the main
+thread), which also keeps the in-process llama.cpp backend off the AppKit thread.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+import queue
+import re
+import signal
+import sys
+import threading
+import time
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+
+from PIL import Image
+
+from skydive.mac.backends import (
+    BackendGuardResult,
+    BackendTurn,
+    LocalGGUFBackend,
+    LocalPyTorchBackend,
+    MacAgentBackend,
+    WebSocketBackend,
+)
+from skydive.mac.client import MacClientConfig, MacDesktopAgent, TickEvent, TickTelemetry, _select_display
+from skydive.mac.input_control import ActionExecutionResult, HumanSafetyMonitor, MacInputController
+from skydive.mac.permissions import DisplayInfo, PermissionStatus, check_macos_permissions
+from skydive.mac.recorder import SessionRecorder, build_replay, open_in_browser
+from skydive.protocol.ir import ActionStep
+
+KEYBOARD_ACTIONS = {"type", "key", "hotkey", "click_and_type", "select"}
+
+# ---------------------------------------------------------------------------
+# Thread-safe core (no AppKit; unit-testable)
+# ---------------------------------------------------------------------------
+
+
+class DispatchGate:
+    """Pause state shared by the UI (main thread) and the agent loop (worker thread)."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._explicit = False
+        self._composing = False
+
+    @property
+    def paused(self) -> bool:
+        with self._cond:
+            return self._explicit or self._composing
+
+    @property
+    def reason(self) -> Optional[str]:
+        with self._cond:
+            if self._composing:
+                return "composing"
+            if self._explicit:
+                return "paused"
+            return None
+
+    @property
+    def explicit(self) -> bool:
+        with self._cond:
+            return self._explicit
+
+    def set_explicit(self, on: bool) -> None:
+        with self._cond:
+            self._explicit = bool(on)
+            self._cond.notify_all()
+
+    def set_composing(self, on: bool) -> None:
+        with self._cond:
+            self._composing = bool(on)
+            self._cond.notify_all()
+
+    def wake(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
+
+    def sleep(self, seconds: float, abort: Callable[[], bool]) -> None:
+        """Sleep ``seconds``, then keep holding while paused; returns early once ``abort()``."""
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        with self._cond:
+            while not abort():
+                now = time.monotonic()
+                if now < deadline:
+                    self._cond.wait(min(deadline - now, 0.1))
+                elif self._explicit or self._composing:
+                    self._cond.wait(0.1)
+                else:
+                    return
+
+
+def _point_in_rect(p: Tuple[float, float], rect: Tuple[float, float, float, float], margin: float = 0.0) -> bool:
+    x, y, w, h = rect
+    return (x - margin) <= p[0] <= (x + w + margin) and (y - margin) <= p[1] <= (y + h + margin)
+
+
+class ConsoleSafetyMonitor(HumanSafetyMonitor):
+    """:class:`HumanSafetyMonitor` that also reports console pause / queued input as user input.
+
+    ``consume_user_override`` is read by the agent right before the fresh-frame guard, so
+    returning True there rejects the pending action as ``user_input_pending`` (normal ack path).
+
+    Mouse takeover is *recent movement* on the target display, not "cursor is far from the last
+    synthetic click": each detected move re-baselines to where the cursor now is, and a move only
+    holds actions for ``override_hold_s``. (The base class latches on distance to the last
+    synthetic cursor, which only moves on a dispatch; once the user had moved the mouse and left
+    it on the target display, every later action was rejected and nothing ever re-baselined.)
+    Cursor positions outside the target display (e.g. the user working in the console on
+    another screen) do not count.
+    """
+
+    def __init__(
+        self,
+        gate: DispatchGate,
+        *,
+        target_bounds: Optional[Tuple[float, float, float, float]] = None,
+        override_hold_s: float = 2.0,
+        **kw: Any,
+    ) -> None:
+        super().__init__(**kw)
+        self.gate = gate
+        self.target_bounds = target_bounds
+        self.override_hold_s = float(override_hold_s)
+        self.extra_pending: Callable[[], bool] = lambda: False
+        self.last_override_s: Optional[float] = None
+        self.last_hold: Optional[Tuple[float, str]] = None  # (monotonic, reason) of the last held action
+
+    def check_mouse_override(self, current_x_pt: float, current_y_pt: float, threshold_pt: Optional[float] = None) -> bool:
+        if self.target_bounds is not None and not _point_in_rect((current_x_pt, current_y_pt), self.target_bounds):
+            return False
+        hit = super().check_mouse_override(current_x_pt, current_y_pt, threshold_pt=threshold_pt)
+        if hit:
+            self.last_override_s = time.monotonic()
+            self.record_synthetic_cursor(current_x_pt, current_y_pt)  # movement-based: re-baseline here
+        return hit
+
+    def poll_cursor_override(self, *, quartz_module: Optional[Any] = None, threshold_pt: Optional[float] = None) -> bool:
+        cur = current_cursor()
+        if cur is None:
+            return False
+        return self.check_mouse_override(cur[0], cur[1], threshold_pt=threshold_pt)
+
+    def mouse_recent(self, now: Optional[float] = None) -> bool:
+        t = self.last_override_s
+        return t is not None and ((time.monotonic() if now is None else now) - t) <= self.override_hold_s
+
+    def hold_reason(self) -> Optional[str]:
+        """Why an action would be held right now: ``composing`` / ``paused`` / ``input`` / ``mouse`` / None."""
+        if self.gate.paused:
+            return self.gate.reason
+        if self.extra_pending():
+            return "input"
+        if self.mouse_recent():
+            return "mouse"
+        return None
+
+    def consume_user_override(self) -> bool:
+        """True (= hold the pending action) while paused / composing, with queued console input,
+        or when the mouse moved on the target display since the last check and recently."""
+        latched = super().consume_user_override()
+        reason: Optional[str] = self.gate.reason if self.gate.paused else None
+        if reason is None and self.extra_pending():
+            reason = "input"
+        if reason is None and latched and self.mouse_recent():
+            reason = "mouse"
+        if reason is not None:
+            self.last_hold = (time.monotonic(), reason)
+        return reason is not None
+
+    def rebaseline(self, *, dispatching: bool, cursor: Optional[Tuple[float, float]] = None) -> None:
+        """Forget earlier mouse use. With real dispatch, the current cursor becomes the new baseline."""
+        with self._lock:
+            self._user_override_detected = False
+            self._last_synthetic_cursor = None
+        self.last_override_s = None
+        if dispatching:
+            if cursor is None:
+                cursor = current_cursor()
+            if cursor is not None:
+                self.record_synthetic_cursor(cursor[0], cursor[1])
+
+
+def current_cursor() -> Optional[Tuple[float, float]]:
+    try:
+        import Quartz  # type: ignore[import-not-found]
+
+        loc = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+        return (float(loc.x), float(loc.y))
+    except Exception:
+        return None
+
+
+class GatedController(MacInputController):
+    """Last-moment dispatch gate. Blocked actions return an error, which the agent reports via
+    ``report_action_result(dispatched=False, error="blocked: ...")``. Applied in dry-run too, so a
+    dry-run shows what Execute would do (except the keyboard-focus rule, which only matters
+    when keys are really posted).
+
+    Keyboard actions while the console is the active app: :meth:`pre_dispatch_block_reason`
+    (called by the agent *before* the fresh-frame guard) first hands focus back to the app the
+    agent works in (``reclaim_focus``); if the console still has focus, the action is held via the
+    guard, so the model gets ``rejected: user_input_pending`` instead of ``dispatched`` followed
+    by a silent last-moment block (the llama.cpp / PyTorch backends drop ``report_action_result``
+    errors).
+    """
+
+    def __init__(self, *args: Any, gate: DispatchGate, **kw: Any) -> None:
+        super().__init__(*args, **kw)
+        self.gate = gate
+        self.console_rect: Callable[[], Optional[Tuple[float, float, float, float]]] = lambda: None
+        self.console_active: Callable[[], bool] = lambda: False
+        self.reclaim_focus: Callable[[], bool] = lambda: False  # UI: give focus back; True = console inactive now
+        self.last_hold: Optional[Tuple[float, str]] = None  # (monotonic, reason)
+
+    def _hold(self, reason: str) -> str:
+        self.last_hold = (time.monotonic(), reason)
+        return reason
+
+    def focus_block_reason(self, step: ActionStep, *, reclaim: bool = True) -> Optional[str]:
+        if self.dry_run or step.action_type not in KEYBOARD_ACTIONS or self.gate.paused:
+            return None
+        if not self.console_active():
+            return None
+        if reclaim:
+            try:
+                if self.reclaim_focus() and not self.console_active():
+                    return None
+            except Exception as exc:  # pragma: no cover
+                if self._log_fn is not None:
+                    self._log_fn(f"[CONSOLE] focus hand-back failed: {exc!r}")
+        return self._hold("console has keyboard focus")
+
+    def pre_dispatch_block_reason(self, step: ActionStep) -> Optional[str]:
+        """Agent hook, called before the fresh-frame guard (see :meth:`MacDesktopAgent.run_tick`)."""
+        return self.focus_block_reason(step)
+
+    def block_reason(self, step: ActionStep) -> Optional[str]:
+        if self.gate.paused:
+            return self._hold(f"paused ({self.gate.reason})")
+        rect = self.console_rect()
+        if rect is not None:
+            pts = []
+            if step.has_point:
+                pts.append(self.display.norm_to_logical_point(step.x, step.y))  # type: ignore[arg-type]
+            if step.end_x is not None and step.end_y is not None:
+                pts.append(self.display.norm_to_logical_point(step.end_x, step.end_y))
+            if any(_point_in_rect(p, rect, margin=8.0) for p in pts):
+                return self._hold("target under the console window")
+        return self.focus_block_reason(step)
+
+    def execute(self, step: ActionStep) -> ActionExecutionResult:
+        reason = self.block_reason(step)
+        if reason is None:
+            return super().execute(step)
+        pt = self.display.norm_to_logical_point(step.x, step.y) if step.has_point else None  # type: ignore[arg-type]
+        if self._log_fn is not None:
+            self._log_fn(f"[CONSOLE] blocked {step.action_type}: {reason}")
+        return ActionExecutionResult(
+            dispatched=False,
+            dry_run=self.dry_run,
+            action_type=step.action_type,
+            logical_point=pt,
+            description=step.action_type,
+            error=f"blocked: {reason}",
+        )
+
+
+# Composing detection (UI calls this ~20x/s; pure so it can be tested headless)
+COMPOSE_FOCUS_GRACE_S = 8.0  # focused but empty input box: hold this long, then let the agent go on
+DRAFT_IDLE_S = 15.0  # unsent draft left in the box after clicking elsewhere: hold this long
+
+
+def compose_state(
+    *,
+    focused: bool,
+    has_text: bool,
+    esc_released: bool,
+    now: float,
+    last_edit_s: Optional[float],
+    focus_since_s: Optional[float],
+) -> Tuple[bool, str]:
+    """``(composing, detail)``. ``detail``: ``composing`` (typing in the box), ``focused`` (box just
+    focused, empty), ``focused_idle`` (focused, empty, grace over: not paused), ``draft`` (unsent
+    text, box not focused, recently edited), ``draft_idle`` (draft kept, no longer pausing) or ``""``.
+
+    A pause lasts only while the user is really composing: text (incl. IME marked text) in the
+    focused box. An empty focused box or a draft left behind only holds the agent briefly."""
+    if focused and has_text:
+        return True, "composing"
+    if focused:
+        ref = max(x for x in (last_edit_s, focus_since_s, -1e18) if x is not None)
+        return (True, "focused") if now - ref < COMPOSE_FOCUS_GRACE_S else (False, "focused_idle")
+    if has_text and not esc_released:
+        if last_edit_s is not None and now - last_edit_s < DRAFT_IDLE_S:
+            return True, "draft"
+        return False, "draft_idle"
+    return False, ""
+
+
+def wait_status(wait_since_s: Optional[float], next_check_s: Optional[float], *, now: float) -> str:
+    """Display-only text for a run of model waits: ``Waiting 12 s · next check in 18 s``."""
+    if wait_since_s is None:
+        return ""
+    txt = f"Waiting {max(0.0, now - wait_since_s):.0f} s"
+    if next_check_s is not None and next_check_s - now >= 1.0:
+        txt += f" · next check in {next_check_s - now:.0f} s"
+    return txt
+
+
+def end_task_session(backend: MacAgentBackend) -> None:
+    """End the current session but keep weights / server / engine loaded for the next task.
+
+    * ``LocalPyTorchBackend`` and ``LlamaCppNativeBackend``: exit the StreamSession only
+      (``LocalPyTorchBackend.close``); the loaded model / llama.cpp engine stays.
+    * ``WebSocketBackend``: close the socket (``connect`` reopens it; cheap).
+    * ``LocalGGUFBackend`` / Ollama: nothing; ``connect`` resets the prompt state and reuses the
+      running server (``close`` would kill a server it launched).
+    """
+    if isinstance(backend, LocalPyTorchBackend):
+        LocalPyTorchBackend.close(backend)
+    elif isinstance(backend, WebSocketBackend):
+        backend.close()
+
+
+class TaskScopedBackend(MacAgentBackend):
+    """Delegating backend whose ``close()`` only ends the task's session (see :func:`end_task_session`)."""
+
+    def __init__(self, inner: MacAgentBackend) -> None:
+        self.wrapped_backend = inner
+
+    def connect(self, goal: Optional[str], mode: str = "gui", screen_info: Optional[Dict[str, Any]] = None, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
+        return self.wrapped_backend.connect(goal, mode=mode, screen_info=screen_info, reasoning_effort=reasoning_effort)
+
+    def step_frame(self, image: Image.Image, timestamp_s: float, *, force_keyframe: bool = False, on_token: Optional[Callable[[str, str], None]] = None) -> BackendTurn:
+        return self.wrapped_backend.step_frame(image, timestamp_s, force_keyframe=force_keyframe, on_token=on_token)
+
+    def verify_action(self, action: ActionStep, action_seq: int, pre_image: Optional[Image.Image], fresh_image: Image.Image, timestamp_s: float, *, user_input_pending: bool = False) -> BackendGuardResult:
+        return self.wrapped_backend.verify_action(action, action_seq, pre_image, fresh_image, timestamp_s, user_input_pending=user_input_pending)
+
+    def send_user_input(self, text: str, timestamp_s: float) -> None:
+        self.wrapped_backend.send_user_input(text, timestamp_s)
+
+    def report_action_result(self, action_seq: int, timestamp_s: float, dispatched: bool, error: Optional[str] = None) -> None:
+        self.wrapped_backend.report_action_result(action_seq, timestamp_s, dispatched=dispatched, error=error)
+
+    def compact(self) -> None:
+        self.wrapped_backend.compact()
+
+    def close(self) -> None:
+        end_task_session(self.wrapped_backend)
+
+
+class ConsoleAgent(MacDesktopAgent):
+    """:class:`MacDesktopAgent` with a thread-safe inbox for console input.
+
+    Input queued before a tick is sent to the backend at the start of that tick (the model sees
+    it before deciding); input that arrives during a decode makes the pending action count as
+    ``user_input_pending`` (via :class:`ConsoleSafetyMonitor`)."""
+
+    def __init__(self, *args: Any, **kw: Any) -> None:
+        super().__init__(*args, **kw)
+        self.inbox: Deque[Tuple[str, str]] = deque()
+        if isinstance(self.safety_monitor, ConsoleSafetyMonitor):
+            self.safety_monitor.extra_pending = lambda: bool(self.inbox)
+
+    def run_tick(self, tick_idx: int, timestamp_s: float, *, interactive_stdin: bool = False, force_keyframe: bool = False) -> TickTelemetry:
+        while self.inbox:
+            kind, text = self.inbox.popleft()
+            if kind == "compact":
+                self._log("[CMD] compacting context")
+                self.backend.compact()
+                continue
+            self._log(f"[USER t={timestamp_s:.1f}s] {text}")
+            self._notify("on_user_input", text, timestamp_s)
+            self.backend.send_user_input(text, timestamp_s)
+        return super().run_tick(tick_idx, timestamp_s, interactive_stdin=interactive_stdin, force_keyframe=force_keyframe)
+
+
+def _slug(text: str, n: int = 32) -> str:
+    s = re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-").lower()
+    return (s[:n].strip("-") or "task")
+
+
+class ConsoleCore:
+    """Task lifecycle + input semantics, independent of the UI toolkit.
+
+    One worker thread owns the backend and runs tasks sequentially. UI code calls
+    :meth:`submit`, :meth:`new_task`, :meth:`stop_task`, :meth:`pause`, :meth:`resume`,
+    :meth:`set_composing`, :meth:`set_dry_run`, :meth:`quit` from any thread.
+    """
+
+    def __init__(
+        self,
+        cfg: MacClientConfig,
+        backend: MacAgentBackend,
+        *,
+        runs_dir: str | Path,
+        capturer: Optional[Any] = None,
+        display: Optional[DisplayInfo] = None,
+        execute_allowed: bool = True,
+        max_ticks: int = 0,
+        permission_checker: Callable[..., PermissionStatus] = check_macos_permissions,
+        quartz_module: Optional[Any] = None,
+        log_fn: Callable[[str], None] = print,
+        observers: Sequence[Any] = (),
+        on_event: Callable[[str, Dict[str, Any]], None] = lambda kind, payload: None,
+        startup_check: Optional[Callable[[], Tuple[bool, str]]] = None,
+    ) -> None:
+        cfg.dry_run = True  # Execute is only ever enabled explicitly via set_dry_run(False)
+        cfg.enable_global_hotkey_monitor = False  # installed by the UI on the main thread
+        self.cfg = cfg
+        self.backend = backend
+        self.runs_dir = Path(runs_dir).expanduser()
+        self.execute_allowed = bool(execute_allowed)
+        self.max_ticks = int(max_ticks)
+        self.log = log_fn
+        self.on_event = on_event
+        self.startup_check = startup_check
+        self.observers: List[Any] = list(observers)
+        self.gate = DispatchGate()
+        disp = display or DisplayInfo(0, 0.0, 0.0, 1440.0, 900.0, 2880, 1800, 2.0, True)
+        self.display = disp
+        self.safety_monitor = ConsoleSafetyMonitor(
+            self.gate,
+            target_bounds=(disp.origin_x_pt, disp.origin_y_pt, disp.width_pt, disp.height_pt),
+            esc_window_s=cfg.esc_window_s,
+            mouse_override_threshold_pt=cfg.mouse_override_threshold_pt,
+        )
+        self.controller = GatedController(
+            disp, dry_run=True, gate=self.gate, safety_monitor=self.safety_monitor, log_fn=log_fn, quartz_module=quartz_module
+        )
+        self.agent = ConsoleAgent(
+            cfg,
+            backend=TaskScopedBackend(backend),
+            capturer=capturer,
+            controller=self.controller,
+            safety_monitor=self.safety_monitor,
+            permission_checker=permission_checker,
+            sleep_fn=lambda s: self.gate.sleep(s, abort=lambda: self.safety_monitor.is_stopped),
+            log_fn=log_fn,
+        )
+        self.state = "starting"  # starting | loading | idle | running | stopping | error | closed
+        self.error: Optional[str] = None
+        self.goal: Optional[str] = None
+        self.task_count = 0
+        self.current_run_dir: Optional[Path] = None
+        self.last_run_dir: Optional[Path] = None
+        self.last_end_reason: Optional[str] = None
+        self._q: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
+        self._worker: Optional[threading.Thread] = None
+        self._quitting = False
+
+    # -- lifecycle -------------------------------------------------------------------
+
+    def start(self) -> None:
+        self._worker = threading.Thread(target=self._loop, name="skyduplex-console-worker", daemon=True)
+        self._worker.start()
+        self._q.put(("startup", None))
+
+    def join(self, timeout: Optional[float] = None) -> bool:
+        if self._worker is None:
+            return True
+        self._worker.join(timeout)
+        return not self._worker.is_alive()
+
+    @property
+    def running(self) -> bool:
+        return self.state in ("running", "stopping")
+
+    def _set_state(self, st: str, **payload: Any) -> None:
+        self.state = st
+        self._emit("state", state=st, **payload)
+
+    def _emit(self, kind: str, **payload: Any) -> None:
+        try:
+            self.on_event(kind, payload)
+        except Exception as exc:  # pragma: no cover
+            self.log(f"[console] event handler failed: {exc!r}")
+
+    def _loop(self) -> None:
+        while True:
+            cmd, arg = self._q.get()
+            if cmd == "quit":
+                self._set_state("closing")
+                try:
+                    self.backend.close()  # real close: unload weights / stop launched server
+                except Exception as exc:
+                    self.log(f"[console] backend close failed: {exc!r}")
+                self._set_state("closed")
+                return
+            if self.state == "error":
+                continue
+            try:
+                if cmd == "startup":
+                    self._startup()
+                elif cmd == "task":
+                    self._run_task(arg)
+            except Exception as exc:
+                self.error = repr(exc)
+                self.log(f"[console] {cmd} failed: {exc!r}")
+                if cmd == "startup":
+                    self._set_state("error", error=self.error)
+                else:
+                    self._set_state("idle")
+
+    def _startup(self) -> None:
+        if self.startup_check is not None:
+            self._set_state("selftest")
+            ok, msg = self.startup_check()
+            self.log(msg)
+            if not ok:
+                self.error = "capture-exclusion self-test failed; tasks are disabled"
+                self._set_state("error", error=self.error)
+                return
+        self._set_state("loading")
+        t0 = time.perf_counter()
+        info = self.backend.connect(goal=None, mode=self.cfg.mode, screen_info=self.display.to_dict(), reasoning_effort=self.cfg.reasoning_effort)
+        end_task_session(self.backend)
+        self.log(f"[console] backend ready ({type(self.backend).__name__}, warm-up {time.perf_counter() - t0:.1f}s): {_short_info(info)}")
+        self._set_state("idle")
+
+    def _run_task(self, goal: str) -> None:
+        self.task_count += 1
+        self.goal = goal
+        self.safety_monitor.reset()
+        self.gate.set_explicit(False)
+        self.safety_monitor.rebaseline(dispatching=not self.controller.dry_run)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        run_dir = self.runs_dir / f"{stamp}-{self.task_count:03d}-{_slug(goal)}"
+        while run_dir.exists():
+            run_dir = run_dir.with_name(run_dir.name + "x")
+        recorder = SessionRecorder(run_dir, log_fn=self.log)
+        self.current_run_dir = run_dir
+        self.agent.observers = [*self.observers, recorder]
+        self.agent.inbox.clear()
+        self._set_state("running", goal=goal, run_dir=str(run_dir), task=self.task_count)
+        reason = "error"
+        try:
+            history = self.agent.run(goal=goal, max_ticks=self.max_ticks, interactive_stdin=False)
+            if self.agent._terminated:
+                reason = "terminate"
+            elif self.safety_monitor.is_stopped:
+                reason = f"stopped: {self.safety_monitor.stop_reason}"
+            else:
+                reason = f"max_ticks ({len(history)})"
+        finally:
+            recorder.close()
+            self.last_run_dir = run_dir
+            self.current_run_dir = None
+            self.last_end_reason = reason
+            self.agent.inbox.clear()
+            self.gate.set_explicit(False)
+            self._emit("task_end", reason=reason, run_dir=str(run_dir), task=self.task_count)
+            self._set_state("idle")
+
+    # -- commands (any thread) --------------------------------------------------------------
+
+    def submit(self, text: str) -> str:
+        """Input-box semantics. Returns ``"input"``, ``"task"``, ``"command"`` or ``"ignored"``."""
+        text = (text or "").strip()
+        if not text:
+            return "ignored"
+        if text.startswith("/"):
+            return self._command(text)
+        if self.running:
+            self.agent.inbox.append(("input", text))
+            self.resume()
+            return "input"
+        return "task" if self.new_task(text) else "ignored"
+
+    def _command(self, text: str) -> str:
+        cmd, _, rest = text.partition(" ")
+        cmd = cmd.lower()
+        if cmd == "/stop":
+            self.stop_task("console_stop")
+        elif cmd == "/pause":
+            self.pause()
+        elif cmd in ("/go", "/resume"):
+            self.resume()
+        elif cmd == "/new":
+            self.new_task(rest.strip())
+        elif cmd == "/dry":
+            self.set_dry_run(True)
+        elif cmd == "/compact":
+            if self.running:
+                self.agent.inbox.append(("compact", ""))
+        elif cmd in ("/quit", "/exit"):
+            self.quit()
+        else:
+            self.log(f"[console] unknown command {cmd!r} (use /stop /pause /go /new <goal> /dry /compact /quit)")
+            return "ignored"
+        return "command"
+
+    def new_task(self, goal: str) -> bool:
+        goal = (goal or "").strip()
+        if not goal or self._quitting or self.state in ("error", "closed", "closing"):
+            return False
+        if self.running:
+            self.stop_task("new_task")
+        self._q.put(("task", goal))
+        return True
+
+    def stop_task(self, reason: str = "console_stop") -> None:
+        if self.running:
+            self.safety_monitor.trigger_stop(reason)
+            self.gate.wake()
+            self._set_state("stopping", reason=reason)
+
+    def pause(self) -> None:
+        self.gate.set_explicit(True)
+
+    def resume(self) -> None:
+        """Clear explicit + compose pause and re-baseline the mouse-override monitor."""
+        self.gate.set_explicit(False)
+        self.gate.set_composing(False)
+        self.safety_monitor.rebaseline(dispatching=not self.controller.dry_run)
+
+    def set_composing(self, on: bool) -> None:
+        if on != (self.gate.reason == "composing"):
+            self.gate.set_composing(on)
+
+    def set_dry_run(self, dry: bool) -> bool:
+        if not dry and not self.execute_allowed:
+            self.log("[console] Execute refused: the console shares the agent's display (pass --allow-console-on-target to override).")
+            return False
+        self.controller.dry_run = bool(dry)
+        self.cfg.dry_run = bool(dry)
+        if dry:
+            self.safety_monitor.rebaseline(dispatching=False)
+        else:
+            self.safety_monitor.rebaseline(dispatching=True)
+        self.log(f"[console] mode -> {'DRY-RUN' if dry else 'EXECUTE (real input on the target display)'}")
+        self._emit("mode", dry_run=bool(dry))
+        return True
+
+    def quit(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
+        self.stop_task("quit")
+        self._q.put(("quit", None))
+
+
+def _short_info(info: Any) -> str:
+    if not isinstance(info, dict):
+        return ""
+    keys = ("engine", "provider", "api_mode", "base_url", "ctx_size", "recommended_size")
+    return ", ".join(f"{k}={info[k]}" for k in keys if k in info)
+
+
+# ---------------------------------------------------------------------------
+# Stream formatting (shared by the AppKit view; pure)
+# ---------------------------------------------------------------------------
+
+
+def format_tick_lines(rec: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """``(text, color_key)`` lines for one tick summary (see :func:`skydive.mac.visualizer.tick_summary`)."""
+    from skydive.mac.visualizer import OUTCOME_TEXT
+
+    n = rec.get("tick", 0)
+    mode = str(rec.get("mode") or "")
+    out: List[Tuple[str, str]] = []
+    think = " ".join(str(rec.get("think") or "").split())
+    if think:
+        out.append((f"#{n:<4} think  {think[:400]}", "think"))
+    if mode == "act":
+        txt = rec.get("action_text") or ""
+        if rec.get("action") is None and txt:
+            txt += "  (unparseable)"
+        a = rec.get("action") or {}
+        pt = a.get("logical_point")
+        where = f" @({pt[0]:.0f},{pt[1]:.0f})pt" if pt else ""
+        outcome = rec.get("outcome")
+        guard = rec.get("guard_status") or ""
+        tag = OUTCOME_TEXT.get(outcome or "", outcome or "-")
+        if outcome == "blocked" and guard and guard != "dispatched":
+            tag += f" ({guard})"
+        out.append((f"#{n:<4} act    {txt}{where}  → {tag}", outcome or "act"))
+    elif mode in ("wait", "sleep"):
+        w = rec.get("next_wait_sec")
+        out.append((f"#{n:<4} {mode:<6} {w:g}s" if isinstance(w, (int, float)) and w else f"#{n:<4} {mode}", mode))
+    elif rec.get("text"):
+        out.append((f"#{n:<4} {mode:<6} {' '.join(str(rec['text']).split())[:600]}", mode if mode else "text"))
+    if rec.get("compacted"):
+        out.append((f"#{n:<4} ⟲ KV compacted → {rec.get('kv_len')}", "info"))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Launch
+# ---------------------------------------------------------------------------
+
+
+def _pick_console_display(displays: List[DisplayInfo], target: DisplayInfo, requested: Optional[int]) -> DisplayInfo:
+    if requested is not None and displays:
+        return displays[min(max(0, int(requested)), len(displays) - 1)]
+    others = [d for d in displays if d.display_id != target.display_id]
+    return others[0] if others else target
+
+
+def run_console(
+    args: argparse.Namespace,
+    *,
+    backend_explicit: bool = True,
+    activate: bool = True,
+    on_ready: Optional[Callable[["ConsoleCore", Any], None]] = None,
+) -> int:
+    """Entry point for ``skyduplex mac --console`` (``args`` from :func:`build_mac_parser`).
+
+    ``activate=False`` / ``on_ready`` exist for scripted checks (drive the UI from a thread
+    without taking keyboard focus).
+    """
+    if sys.platform != "darwin":
+        raise SystemExit("--console requires macOS.")
+    from skydive.mac.capture import MacScreenCapturer
+    from skydive.mac.console_ui import ConsoleUI
+    from skydive.mac.visualizer import (
+        CaptureProbe,
+        OverlayController,
+        _appkit_classes,
+        _stop_app,
+        overlay_probe_regions,
+        verify_exclusion_multi,
+        window_norm_rect,
+    )
+
+    backend_name = args.backend
+    if not backend_explicit:
+        # Default: in-process llama.cpp (native token stream); fall back to llama-server if only a URL is given.
+        backend_name = "gguf" if (args.llama_url and not (args.gguf and args.mmproj)) else "llamacpp"
+    if backend_name == "llamacpp" and not (args.gguf and args.mmproj):
+        raise SystemExit(
+            "The console defaults to the in-process llama.cpp backend: pass --gguf MODEL.gguf --mmproj MMPROJ.gguf "
+            "(or --backend gguf --llama-url http://127.0.0.1:8080)."
+        )
+    if args.execute:
+        print("[console] --execute is ignored: the console starts in Dry-run; switch to Execute in the window.", flush=True)
+
+    status = check_macos_permissions(prompt=False)
+    target = _select_display(status, args.display)
+    console_display = _pick_console_display(list(status.displays), target, args.console_display)
+    same = console_display.display_id == target.display_id
+    execute_allowed = (not same) or bool(args.allow_console_on_target)
+    if same:
+        print(
+            "[console] Only the agent's display is available for the console: "
+            + ("Execute allowed by --allow-console-on-target (actions under the console window stay blocked)."
+               if execute_allowed else "Execute is disabled (pass --allow-console-on-target to override)."),
+            flush=True,
+        )
+
+    cfg = MacClientConfig(
+        backend=backend_name,
+        mode=args.mode,
+        fps=args.fps,
+        max_wait_s=args.max_wait,
+        capture_backend=args.capture_backend,
+        display_index=args.display,
+        dry_run=True,
+        confirm_risky=not bool(args.no_confirm_risky),
+        reasoning_effort=args.effort,
+        temperature=args.temperature,
+        ws_url=args.ws_url,
+        api_key=args.api_key,
+        gguf_provider="ollama" if backend_name == "ollama" else "llama_cpp",
+        llama_url=args.llama_url,
+        gguf_path=args.gguf,
+        mmproj_path=args.mmproj,
+        ollama_model=args.ollama_model,
+        ctx_size=args.ctx_size,
+        n_gpu_layers=args.ngl,
+        model_path=args.model,
+        base_model=args.base_model,
+        device=args.device,
+        dtype=args.dtype,
+    )
+    backend = MacDesktopAgent._build_backend(cfg)  # constructed here, loaded on the worker thread
+
+    capturer = MacScreenCapturer(backend=args.capture_backend, display_index=args.display, display_id=target.display_id, target_size=cfg.target_size)
+    console_capturer = None
+    if not same:
+        idx = next((i for i, d in enumerate(status.displays) if d.display_id == console_display.display_id), 0)
+        console_capturer = MacScreenCapturer(backend=args.capture_backend, display_index=idx, display_id=console_display.display_id, target_size=cfg.target_size)
+
+    kit = _appkit_classes()
+    AppKit = kit["AppKit"]
+    app = AppKit.NSApplication.sharedApplication()
+    # Accessory (agent-style) app: only such apps can put a window over another app's full-screen
+    # Space on the console display. The window still takes keyboard focus when clicked.
+    app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
+
+    holder: Dict[str, Any] = {}
+
+    def log(msg: str) -> None:
+        print(msg, flush=True)
+        ui_ = holder.get("ui")
+        if ui_ is not None and ui_.window is not None:
+            ui_.on_log(msg)
+
+    def on_event(kind: str, payload: Dict[str, Any]) -> None:
+        if kind == "state" and payload.get("state") == "closed":
+            from PyObjCTools import AppHelper  # type: ignore[import-not-found]
+
+            AppHelper.callAfter(_stop_app, AppKit)
+
+    overlay = OverlayController(target, show_hud=False, log_fn=log)
+
+    def startup_check() -> Tuple[bool, str]:
+        ui = holder["ui"]
+        probes = [CaptureProbe("target", capturer, overlay_probe_regions(overlay), cfg.target_size)]
+        con_frame = OverlayController.call_on_main(lambda: ui.window.frame())
+        r = window_norm_rect(AppKit, con_frame, target)
+        if r is not None:
+            probes[0].regions["console"] = r
+        if console_capturer is not None:
+            r2 = window_norm_rect(AppKit, con_frame, console_display)
+            if r2 is not None:
+                probes.append(CaptureProbe("console-display", console_capturer, {"console": r2}, cfg.target_size))
+
+        def calib(on: bool) -> None:
+            OverlayController.call_on_main(lambda: (overlay.set_calibration(on), ui.set_calibration(on)))
+
+        def share(on: bool) -> None:
+            OverlayController.call_on_main(lambda: (overlay.set_shareable(on), ui.set_shareable(on)))
+
+        rep = verify_exclusion_multi(probes, set_calibration=calib, set_shareable=share)
+        return rep.ok and any("console" in k for k in rep.regions), rep.format()
+
+    core = ConsoleCore(
+        cfg,
+        backend,
+        runs_dir=args.runs_dir,
+        capturer=capturer,
+        display=target,
+        execute_allowed=execute_allowed,
+        max_ticks=args.max_ticks,
+        log_fn=log,
+        on_event=on_event,
+        startup_check=startup_check,
+    )
+    ui = ConsoleUI(core, console_display=console_display, target_display=target, overlay=overlay)
+    holder["ui"] = ui
+    overlay.create_windows()
+    ui.build()
+    core.controller.console_rect = ui.console_rect
+    core.controller.console_active = ui.console_active
+    core.controller.reclaim_focus = ui.reclaim_focus
+    core.observers = [overlay, ui]
+    ids = set(overlay.window_ids())
+    if ui.window_id() is not None:
+        ids.add(int(ui.window_id()))
+    for cap in (capturer, console_capturer):
+        if cap is not None:
+            cap.excluded_window_ids = set(ids)
+            cap.exclude_current_process_windows = True
+    if args.goal:
+        ui.input.setStringValue_(args.goal)
+        ui._esc_released = True  # a pre-filled goal is not "composing"
+    ui.install_key_monitors()
+    if activate:
+        app.activateIgnoringOtherApps_(True)
+
+    forced = {"n": 0}
+
+    def _on_sigint(_s: int, _f: Any) -> None:
+        forced["n"] += 1
+        if forced["n"] == 1:
+            log("Ctrl+C: stopping the task and quitting (press again to force).")
+            core.quit()
+        else:
+            log("Ctrl+C again: forcing shutdown.")
+            _stop_app(AppKit)
+
+    prev = signal.signal(signal.SIGINT, _on_sigint)
+    from PyObjCTools import AppHelper  # type: ignore[import-not-found]
+
+    AppHelper.callAfter(ui.place)  # runs first once app.run() starts, before the worker's self-test reads the frame
+    core.start()
+    if on_ready is not None:
+        threading.Thread(target=on_ready, args=(core, ui), daemon=True).start()
+    log(
+        f"[console] target display {target.width_pt:.0f}x{target.height_pt:.0f}pt @({target.origin_x_pt:.0f},{target.origin_y_pt:.0f}); "
+        f"console on {console_display.width_pt:.0f}x{console_display.height_pt:.0f}pt @({console_display.origin_x_pt:.0f},{console_display.origin_y_pt:.0f}); "
+        f"backend={backend_name}; runs → {core.runs_dir}"
+    )
+    try:
+        app.run()
+    finally:
+        signal.signal(signal.SIGINT, prev)
+        if forced["n"] >= 2:
+            threading.Thread(target=lambda: _safe(backend.close), daemon=True).start()
+            core.join(timeout=3.0)
+        else:
+            core.join(timeout=30.0)
+        ui.close()
+        overlay.close()
+        for cap in (capturer, console_capturer):
+            if cap is not None:
+                cap.close()
+    if core.state == "error":
+        return 3
+    return 130 if forced["n"] >= 2 else 0
+
+
+def _safe(fn: Callable[[], Any]) -> None:
+    try:
+        fn()
+    except Exception:
+        pass
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """``python -m skydive.mac.console [skyduplex mac flags]`` (``--console`` implied)."""
+    from skydive.mac.client import build_mac_parser
+
+    parser = build_mac_parser()
+    parser.prog = "python -m skydive.mac.console"
+    raw = list(argv) if argv is not None else sys.argv[1:]
+    args = parser.parse_args(raw)
+    return run_console(args, backend_explicit=any(a == "--backend" or a.startswith("--backend=") for a in raw))
+
+
+__all__ = [
+    "ConsoleAgent",
+    "ConsoleCore",
+    "ConsoleSafetyMonitor",
+    "DispatchGate",
+    "GatedController",
+    "TaskScopedBackend",
+    "end_task_session",
+    "format_tick_lines",
+    "main",
+    "run_console",
+]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

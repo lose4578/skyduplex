@@ -19,7 +19,8 @@ import subprocess
 import sys
 import tempfile
 import threading
-from typing import Any, List, Optional, Tuple, Union
+import time
+from typing import Any, List, Optional, Set, Tuple, Union
 
 import numpy as np
 from PIL import Image
@@ -124,12 +125,23 @@ class MacScreenCapturer:
         self.display_id = display_id
         self.target_size = validate_target_size(target_size)
         self.capture_timeout_s = float(capture_timeout_s)
+        # Transient ScreenCaptureKit timeouts (e.g. another process capturing at the same
+        # time) are retried so one hiccup cannot end a live session.
+        self.capture_retries = 3
+        self.capture_retry_backoff_s = 0.3
 
         self._sck_mod: Optional[Any] = None
         self._quartz_mod: Optional[Any] = None
         self._mss_ctx: Optional[Any] = None
         self._screencapture_bin: Optional[str] = None
         self.backend = self._resolve_backend(backend)
+
+        # Windows that must never reach the model (e.g. the ``--viz`` overlay).
+        # Only the ScreenCaptureKit backend can filter windows; other backends
+        # rely on ``NSWindowSharingNone`` set by the window owner.
+        self.excluded_window_ids: Set[int] = set()
+        self.exclude_current_process_windows: bool = False
+        self.last_excluded_window_ids: List[int] = []
 
     def _can_use_screencapturekit(self) -> bool:
         if sys.platform != "darwin":
@@ -232,7 +244,7 @@ class MacScreenCapturer:
             target_display = displays[idx]
 
         content_filter = sck.SCContentFilter.alloc().initWithDisplay_excludingWindows_(
-            target_display, []
+            target_display, self._sck_excluded_windows(content)
         )
         cfg = sck.SCStreamConfiguration.alloc().init()
         if hasattr(cfg, "setShowsCursor_"):
@@ -267,6 +279,26 @@ class MacScreenCapturer:
                 "SCScreenshotManager returned None; verify macOS Screen Recording permission."
             )
         return _cgimage_to_pil(shot_box["image"], quartz)
+
+    def _sck_excluded_windows(self, content: Any) -> List[Any]:
+        """Return the ``SCWindow`` objects to drop from the capture filter."""
+        wanted = {int(w) for w in self.excluded_window_ids}
+        own_pid = os.getpid() if self.exclude_current_process_windows else None
+        excluded: List[Any] = []
+        if wanted or own_pid is not None:
+            for win in list(content.windows() or []) if content is not None else []:
+                try:
+                    if int(win.windowID()) in wanted:
+                        excluded.append(win)
+                        continue
+                    if own_pid is not None:
+                        app = win.owningApplication()
+                        if app is not None and int(app.processID()) == own_pid:
+                            excluded.append(win)
+                except Exception:
+                    continue
+        self.last_excluded_window_ids = [int(w.windowID()) for w in excluded]
+        return excluded
 
     def _capture_screencapture_cli(self) -> Image.Image:
         bin_path = self._screencapture_bin or "/usr/sbin/screencapture"
@@ -313,7 +345,13 @@ class MacScreenCapturer:
     def capture_raw(self) -> Image.Image:
         """Capture one full RGB screenshot from the selected backend before grid resizing."""
         if self.backend == "screencapturekit":
-            return self._capture_screencapturekit()
+            for attempt in range(self.capture_retries + 1):
+                try:
+                    return self._capture_screencapturekit()
+                except TimeoutError:
+                    if attempt >= self.capture_retries:
+                        raise
+                    time.sleep(self.capture_retry_backoff_s * (attempt + 1))
         if self.backend == "screencapture":
             return self._capture_screencapture_cli()
         if self.backend == "mss":

@@ -8,12 +8,12 @@ Zero ``torch`` / ``transformers`` imports: composes :class:`MacScreenCapturer`,
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import io
 import select
 import sys
 import time
-from typing import Any, Callable, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 from skydive.mac.backends import (
     BackendGuardResult,
@@ -26,6 +26,7 @@ from skydive.mac.backends import (
 )
 from skydive.mac.capture import DEFAULT_TARGET_SIZE, MacScreenCapturer
 from skydive.mac.input_control import (
+    ActionExecutionResult,
     HumanSafetyMonitor,
     MacInputController,
     is_high_risk_action,
@@ -43,7 +44,7 @@ from skydive.protocol.ir import ActionStep, ActionType
 class MacClientConfig:
     """Configuration for :class:`MacDesktopAgent` across all 3 backends."""
 
-    backend: Literal["ws", "gguf", "ollama", "local"] = "ws"
+    backend: Literal["ws", "gguf", "ollama", "local", "llamacpp"] = "ws"
     mode: Literal["gui", "video"] = "gui"
     fps: float = 2.0
     max_wait_s: float = 5.0
@@ -102,6 +103,22 @@ class TickTelemetry:
     next_wait_sec: float
 
 
+@dataclass
+class TickEvent:
+    """Full per-tick context handed to observers (session recorder, live overlay).
+
+    ``frame`` is the exact resized image passed to ``backend.step_frame``.
+    """
+
+    telemetry: TickTelemetry
+    frame: Any
+    turn: BackendTurn
+    display: DisplayInfo
+    guard: Optional[BackendGuardResult] = None
+    execution: Optional[ActionExecutionResult] = None
+    timings_ms: Dict[str, float] = field(default_factory=dict)
+
+
 def _fallback_display() -> DisplayInfo:
     return DisplayInfo(
         display_id=0,
@@ -153,8 +170,13 @@ class MacDesktopAgent:
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
         log_fn: Callable[[str], None] = _default_log,
+        observers: Sequence[Any] = (),
     ) -> None:
         self.config = config or MacClientConfig()
+        # Optional duck-typed observers; any of on_session_start(agent, goal),
+        # on_user_input(text, timestamp_s), on_tick(TickEvent),
+        # on_session_end(history, reason). Failures are logged, never raised.
+        self.observers: List[Any] = list(observers)
         self._permission_checker = permission_checker
         self._confirm_callback = confirm_callback or _default_confirm_risky
         self._sleep = sleep_fn
@@ -173,6 +195,16 @@ class MacDesktopAgent:
         self.permission_status: Optional[PermissionStatus] = None
         self._terminated: bool = False
         self._pending_user_input: bool = False
+
+    def _notify(self, hook: str, *args: Any) -> None:
+        for obs in list(self.observers):
+            fn = getattr(obs, hook, None)
+            if fn is None:
+                continue
+            try:
+                fn(*args)
+            except Exception as exc:
+                self._log(f"[WARN] observer {type(obs).__name__}.{hook} failed: {exc!r}")
 
     @staticmethod
     def _build_backend(cfg: MacClientConfig) -> MacAgentBackend:
@@ -206,6 +238,20 @@ class MacDesktopAgent:
                 target_size=cfg.target_size,
                 jpeg_quality=cfg.jpeg_quality,
                 temperature=cfg.temperature,
+            )
+        if cfg.backend == "llamacpp":
+            # In-process llama.cpp C API (GGUF + mmproj); imports torch, so only on demand.
+            from skydive.mac.llamacpp_native import LlamaCppNativeBackend
+
+            if not cfg.gguf_path or not cfg.mmproj_path:
+                raise ValueError("--backend llamacpp requires --gguf and --mmproj")
+            return LlamaCppNativeBackend(
+                cfg.gguf_path,
+                cfg.mmproj_path,
+                n_ctx=max(int(cfg.ctx_size), 20480),
+                n_gpu_layers=cfg.n_gpu_layers,
+                temperature=cfg.temperature,
+                target_size=cfg.target_size,
             )
         if cfg.backend == "local":
             return LocalPyTorchBackend(
@@ -294,6 +340,7 @@ class MacDesktopAgent:
             self.backend.compact()
             return False
         self._log(f"[USER t={timestamp_s:.1f}s] {line}")
+        self._notify("on_user_input", line, timestamp_s)
         self.backend.send_user_input(line, timestamp_s)
         self._pending_user_input = True
         return True
@@ -337,15 +384,21 @@ class MacDesktopAgent:
         if self.permission_status is not None and self.permission_status.platform == "darwin":
             self.safety_monitor.poll_cursor_override()
 
+        t_start = time.perf_counter()
         pre_image = self._capturer.capture_frame(target_size=self.config.target_size)
+        t_captured = time.perf_counter()
         turn: BackendTurn = self.backend.step_frame(
             pre_image,
             timestamp_s,
             force_keyframe=force_keyframe,
         )
+        t_stepped = time.perf_counter()
+        t_guarded: Optional[float] = None
 
         logical_pt: Optional[Tuple[float, float]] = None
         guard_status: Optional[str] = None
+        guard_res: Optional[BackendGuardResult] = None
+        exec_res: Optional[ActionExecutionResult] = None
         dispatched = False
         dry_run_flag = self._controller.dry_run
 
@@ -373,13 +426,23 @@ class MacDesktopAgent:
                 if self.permission_status is not None and self.permission_status.platform == "darwin":
                     self.safety_monitor.poll_cursor_override()
 
+                # Optional controller hook (console): hold actions that could not be delivered right
+                # now (e.g. keys while the console window has focus) through the guard, so the model
+                # gets a rejection ack instead of "dispatched" followed by a silent local block.
+                pre_block: Optional[str] = None
+                precheck = getattr(self._controller, "pre_dispatch_block_reason", None)
+                if callable(precheck):
+                    pre_block = precheck(action)
+                    if pre_block:
+                        self._log(f"[GUARD] holding {action.action_type}: {pre_block}")
+
                 user_override = self.safety_monitor.consume_user_override()
                 user_input_pending = bool(
-                    self._pending_user_input or user_override or self.safety_monitor.is_stopped
+                    self._pending_user_input or user_override or self.safety_monitor.is_stopped or pre_block
                 )
                 self._pending_user_input = False
 
-                guard_res: BackendGuardResult = self.backend.verify_action(
+                guard_res = self.backend.verify_action(
                     action,
                     action_seq,
                     pre_image,
@@ -387,6 +450,7 @@ class MacDesktopAgent:
                     fresh_ts,
                     user_input_pending=user_input_pending,
                 )
+                t_guarded = time.perf_counter()
                 guard_status = guard_res.status
 
                 if guard_res.dispatched and not self.safety_monitor.is_stopped:
@@ -450,6 +514,28 @@ class MacDesktopAgent:
             next_wait_sec=turn.next_wait_sec,
         )
         self._log(self._format_telemetry(tel))
+        if self.observers:
+            t_end = time.perf_counter()
+            timings = {
+                "capture_ms": (t_captured - t_start) * 1000.0,
+                "step_ms": (t_stepped - t_captured) * 1000.0,
+                "total_ms": (t_end - t_start) * 1000.0,
+            }
+            if t_guarded is not None:
+                timings["guard_ms"] = (t_guarded - t_stepped) * 1000.0
+                timings["dispatch_ms"] = (t_end - t_guarded) * 1000.0
+            self._notify(
+                "on_tick",
+                TickEvent(
+                    telemetry=tel,
+                    frame=pre_image,
+                    turn=turn,
+                    display=self._controller.display,
+                    guard=guard_res,
+                    execution=exec_res,
+                    timings_ms=timings,
+                ),
+            )
         return tel
 
     def compute_sleep_interval(self, tel: TickTelemetry) -> float:
@@ -494,11 +580,14 @@ class MacDesktopAgent:
         history: List[TickTelemetry] = []
         t0 = self._clock()
         tick_idx = 0
+        end_reason = "max_ticks"
+        self._notify("on_session_start", self, goal)
 
         try:
             while max_ticks <= 0 or tick_idx < max_ticks:
                 if self.safety_monitor.is_stopped:
                     self._log(f"Stopped by HumanSafetyMonitor ({self.safety_monitor.stop_reason}).")
+                    end_reason = f"stopped: {self.safety_monitor.stop_reason}"
                     break
 
                 now_ts = max(0.0, self._clock() - t0)
@@ -512,9 +601,11 @@ class MacDesktopAgent:
 
                 if self._terminated:
                     self._log("Agent emitted terminate() — ending session.")
+                    end_reason = "terminate"
                     break
                 if self.safety_monitor.is_stopped:
                     self._log(f"Stopped by HumanSafetyMonitor ({self.safety_monitor.stop_reason}).")
+                    end_reason = f"stopped: {self.safety_monitor.stop_reason}"
                     break
                 if max_ticks > 0 and tick_idx >= max_ticks:
                     break
@@ -524,7 +615,12 @@ class MacDesktopAgent:
                     self._sleep(wait_s)
         except KeyboardInterrupt:
             self._log("Stopped by Ctrl+C.")
+            end_reason = "ctrl_c"
+        except BaseException as exc:
+            end_reason = f"error: {exc!r}"
+            raise
         finally:
+            self._notify("on_session_end", history, end_reason)
             self.safety_monitor.stop_global_monitor()
             if self._capturer is not None and hasattr(self._capturer, "close"):
                 try:
@@ -559,9 +655,12 @@ def build_mac_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--backend",
-        choices=("ws", "gguf", "ollama", "local"),
+        choices=("ws", "gguf", "ollama", "local", "llamacpp"),
         default="ws",
-        help="Inference backend: 'ws' (remote GPU), 'gguf' (local llama-server), 'ollama', or 'local' (PyTorch/MPS).",
+        help=(
+            "Inference backend: 'ws' (remote GPU), 'gguf' (local llama-server), 'ollama', 'local' (PyTorch/MPS), "
+            "or 'llamacpp' (in-process llama.cpp C API with --gguf/--mmproj; native token stream)."
+        ),
     )
     parser.add_argument("--goal", default=None, help="Initial user goal for the desktop agent.")
     parser.add_argument("--mode", choices=("gui", "video"), default="gui", help="Session mode.")
@@ -598,6 +697,20 @@ def build_mac_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-model", default=None, help="Optional base model for --backend local.")
     parser.add_argument("--device", default="auto", help="Torch device for --backend local.")
     parser.add_argument("--dtype", default="auto", help="Torch dtype for --backend local.")
+
+    # Visualization / recording (all off by default)
+    parser.add_argument("--viz", action="store_true", default=False, help="Live click-through overlay + HUD (excluded from the model's screen capture).")
+    parser.add_argument("--viz-hud-display", type=int, default=None, help="Display index for the HUD panel (default: same as --display).")
+    parser.add_argument("--record", default=None, metavar="DIR", help="Record frames, model output and actions per tick into DIR (+ replay.html).")
+    parser.add_argument("--replay", default=None, metavar="RUN_DIR", help="Build RUN_DIR/replay.html from a recording and exit.")
+    parser.add_argument("--open", action="store_true", default=False, help="With --replay: open the replay in the browser.")
+    parser.add_argument("--embed-frames", action="store_true", default=False, help="With --replay: inline frames into one portable HTML file.")
+
+    # Resident console (see skydive.mac.console)
+    parser.add_argument("--console", action="store_true", default=False, help="Resident console window: type goals / live input, pause, stop, dry-run/execute toggle.")
+    parser.add_argument("--console-display", type=int, default=None, help="Display index for the console (default: a display other than --display).")
+    parser.add_argument("--allow-console-on-target", action="store_true", default=False, help="Allow Execute mode when the console must share the agent's display.")
+    parser.add_argument("--runs-dir", default="~/skyduplex-runs/console", help="Console: parent dir for per-task recordings.")
     return parser
 
 
@@ -610,8 +723,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(format_doctor_report(status))
         return 0
 
+    if args.replay:
+        from skydive.mac.recorder import build_replay, open_in_browser
+
+        out = build_replay(args.replay, embed_frames=bool(args.embed_frames))
+        print(out)
+        if args.open:
+            open_in_browser(out)
+        return 0
+
+    if args.console:
+        from skydive.mac.console import run_console
+
+        raw = list(argv) if argv is not None else sys.argv[1:]
+        return run_console(args, backend_explicit=any(a == "--backend" or a.startswith("--backend=") for a in raw))
+
     if not args.goal:
-        parser.error("--goal is required unless --doctor is specified.")
+        parser.error("--goal is required unless --doctor, --replay or --console is specified.")
 
     cfg = MacClientConfig(
         backend=args.backend,
@@ -638,7 +766,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         device=args.device,
         dtype=args.dtype,
     )
-    agent = MacDesktopAgent(cfg)
+    observers: List[Any] = []
+    if args.record:
+        from skydive.mac.recorder import SessionRecorder
+
+        observers.append(SessionRecorder(args.record, log_fn=_default_log))
+    agent = MacDesktopAgent(cfg, observers=observers)
+    if args.viz:
+        from skydive.mac.visualizer import run_with_overlay
+
+        return run_with_overlay(
+            agent,
+            args.goal,
+            max_ticks=args.max_ticks,
+            interactive_stdin=not bool(args.no_stdin),
+            hud_display_index=args.viz_hud_display,
+        )
     agent.run(
         goal=args.goal,
         max_ticks=args.max_ticks,
@@ -650,6 +793,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 __all__ = [
     "MacClientConfig",
     "MacDesktopAgent",
+    "TickEvent",
     "TickTelemetry",
     "build_mac_parser",
     "main",
