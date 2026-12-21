@@ -1,0 +1,854 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SkyDuplex — Inline 1080p Real-Time Demo Player</title>
+  <meta name="description" content="SkyDuplex full-duplex visual streaming and real-time computer-use 1080p inline demo player." />
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070b14;
+      --bg-elevated: #0f1626;
+      --bg-surface: #141d31;
+      --bg-surface-hover: #1b2742;
+      --border: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(148, 163, 184, 0.28);
+      --text: #f1f5f9;
+      --text-muted: #94a3b8;
+      --text-dim: #64748b;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --accent-border: rgba(56, 189, 248, 0.45);
+      --radius-lg: 16px;
+      --radius-md: 10px;
+      --radius-pill: 999px;
+      --shadow-stage: 0 24px 64px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(148, 163, 184, 0.14);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background:
+        radial-gradient(1200px 560px at 50% -140px, rgba(56, 189, 248, 0.11), transparent 65%),
+        radial-gradient(900px 480px at 85% 10%, rgba(99, 102, 241, 0.08), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      line-height: 1.5;
+    }
+
+    .shell {
+      width: 100%;
+      max-width: 1320px;
+      margin: 0 auto;
+      padding: 18px 20px 44px;
+    }
+
+    /* Top Navigation Bar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 18px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: var(--text);
+      font-weight: 700;
+      font-size: 1.05rem;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, #38bdf8, #818cf8);
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.7);
+      flex: 0 0 auto;
+    }
+
+    .brand-tag {
+      font-size: 0.72rem;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      letter-spacing: 0.01em;
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .lang-switch {
+      display: inline-flex;
+      align-items: center;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-pill);
+      padding: 3px;
+      gap: 2px;
+    }
+
+    .lang-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 5px 12px;
+      border-radius: var(--radius-pill);
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-decoration: none;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .lang-btn:hover {
+      color: var(--text);
+    }
+
+    .lang-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      box-shadow: inset 0 0 0 1px var(--accent-border);
+    }
+
+    .gh-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 14px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      text-decoration: none;
+      font-size: 0.82rem;
+      font-weight: 600;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .gh-link:hover {
+      background: var(--bg-surface-hover);
+      border-color: var(--border-strong);
+    }
+
+    /* Demo Switcher Pills */
+    .demo-nav {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 18px;
+    }
+
+    .demo-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      text-decoration: none;
+      font-size: 0.84rem;
+      font-weight: 500;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+      white-space: nowrap;
+    }
+
+    .demo-pill:hover {
+      background: var(--bg-surface-hover);
+      color: var(--text);
+      border-color: var(--border-strong);
+    }
+
+    .demo-pill.active {
+      background: var(--accent-soft);
+      color: #e0f2fe;
+      border-color: var(--accent-border);
+      font-weight: 600;
+    }
+
+    .pill-index {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      font-size: 0.7rem;
+      font-weight: 700;
+      background: rgba(148, 163, 184, 0.15);
+      color: var(--text-muted);
+    }
+
+    .demo-pill.active .pill-index {
+      background: rgba(56, 189, 248, 0.25);
+      color: var(--accent);
+    }
+
+    /* Cinema Stage */
+    .stage-wrap {
+      width: 100%;
+      max-width: 1280px;
+      margin: 0 auto 20px;
+    }
+
+    .cinema-stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #000;
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      box-shadow: var(--shadow-stage);
+    }
+
+    .cinema-stage video {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #000;
+    }
+
+    .video-error {
+      position: absolute;
+      inset: 0;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      padding: 24px;
+      text-align: center;
+      background: rgba(7, 11, 20, 0.92);
+    }
+
+    .video-error.visible {
+      display: flex;
+    }
+
+    .video-error p {
+      margin: 0;
+      max-width: 460px;
+      color: var(--text-muted);
+      font-size: 0.92rem;
+    }
+
+    .retry-btn {
+      padding: 8px 16px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .retry-btn:hover {
+      background: rgba(56, 189, 248, 0.22);
+    }
+
+    /* Metadata & Controls Panel */
+    .info-panel {
+      width: 100%;
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 20px 22px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+    }
+
+    .info-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+
+    .title-group {
+      flex: 1 1 520px;
+      min-width: 0;
+    }
+
+    .demo-title {
+      margin: 0 0 8px;
+      font-size: clamp(1.15rem, 2vw, 1.45rem);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+
+    .demo-subtitle {
+      margin: 0;
+      color: var(--text-muted);
+      font-size: 0.94rem;
+      line-height: 1.6;
+    }
+
+    .controls-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+
+    .speed-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .control-label {
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--text-dim);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .speed-pills {
+      display: inline-flex;
+      align-items: center;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-pill);
+      padding: 3px;
+      gap: 2px;
+    }
+
+    .speed-btn {
+      border: 0;
+      background: transparent;
+      color: var(--text-muted);
+      padding: 5px 11px;
+      border-radius: var(--radius-pill);
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .speed-btn:hover {
+      color: var(--text);
+    }
+
+    .speed-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      box-shadow: inset 0 0 0 1px var(--accent-border);
+    }
+
+    .meta-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .spec-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 5px 11px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      font-size: 0.78rem;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .raw-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 13px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      color: var(--accent);
+      text-decoration: none;
+      font-size: 0.8rem;
+      font-weight: 600;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .raw-link:hover {
+      background: var(--bg-surface-hover);
+      border-color: var(--accent-border);
+    }
+
+    @media (max-width: 680px) {
+      .shell {
+        padding: 14px 12px 32px;
+      }
+      .info-panel {
+        padding: 16px;
+      }
+      .demo-pill {
+        padding: 6px 11px;
+        font-size: 0.8rem;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <a id="brand-link" class="brand" href="https://github.com/lose4578/skyduplex">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>SkyDuplex</span>
+        <span id="brand-tag" class="brand-tag">1080p Real-Time</span>
+      </a>
+
+      <div class="topbar-actions">
+        <div class="lang-switch" role="group" aria-label="Language">
+          <a id="lang-en" class="lang-btn active" href="?v=skyduplex_workspace_commerce_en">English</a>
+          <a id="lang-zh" class="lang-btn" href="?v=skyduplex_workspace_commerce_zh">简体中文</a>
+        </div>
+        <a id="github-back" class="gh-link" href="https://github.com/lose4578/skyduplex">← Back to GitHub · SkyDuplex</a>
+      </div>
+    </header>
+
+    <nav id="demo-nav" class="demo-nav" aria-label="Showcase Demos"></nav>
+
+    <main>
+      <div class="stage-wrap">
+        <div class="cinema-stage">
+          <video
+            id="player"
+            src="./videos/skyduplex_workspace_commerce_en.mp4"
+            controls
+            autoplay
+            muted
+            playsinline
+            loop
+            preload="auto"
+          ></video>
+          <div id="video-error" class="video-error" role="alert">
+            <p id="video-error-text">Unable to load video stream right now.</p>
+            <button id="retry-btn" class="retry-btn" type="button">Retry Playback</button>
+          </div>
+        </div>
+      </div>
+
+      <section class="info-panel" aria-live="polite">
+        <div class="info-header">
+          <div class="title-group">
+            <h1 id="demo-title" class="demo-title">Multi-App Continuous Control (Workspace + Commerce Docs)</h1>
+            <p id="demo-subtitle" class="demo-subtitle"></p>
+          </div>
+        </div>
+
+        <div class="controls-bar">
+          <div class="speed-group">
+            <span id="speed-label" class="control-label">Speed</span>
+            <div class="speed-pills" role="group" aria-label="Playback Speed">
+              <button class="speed-btn" type="button" data-rate="0.5">0.5×</button>
+              <button class="speed-btn active" type="button" data-rate="1">1.0×</button>
+              <button class="speed-btn" type="button" data-rate="1.5">1.5×</button>
+              <button class="speed-btn" type="button" data-rate="2">2.0×</button>
+            </div>
+          </div>
+
+          <div class="meta-actions">
+            <span id="spec-badge" class="spec-badge">1920×1080 · 30 FPS · 1.0× Real-Time</span>
+            <a id="raw-mp4-link" class="raw-link" href="./videos/skyduplex_workspace_commerce_en.mp4" target="_blank" rel="noopener">Direct MP4</a>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var DEFAULT_SLUG = "skyduplex_workspace_commerce_en";
+      var ALLOWED_SLUGS = new Set([
+        "skyduplex_workspace_commerce_en",
+        "skyduplex_workspace_commerce_zh",
+        "skyduplex_code_review_en",
+        "skyduplex_code_review_zh",
+        "skyduplex_s3_interrupt_en",
+        "skyduplex_s3_interrupt_zh",
+        "skyduplex_guard_shift_en",
+        "skyduplex_guard_shift_zh",
+        "skyduplex_kanban_en",
+        "skyduplex_kanban_zh"
+      ]);
+
+      var DEMOS = [
+        {
+          id: "workspace_commerce",
+          en: {
+            pill: "Workspace + Commerce",
+            title: "Multi-App Continuous Control (Workspace + Commerce Docs)",
+            subtitle: "Continuous multi-goal execution across Workspace and Commerce Docs — reasons through and dismisses a sudden unseen compliance hold modal mid-session, recovers cleanly from a live +72px promo banner layout shift via Fresh-Frame Guard, and keeps context bounded with proactive KV compaction."
+          },
+          zh: {
+            pill: "跨应用连续操控",
+            title: "跨应用连续实时操控（Workspace + Commerce Docs）",
+            subtitle: "跨 Workspace 与 Commerce Docs 的连续多目标执行：任务中途推理解除突发未见合规拦截弹窗，在实时 +72px 促销横幅导致界面下移时借助 Fresh-Frame Guard 无缝自纠偏，并通过主动式 KV 压缩保持上下文边界可控。"
+          }
+        },
+        {
+          id: "code_review",
+          en: {
+            pill: "Code Review IDE",
+            title: "Zero-Shot Unseen App: Code Review IDE",
+            subtitle: "End-to-end PR review on a held-out desktop IDE driven by fast 0-CoT reflex actions, pre-dispatch Guard self-recovery, sparse vision gating, and proactive KV compaction."
+          },
+          zh: {
+            pill: "代码评审 IDE",
+            title: "零样本未见应用：代码评审 IDE",
+            subtitle: "在未见桌面代码评审 IDE 上完成端到端 PR 评审：由极速 0-CoT 条件反射驱动操作，结合执行前 Guard 自恢复、稀疏视觉门控与主动式 KV 压缩。"
+          }
+        },
+        {
+          id: "s3_interrupt",
+          en: {
+            pill: "Mid-<think> Interrupt",
+            title: "Mid-<think> Interruption vs. Benign Distraction",
+            subtitle: "Live visual injection mid-<think> on an unseen File Manager — immediately pivots to dismiss dual unexpected blocking modals while cleanly ignoring benign corner sync notifications without false interruption."
+          },
+          zh: {
+            pill: "思考中打断",
+            title: "思考中实时打断 vs. 良性干扰过滤",
+            subtitle: "在未见文件管理器中于 <think> 推理中途实时注入视觉变化：遇双重突发阻断弹窗时瞬时转向解除，面对角落良性同步通知则保持专注、零误打断。"
+          }
+        },
+        {
+          id: "guard_shift",
+          en: {
+            pill: "+16.7 ms Guard",
+            title: "Pre-Dispatch +16.7 ms Guard Under Dynamic Layout Shifts",
+            subtitle: "Handles repeated live UI layout shifts (+72px / +96px / +64px) inside an enterprise CRM by rejecting stale targets before clicking and re-grounding automatically with sparse vision compression."
+          },
+          zh: {
+            pill: "执行前 Guard",
+            title: "动态布局偏移下的 +16.7 ms 执行前 Guard",
+            subtitle: "在企业级 CRM 多次实时界面偏移（+72px / +96px / +64px）下，点击前即时拦截过期目标并配合稀疏视觉压缩自动重新定位。"
+          }
+        },
+        {
+          id: "kanban",
+          en: {
+            pill: "Long-Horizon Kanban",
+            title: "Long-Horizon Multi-Task Kanban & Proactive KV Compaction",
+            subtitle: "Continuous multi-task issue board workflows with mid-session timeout modal dismissal and repeated single-step lossless KV compaction keeping context bounded across long streaming horizons."
+          },
+          zh: {
+            pill: "长时程看板",
+            title: "长时程多任务看板与主动式 KV 压缩",
+            subtitle: "连续多任务议题看板流式执行，中途稳健解除超时阻断弹窗，并通过多次单步无损 KV 压缩在超长流式时程中持续控制上下文边界。"
+          }
+        }
+      ];
+
+      var UI_STRINGS = {
+        en: {
+          htmlLang: "en",
+          brandTag: "1080p Real-Time",
+          backText: "← Back to GitHub · SkyDuplex",
+          backHref: "https://github.com/lose4578/skyduplex",
+          speedLabel: "Speed",
+          rawLink: "Direct 1080p MP4 ↗",
+          specBase: "1920×1080 · 30 FPS · 1.0× Real-Time",
+          errorText: "Unable to load the video stream. Please retry or open the direct MP4 link below.",
+          retryText: "Retry Playback",
+          navLabel: "Showcase Demos",
+          pageTitleSuffix: "SkyDuplex 1080p Demo"
+        },
+        zh: {
+          htmlLang: "zh-CN",
+          brandTag: "1080p 原速实时",
+          backText: "← 返回 GitHub · SkyDuplex",
+          backHref: "https://github.com/lose4578/skyduplex/blob/main/README_zh.md",
+          speedLabel: "倍速",
+          rawLink: "原始 1080p MP4 直链 ↗",
+          specBase: "1920×1080 · 30 FPS · 1.0× 原速实时",
+          errorText: "视频流加载失败，请点击重试或通过下方直链打开原始 MP4。",
+          retryText: "重新加载",
+          navLabel: "演示列表",
+          pageTitleSuffix: "SkyDuplex 1080p 实时演示"
+        }
+      };
+
+      var player = document.getElementById("player");
+      var demoNav = document.getElementById("demo-nav");
+      var brandLink = document.getElementById("brand-link");
+      var brandTag = document.getElementById("brand-tag");
+      var githubBack = document.getElementById("github-back");
+      var langEnBtn = document.getElementById("lang-en");
+      var langZhBtn = document.getElementById("lang-zh");
+      var demoTitle = document.getElementById("demo-title");
+      var demoSubtitle = document.getElementById("demo-subtitle");
+      var speedLabel = document.getElementById("speed-label");
+      var specBadge = document.getElementById("spec-badge");
+      var rawMp4Link = document.getElementById("raw-mp4-link");
+      var videoError = document.getElementById("video-error");
+      var videoErrorText = document.getElementById("video-error-text");
+      var retryBtn = document.getElementById("retry-btn");
+      var speedButtons = Array.prototype.slice.call(document.querySelectorAll(".speed-btn"));
+
+      var currentSlug = DEFAULT_SLUG;
+      var currentRate = 1;
+
+      function resolveSlug(candidate) {
+        if (typeof candidate === "string" && ALLOWED_SLUGS.has(candidate)) {
+          return candidate;
+        }
+        return DEFAULT_SLUG;
+      }
+
+      function parseSlug(slug) {
+        var safeSlug = resolveSlug(slug);
+        var lang = safeSlug.endsWith("_zh") ? "zh" : "en";
+        var id = safeSlug.slice("skyduplex_".length, safeSlug.length - 3);
+        return { slug: safeSlug, id: id, lang: lang };
+      }
+
+      function buildSlug(id, lang) {
+        return resolveSlug("skyduplex_" + id + "_" + (lang === "zh" ? "zh" : "en"));
+      }
+
+      function getDemoById(id) {
+        for (var i = 0; i < DEMOS.length; i++) {
+          if (DEMOS[i].id === id) {
+            return DEMOS[i];
+          }
+        }
+        return DEMOS[0];
+      }
+
+      function formatDuration(seconds) {
+        if (!Number.isFinite(seconds) || seconds <= 0) {
+          return "";
+        }
+        var total = Math.round(seconds);
+        var mins = Math.floor(total / 60);
+        var secs = total % 60;
+        if (mins > 0) {
+          return mins + ":" + (secs < 10 ? "0" : "") + secs;
+        }
+        return secs + "s";
+      }
+
+      function updateSpecBadge(lang) {
+        var ui = UI_STRINGS[lang];
+        var dur = formatDuration(player.duration);
+        specBadge.textContent = dur ? ui.specBase + " · " + dur : ui.specBase;
+      }
+
+      function syncSpeedButtons(rate) {
+        for (var i = 0; i < speedButtons.length; i++) {
+          var btnRate = parseFloat(speedButtons[i].getAttribute("data-rate"));
+          var isActive = Math.abs(btnRate - rate) < 0.01;
+          speedButtons[i].classList.toggle("active", isActive);
+          speedButtons[i].setAttribute("aria-pressed", isActive ? "true" : "false");
+        }
+      }
+
+      function setPlaybackRate(rate) {
+        currentRate = rate;
+        player.defaultPlaybackRate = rate;
+        player.playbackRate = rate;
+        syncSpeedButtons(rate);
+      }
+
+      function renderNav(activeId, lang) {
+        demoNav.innerHTML = "";
+        for (var i = 0; i < DEMOS.length; i++) {
+          (function (demo, idx) {
+            var targetSlug = buildSlug(demo.id, lang);
+            var link = document.createElement("a");
+            link.className = "demo-pill" + (demo.id === activeId ? " active" : "");
+            link.href = "?v=" + encodeURIComponent(targetSlug);
+            link.setAttribute("data-slug", targetSlug);
+            if (demo.id === activeId) {
+              link.setAttribute("aria-current", "page");
+            }
+
+            var indexBadge = document.createElement("span");
+            indexBadge.className = "pill-index";
+            indexBadge.textContent = String(idx + 1);
+
+            var labelSpan = document.createElement("span");
+            labelSpan.textContent = demo[lang].pill;
+
+            link.appendChild(indexBadge);
+            link.appendChild(labelSpan);
+
+            link.addEventListener("click", function (ev) {
+              if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) {
+                return;
+              }
+              ev.preventDefault();
+              selectSlug(targetSlug, true);
+            });
+
+            demoNav.appendChild(link);
+          })(DEMOS[i], i);
+        }
+      }
+
+      function selectSlug(rawSlug, pushHistory) {
+        var parsed = parseSlug(rawSlug);
+        var demo = getDemoById(parsed.id);
+        var lang = parsed.lang;
+        var ui = UI_STRINGS[lang];
+        var copy = demo[lang];
+        var videoUrl = "./videos/" + parsed.slug + ".mp4";
+
+        currentSlug = parsed.slug;
+
+        document.documentElement.lang = ui.htmlLang;
+        document.title = copy.title + " — " + ui.pageTitleSuffix;
+
+        brandLink.href = ui.backHref;
+        brandTag.textContent = ui.brandTag;
+        githubBack.textContent = ui.backText;
+        githubBack.href = ui.backHref;
+        demoNav.setAttribute("aria-label", ui.navLabel);
+
+        var enSlug = buildSlug(parsed.id, "en");
+        var zhSlug = buildSlug(parsed.id, "zh");
+        langEnBtn.href = "?v=" + encodeURIComponent(enSlug);
+        langZhBtn.href = "?v=" + encodeURIComponent(zhSlug);
+        langEnBtn.classList.toggle("active", lang === "en");
+        langZhBtn.classList.toggle("active", lang === "zh");
+        langEnBtn.setAttribute("aria-current", lang === "en" ? "page" : "false");
+        langZhBtn.setAttribute("aria-current", lang === "zh" ? "page" : "false");
+
+        demoTitle.textContent = copy.title;
+        demoSubtitle.textContent = copy.subtitle;
+        speedLabel.textContent = ui.speedLabel;
+        rawMp4Link.textContent = ui.rawLink;
+        rawMp4Link.href = videoUrl;
+        videoErrorText.textContent = ui.errorText;
+        retryBtn.textContent = ui.retryText;
+
+        renderNav(parsed.id, lang);
+
+        videoError.classList.remove("visible");
+
+        if (player.getAttribute("src") !== videoUrl) {
+          player.pause();
+          player.setAttribute("src", videoUrl);
+          player.load();
+        }
+        setPlaybackRate(currentRate);
+        specBadge.textContent = ui.specBase;
+
+        var playPromise = player.play();
+        if (playPromise && typeof playPromise.catch === "function") {
+          playPromise.catch(function () {});
+        }
+
+        if (pushHistory && window.history && typeof window.history.pushState === "function") {
+          var nextUrl = "?v=" + encodeURIComponent(parsed.slug);
+          if (window.location.search !== nextUrl) {
+            window.history.pushState({ slug: parsed.slug }, "", nextUrl);
+          }
+        }
+      }
+
+      function attachLangHandler(btn, targetLang) {
+        btn.addEventListener("click", function (ev) {
+          if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) {
+            return;
+          }
+          ev.preventDefault();
+          var parsed = parseSlug(currentSlug);
+          var nextSlug = buildSlug(parsed.id, targetLang);
+          selectSlug(nextSlug, true);
+        });
+      }
+
+      attachLangHandler(langEnBtn, "en");
+      attachLangHandler(langZhBtn, "zh");
+
+      for (var i = 0; i < speedButtons.length; i++) {
+        (function (btn) {
+          btn.addEventListener("click", function () {
+            var rate = parseFloat(btn.getAttribute("data-rate"));
+            if (Number.isFinite(rate)) {
+              setPlaybackRate(rate);
+            }
+          });
+        })(speedButtons[i]);
+      }
+
+      player.addEventListener("loadedmetadata", function () {
+        videoError.classList.remove("visible");
+        player.playbackRate = currentRate;
+        updateSpecBadge(parseSlug(currentSlug).lang);
+      });
+
+      player.addEventListener("ratechange", function () {
+        if (Number.isFinite(player.playbackRate) && player.playbackRate > 0) {
+          currentRate = player.playbackRate;
+          syncSpeedButtons(currentRate);
+        }
+      });
+
+      player.addEventListener("error", function () {
+        videoError.classList.add("visible");
+      });
+
+      retryBtn.addEventListener("click", function () {
+        videoError.classList.remove("visible");
+        player.load();
+        player.playbackRate = currentRate;
+        var p = player.play();
+        if (p && typeof p.catch === "function") {
+          p.catch(function () {});
+        }
+      });
+
+      window.addEventListener("popstate", function () {
+        var params = new URLSearchParams(window.location.search);
+        selectSlug(params.get("v"), false);
+      });
+
+      var initialParams = new URLSearchParams(window.location.search);
+      selectSlug(initialParams.get("v"), false);
+    })();
+  </script>
+</body>
+</html>
