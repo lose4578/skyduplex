@@ -3,10 +3,10 @@
 
 Server side (on your GPU host):
   # Option A: Native full-duplex StatefulSessionRunner (1x4 sparse M-RoPE)
-  skyduplex serve --engine transformers --model Traly/OpenSkydive-Qwen3.5-4B --port 8765
+  skyduplex serve --engine transformers --model Traly/SkyDuplex-Qwen3.5-4B --port 8765
 
   # Option B: SGLang server with MambaRadixCache + SkyDuplex WebSocket gateway
-  skyduplex serve --print-sglang-cmd --model Traly/OpenSkydive-Qwen3.5-4B
+  skyduplex serve --print-sglang-cmd --model Traly/SkyDuplex-Qwen3.5-4B
   skyduplex serve --engine sglang --sglang-url http://127.0.0.1:30000 --port 8765
 
 Mac client side (no PyTorch needed — install via `pip install -e ".[mac]"`):

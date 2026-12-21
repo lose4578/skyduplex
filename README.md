@@ -7,8 +7,8 @@
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Backbone: Qwen3.5 / Qwen4](https://img.shields.io/badge/Backbone-Qwen3.5%20%2F%20Qwen4-5B5FC7?style=flat-square)
 ![Architecture: Full-Duplex Streaming](https://img.shields.io/badge/Architecture-Full--Duplex%20Streaming-0F766E?style=flat-square)
-[![Hugging Face Weights](https://img.shields.io/badge/%F0%9F%A4%97%20Weights-OpenSkydive--Qwen3.5--4B-FFD21E?style=flat-square)](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B)
-[![GGUF](https://img.shields.io/badge/%F0%9F%A4%97%20GGUF-Q4__K__M%20%2F%20Q8__0-F97316?style=flat-square)](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B-GGUF)
+[![Hugging Face Weights](https://img.shields.io/badge/%F0%9F%A4%97%20Weights-SkyDuplex--Qwen3.5--4B-FFD21E?style=flat-square)](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B)
+[![GGUF](https://img.shields.io/badge/%F0%9F%A4%97%20GGUF-Q4__K__M%20%2F%20Q8__0-F97316?style=flat-square)](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B-GGUF)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](LICENSE)
 
 **English** · [简体中文](README_zh.md)
@@ -23,13 +23,13 @@
 
 ## Model Weights
 
-| Release | Format | OpenSkydive HF | SkyDuplex HF (Mirror) | Best For |
-| --- | --- | --- | --- | --- |
-| **Qwen3.5-4B** | Standalone BF16 Safetensors (LM + frozen ViT merged) | [`Traly/OpenSkydive-Qwen3.5-4B`](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B) | [`Traly/SkyDuplex-Qwen3.5-4B`](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B) | Full native `1×4` sparse 3D M-RoPE streaming, `StatefulSessionRunner`, `skyduplex serve`, & SGLang |
-| **Qwen3.5-4B-GGUF** | `Q4_K_M` / `Q8_0` + `mmproj-F16.gguf` + `Modelfile` | [`Traly/OpenSkydive-Qwen3.5-4B-GGUF`](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B-GGUF) | [`Traly/SkyDuplex-Qwen3.5-4B-GGUF`](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B-GGUF) | Local Apple Silicon macOS control via `llama.cpp` (`llama-server` Metal) or Ollama |
+| Release | Format | Hugging Face | Best For |
+| --- | --- | --- | --- |
+| **SkyDuplex-Qwen3.5-4B** | Standalone BF16 Safetensors (LM + frozen ViT merged) | [`Traly/SkyDuplex-Qwen3.5-4B`](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B) | Full native `1×4` sparse 3D M-RoPE streaming, `StatefulSessionRunner`, `skyduplex serve`, & SGLang |
+| **SkyDuplex-Qwen3.5-4B-GGUF** | `Q4_K_M` / `Q8_0` + `mmproj-F16.gguf` + `Modelfile` | [`Traly/SkyDuplex-Qwen3.5-4B-GGUF`](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B-GGUF) | Local Apple Silicon macOS control via `llama.cpp` (`llama-server` Metal) or Ollama |
 
 > **Rolling `main` + immutable tags**: `main` on Hugging Face always tracks the latest verified checkpoint; every release is also pinned as a Git tag (e.g., `v0.1`) so you can pin `revision="v0.1"` for strict reproducibility.  
-> **Strict native template**: `OpenSkydive-Qwen3.5-4B` strictly preserves stock Qwen3.5 `chat_template.jinja` (`enable_thinking` only; no non-native `reasoning_effort` headers). Full streaming full-duplex (`1×4` sparse 3D M-RoPE + Dual-Key Gate + `+16.7ms` Fresh-Frame Guard) runs via `StatefulSessionRunner` / `skyduplex serve`; standard GGUF / `llama.cpp` runs compatible single-turn / non-sparse streaming mode.
+> **Strict native template**: `SkyDuplex-Qwen3.5-4B` strictly preserves stock Qwen3.5 `chat_template.jinja` (`enable_thinking` only; no non-native `reasoning_effort` headers). Full streaming full-duplex (`1×4` sparse 3D M-RoPE + Dual-Key Gate + `+16.7ms` Fresh-Frame Guard) runs via `StatefulSessionRunner` / `skyduplex serve`; standard GGUF / `llama.cpp` runs compatible single-turn / non-sparse streaming mode.
 
 ---
 
@@ -165,7 +165,7 @@ pip install -e ".[inference]"
 ```python
 from skydive import SkyDuplex
 
-agent = SkyDuplex.from_pretrained("Traly/OpenSkydive-Qwen3.5-4B")
+agent = SkyDuplex.from_pretrained("Traly/SkyDuplex-Qwen3.5-4B")
 
 # 1) Single screenshot GUI action
 step = agent.step_image("screenshot.png", goal="Click Approve on PR-201")
@@ -186,10 +186,10 @@ for ev in agent.watch_video("clip.mp4", prompt="Alert when the kettle boils", fp
 **Built-in `skyduplex` CLI & runnable [`examples/`](examples/):**
 
 ```bash
-skyduplex image   --model Traly/OpenSkydive-Qwen3.5-4B --image screen.png --goal "Click Approve" --save-overlay out.png
-skyduplex video   --model Traly/OpenSkydive-Qwen3.5-4B --video clip.mp4 --prompt "Alert when done" --fps 2.0
-skyduplex bench   --model Traly/OpenSkydive-Qwen3.5-4B --ticks 200          # latency + compaction SLA + logit parity check
-skyduplex sandbox --model Traly/OpenSkydive-Qwen3.5-4B --app code_review    # requires: pip install -e ".[sandbox]" && playwright install chromium
+skyduplex image   --model Traly/SkyDuplex-Qwen3.5-4B --image screen.png --goal "Click Approve" --save-overlay out.png
+skyduplex video   --model Traly/SkyDuplex-Qwen3.5-4B --video clip.mp4 --prompt "Alert when done" --fps 2.0
+skyduplex bench   --model Traly/SkyDuplex-Qwen3.5-4B --ticks 200          # latency + compaction SLA + logit parity check
+skyduplex sandbox --model Traly/SkyDuplex-Qwen3.5-4B --app code_review    # requires: pip install -e ".[sandbox]" && playwright install chromium
 ```
 
 ### 2. Unified macOS Desktop Client (Remote GPU WebSocket / SGLang or Local GGUF / Ollama)
@@ -209,10 +209,10 @@ skyduplex mac --doctor
 ```bash
 # On GPU server (full native StatefulSessionRunner):
 pip install -e ".[inference,server]"
-skyduplex serve --engine transformers --model Traly/OpenSkydive-Qwen3.5-4B --host 0.0.0.0 --port 8765
+skyduplex serve --engine transformers --model Traly/SkyDuplex-Qwen3.5-4B --host 0.0.0.0 --port 8765
 
 # Or on GPU server via SGLang (print recommended launch command, then run WS gateway):
-skyduplex serve --print-sglang-cmd --model Traly/OpenSkydive-Qwen3.5-4B
+skyduplex serve --print-sglang-cmd --model Traly/SkyDuplex-Qwen3.5-4B
 skyduplex serve --engine sglang --sglang-url http://127.0.0.1:30000 --port 8765
 
 # On macOS (dry-run by default; add --execute to dispatch real clicks/typing):
@@ -225,17 +225,17 @@ skyduplex mac --backend ws --ws-url ws://<gpu-host>:8765/ws --goal "Open Notes a
 brew install llama.cpp
 
 # Option 1: One-command download + launch directly from Hugging Face via llama-server
-llama-server -hf Traly/OpenSkydive-Qwen3.5-4B-GGUF:Q4_K_M --ctx-size 16384 -ngl -1 --flash-attn on --special --port 8080
+llama-server -hf Traly/SkyDuplex-Qwen3.5-4B-GGUF:Q4_K_M --ctx-size 16384 -ngl -1 --flash-attn on --special --port 8080
 skyduplex mac --backend gguf --llama-url http://127.0.0.1:8080 --goal "Open System Settings and check Displays"
 
 # Option 2: Auto-manage local Metal llama-server with downloaded GGUF + mmproj files
 skyduplex mac --backend gguf \
-  --gguf ./OpenSkydive-Qwen3.5-4B-Q4_K_M.gguf \
+  --gguf ./SkyDuplex-Qwen3.5-4B-Q4_K_M.gguf \
   --mmproj ./mmproj-F16.gguf \
   --goal "Open System Settings and check Displays"
 
-# Option 3: Connect to Ollama (`Modelfile` is included in Traly/OpenSkydive-Qwen3.5-4B-GGUF):
-skyduplex mac --backend ollama --ollama-model openskydive-qwen3.5-4b --goal "Open Calculator and compute 42 * 17"
+# Option 3: Connect to Ollama (`Modelfile` is included in Traly/SkyDuplex-Qwen3.5-4B-GGUF):
+skyduplex mac --backend ollama --ollama-model skyduplex-qwen3.5-4b --goal "Open Calculator and compute 42 * 17"
 ```
 
 ### 3. Exporting Open-Source Weights (Standalone HF & GGUF)
@@ -247,12 +247,12 @@ Training checkpoints drop frozen `model.visual` to save VRAM. Before publishing 
 skyduplex export \
   --sft-checkpoint ./checkpoints/sft_v2/final \
   --base-model ./checkpoints/models/Qwen3.5-4B \
-  --output-dir ./exports/OpenSkydive-Qwen3.5-4B
+  --output-dir ./exports/SkyDuplex-Qwen3.5-4B
 
 # 2) Optional: Export GGUF + mmproj-F16.gguf + Ollama Modelfile via llama.cpp (use --dry-run to preview commands)
 skyduplex export-gguf \
-  --hf-dir ./exports/OpenSkydive-Qwen3.5-4B \
-  --output-dir ./exports/OpenSkydive-Qwen3.5-4B-GGUF \
+  --hf-dir ./exports/SkyDuplex-Qwen3.5-4B \
+  --output-dir ./exports/SkyDuplex-Qwen3.5-4B-GGUF \
   --quantize Q4_K_M
 ```
 

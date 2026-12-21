@@ -7,8 +7,8 @@
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Backbone: Qwen3.5 / Qwen4](https://img.shields.io/badge/Backbone-Qwen3.5%20%2F%20Qwen4-5B5FC7?style=flat-square)
 ![Architecture: Full-Duplex Streaming](https://img.shields.io/badge/Architecture-Full--Duplex%20Streaming-0F766E?style=flat-square)
-[![Hugging Face Weights](https://img.shields.io/badge/%F0%9F%A4%97%20Weights-OpenSkydive--Qwen3.5--4B-FFD21E?style=flat-square)](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B)
-[![GGUF](https://img.shields.io/badge/%F0%9F%A4%97%20GGUF-Q4__K__M%20%2F%20Q8__0-F97316?style=flat-square)](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B-GGUF)
+[![Hugging Face Weights](https://img.shields.io/badge/%F0%9F%A4%97%20Weights-SkyDuplex--Qwen3.5--4B-FFD21E?style=flat-square)](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B)
+[![GGUF](https://img.shields.io/badge/%F0%9F%A4%97%20GGUF-Q4__K__M%20%2F%20Q8__0-F97316?style=flat-square)](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B-GGUF)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=flat-square)](LICENSE)
 
 [English](README.md) · **简体中文**
@@ -23,13 +23,13 @@
 
 ## 开源权重
 
-| 版本 | 权重格式 | OpenSkydive HF | SkyDuplex HF（同权重镜像） | 适用场景 |
-| --- | --- | --- | --- | --- |
-| **Qwen3.5-4B** | 独立 BF16 Safetensors（已合并冻结 ViT） | [`Traly/OpenSkydive-Qwen3.5-4B`](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B) | [`Traly/SkyDuplex-Qwen3.5-4B`](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B) | 原生满血 `1×4` 稀疏 3D M-RoPE 流式推理、`StatefulSessionRunner`、`skyduplex serve` 与 SGLang |
-| **Qwen3.5-4B-GGUF** | `Q4_K_M` / `Q8_0` + `mmproj-F16.gguf` + `Modelfile` | [`Traly/OpenSkydive-Qwen3.5-4B-GGUF`](https://huggingface.co/Traly/OpenSkydive-Qwen3.5-4B-GGUF) | [`Traly/SkyDuplex-Qwen3.5-4B-GGUF`](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B-GGUF) | Apple Silicon Mac 本地 `llama.cpp`（Metal `llama-server`）或 Ollama 桌面操控 |
+| 版本 | 权重格式 | Hugging Face | 适用场景 |
+| --- | --- | --- | --- |
+| **SkyDuplex-Qwen3.5-4B** | 独立 BF16 Safetensors（已合并冻结 ViT） | [`Traly/SkyDuplex-Qwen3.5-4B`](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B) | 原生满血 `1×4` 稀疏 3D M-RoPE 流式推理、`StatefulSessionRunner`、`skyduplex serve` 与 SGLang |
+| **SkyDuplex-Qwen3.5-4B-GGUF** | `Q4_K_M` / `Q8_0` + `mmproj-F16.gguf` + `Modelfile` | [`Traly/SkyDuplex-Qwen3.5-4B-GGUF`](https://huggingface.co/Traly/SkyDuplex-Qwen3.5-4B-GGUF) | Apple Silicon Mac 本地 `llama.cpp`（Metal `llama-server`）或 Ollama 桌面操控 |
 
 > **主分支动态更新 + 不可变 Tag**：Hugging Face `main` 分支持续原地更新至最新验收权重，同时每次发版均打不可变 Git Tag（如 `v0.1`），支持通过 `revision="v0.1"` 精确复现。  
-> **严格原生模板说明**：`OpenSkydive-Qwen3.5-4B` 严格保持 Qwen3.5 原生 `chat_template.jinja`（仅原生 `enable_thinking`，不含非原生 `reasoning_effort` 头）。完整全双工稀疏流式推理（`1×4` 稀疏 3D M-RoPE + Dual-Key Gate + `+16.7ms` Fresh-Frame Guard）由 `StatefulSessionRunner` / `skyduplex serve` 提供；标准 GGUF / `llama.cpp` 运行在兼容单轮/非稀疏流式模式。
+> **严格原生模板说明**：`SkyDuplex-Qwen3.5-4B` 严格保持 Qwen3.5 原生 `chat_template.jinja`（仅原生 `enable_thinking`，不含非原生 `reasoning_effort` 头）。完整全双工稀疏流式推理（`1×4` 稀疏 3D M-RoPE + Dual-Key Gate + `+16.7ms` Fresh-Frame Guard）由 `StatefulSessionRunner` / `skyduplex serve` 提供；标准 GGUF / `llama.cpp` 运行在兼容单轮/非稀疏流式模式。
 
 ---
 
@@ -165,7 +165,7 @@ pip install -e ".[inference]"
 ```python
 from skydive import SkyDuplex
 
-agent = SkyDuplex.from_pretrained("Traly/OpenSkydive-Qwen3.5-4B")
+agent = SkyDuplex.from_pretrained("Traly/SkyDuplex-Qwen3.5-4B")
 
 # 1) 单张截图 GUI 动作预测
 step = agent.step_image("screenshot.png", goal="Click Approve on PR-201")
@@ -186,10 +186,10 @@ for ev in agent.watch_video("clip.mp4", prompt="Alert when the kettle boils", fp
 **开箱即用的 `skyduplex` 命令行工具与 [`examples/`](examples/) 示例：**
 
 ```bash
-skyduplex image   --model Traly/OpenSkydive-Qwen3.5-4B --image screen.png --goal "Click Approve" --save-overlay out.png
-skyduplex video   --model Traly/OpenSkydive-Qwen3.5-4B --video clip.mp4 --prompt "Alert when done" --fps 2.0
-skyduplex bench   --model Traly/OpenSkydive-Qwen3.5-4B --ticks 200          # 延迟 + 压缩 SLA + 增量 Logits 一致性自检
-skyduplex sandbox --model Traly/OpenSkydive-Qwen3.5-4B --app code_review    # 需先安装: pip install -e ".[sandbox]" && playwright install chromium
+skyduplex image   --model Traly/SkyDuplex-Qwen3.5-4B --image screen.png --goal "Click Approve" --save-overlay out.png
+skyduplex video   --model Traly/SkyDuplex-Qwen3.5-4B --video clip.mp4 --prompt "Alert when done" --fps 2.0
+skyduplex bench   --model Traly/SkyDuplex-Qwen3.5-4B --ticks 200          # 延迟 + 压缩 SLA + 增量 Logits 一致性自检
+skyduplex sandbox --model Traly/SkyDuplex-Qwen3.5-4B --app code_review    # 需先安装: pip install -e ".[sandbox]" && playwright install chromium
 ```
 
 ### 2. 统一 macOS 桌面客户端（远端 GPU WebSocket / SGLang 或本地 GGUF / Ollama）
@@ -209,10 +209,10 @@ skyduplex mac --doctor
 ```bash
 # GPU 服务器（原生满血 1x4 稀疏 M-RoPE）：
 pip install -e ".[inference,server]"
-skyduplex serve --engine transformers --model Traly/OpenSkydive-Qwen3.5-4B --host 0.0.0.0 --port 8765
+skyduplex serve --engine transformers --model Traly/SkyDuplex-Qwen3.5-4B --host 0.0.0.0 --port 8765
 
 # 或 GPU 服务器对接 SGLang（一键打印推荐启动命令，再启 WS 网关）：
-skyduplex serve --print-sglang-cmd --model Traly/OpenSkydive-Qwen3.5-4B
+skyduplex serve --print-sglang-cmd --model Traly/SkyDuplex-Qwen3.5-4B
 skyduplex serve --engine sglang --sglang-url http://127.0.0.1:30000 --port 8765
 
 # Mac 端（默认 --dry-run 安全预览，确认无误后加 --execute 派发真实键鼠操作）：
@@ -225,17 +225,17 @@ skyduplex mac --backend ws --ws-url ws://<gpu-host>:8765/ws --goal "打开备忘
 brew install llama.cpp
 
 # 方式一：通过 llama-server 直接从 Hugging Face 一键拉取并启动
-llama-server -hf Traly/OpenSkydive-Qwen3.5-4B-GGUF:Q4_K_M --ctx-size 16384 -ngl -1 --flash-attn on --special --port 8080
+llama-server -hf Traly/SkyDuplex-Qwen3.5-4B-GGUF:Q4_K_M --ctx-size 16384 -ngl -1 --flash-attn on --special --port 8080
 skyduplex mac --backend gguf --llama-url http://127.0.0.1:8080 --goal "打开系统设置并查看显示器分辨率"
 
 # 方式二：使用本地下载好的 GGUF + mmproj，由客户端自动拉起并托管 Metal llama-server
 skyduplex mac --backend gguf \
-  --gguf ./OpenSkydive-Qwen3.5-4B-Q4_K_M.gguf \
+  --gguf ./SkyDuplex-Qwen3.5-4B-Q4_K_M.gguf \
   --mmproj ./mmproj-F16.gguf \
   --goal "打开系统设置并查看显示器分辨率"
 
-# 方式三：直连 Ollama（`Traly/OpenSkydive-Qwen3.5-4B-GGUF` 内已附带 Modelfile）：
-skyduplex mac --backend ollama --ollama-model openskydive-qwen3.5-4b --goal "打开计算器计算 42 * 17"
+# 方式三：直连 Ollama（`Traly/SkyDuplex-Qwen3.5-4B-GGUF` 内已附带 Modelfile）：
+skyduplex mac --backend ollama --ollama-model skyduplex-qwen3.5-4b --goal "打开计算器计算 42 * 17"
 ```
 
 ### 3. 开源权重导出与验真（Standalone HF 与 GGUF）
@@ -247,12 +247,12 @@ skyduplex mac --backend ollama --ollama-model openskydive-qwen3.5-4b --goal "打
 skyduplex export \
   --sft-checkpoint ./checkpoints/sft_v2/final \
   --base-model ./checkpoints/models/Qwen3.5-4B \
-  --output-dir ./exports/OpenSkydive-Qwen3.5-4B
+  --output-dir ./exports/SkyDuplex-Qwen3.5-4B
 
 # 2) 可选：经 llama.cpp 导出主模型 GGUF + mmproj-F16.gguf + Ollama Modelfile（可先加 --dry-run 预览命令）
 skyduplex export-gguf \
-  --hf-dir ./exports/OpenSkydive-Qwen3.5-4B \
-  --output-dir ./exports/OpenSkydive-Qwen3.5-4B-GGUF \
+  --hf-dir ./exports/SkyDuplex-Qwen3.5-4B \
+  --output-dir ./exports/SkyDuplex-Qwen3.5-4B-GGUF \
   --quantize Q4_K_M
 ```
 

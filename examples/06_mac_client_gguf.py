@@ -6,7 +6,7 @@ Prerequisites on macOS (zero PyTorch required — install client via `pip instal
 
 Run with auto-managed llama-server (Metal GPU offload):
   python examples/06_mac_client_gguf.py \\
-    --gguf ./OpenSkydive-Qwen3.5-4B-Q4_K_M.gguf \\
+    --gguf ./SkyDuplex-Qwen3.5-4B-Q4_K_M.gguf \\
     --mmproj ./mmproj-F16.gguf \\
     --goal "Open System Settings and check Displays."
 
