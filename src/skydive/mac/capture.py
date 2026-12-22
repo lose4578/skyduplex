@@ -32,6 +32,7 @@ MERGED_PATCH_PIXELS: int = 32
 QUAD_WIDTH_PIXELS: int = 128
 DEFAULT_TARGET_SIZE: Tuple[int, int] = (1280, 704)
 DEFAULT_ZOOM_SIZE: Optional[Tuple[int, int]] = None
+DEFAULT_MAX_ZOOM_TOKENS: int = 880  # Matches training 448..880 visual tokens (caps skinny crops <= 880 tok)
 
 
 def crop_norm_bbox(
@@ -39,13 +40,15 @@ def crop_norm_bbox(
     bbox: Tuple[float, float, float, float],
     *,
     target_size: Optional[Tuple[int, int]] = DEFAULT_ZOOM_SIZE,
+    max_zoom_tokens: int = DEFAULT_MAX_ZOOM_TOKENS,
 ) -> Image.Image:
     """Crop a normalized ``[0, 1]`` (or ``0..1000``) bounding box from a high-res raw frame.
 
     Designed for Option A native region zoom (``zoom(x1,y1,x2,y2)``) on macOS Retina / 4K
     displays: crops directly from the unscaled raw screenshot and resizes to a ``128x32``-aligned
     high-res canvas preserving the crop's native aspect ratio via :func:`smart_resize_128x32`
-    when ``target_size is None`` (matching training & ``eval_zoom_20`` `448..880` visual tokens).
+    when ``target_size is None``, capped at ``<= max_zoom_tokens`` (default ``880`` tokens,
+    matching training & ``eval_zoom_20`` `448..880` visual tokens).
     """
     x1, y1, x2, y2 = [float(c) for c in bbox]
     if max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.0:
@@ -64,6 +67,10 @@ def crop_norm_bbox(
     right = max(left + 1, min(w, int(round(x2 * w))))
     bottom = max(top + 1, min(h, int(round(y2 * h))))
     cropped = rgb.crop((left, top, right, bottom))
+    if target_size is None:
+        max_px = max(1, int(max_zoom_tokens)) * MERGED_PATCH_PIXELS * MERGED_PATCH_PIXELS
+        eff_size = smart_resize_128x32(cropped.width, cropped.height, preset="default", max_pixels=max_px)
+        return resize_to_grid(cropped, target_size=eff_size)
     return resize_to_grid(cropped, target_size=target_size)
 
 

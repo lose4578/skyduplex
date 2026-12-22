@@ -579,23 +579,70 @@ def test_p0_04_p1_26_vit_bleed_guard_and_qsa_indexer_freeze() -> None:
     drag = parse_action_text("drag(100,100,850,850)")
     assert target_pixels_changed(drag, Image.fromarray(base_arr), Image.fromarray(end_arr)) is True
 
-    # P1-26: Keyboard action ignores tiny 2px blinking caret, catches >=2% modal popup!
+    # P1-26 + #109: Keyboard action ignores blinking caret AND 3% animation (false-block fix!),
+    # rejecting only true >=15% modal/window shifts!
     kb_key = parse_action_text('key("Return")')
     caret_arr = base_arr.copy()
     caret_arr[50:52, 50:52] = 250  # 4 pixels out of 65,536 (0.006%)
     assert target_pixels_changed(kb_key, Image.fromarray(base_arr), Image.fromarray(caret_arr)) is False
+    anim_arr = base_arr.copy()
+    anim_arr[0:44, 0:44] = 250  # 1,936 pixels (~3.0% background animation) -> must NOT block!
+    assert target_pixels_changed(kb_key, Image.fromarray(base_arr), Image.fromarray(anim_arr)) is False
     modal_arr = base_arr.copy()
-    modal_arr[60:160, 60:160] = 250  # 10,000 pixels (15% modal)
+    modal_arr[60:160, 60:160] = 250  # 10,000 pixels (15.3% true modal) -> MUST block!
     assert target_pixels_changed(kb_key, Image.fromarray(base_arr), Image.fromarray(modal_arr)) is True
 
-    # 2. P0-04: GatedController.post_wait_guard runs AFTER confirm_action & fails closed on error
+    # 2. P0-04 + #109: GatedController.post_wait_guard skips extra capture when ZERO wait occurred
+    # (confirm_mode="off" & pre_action_delay_s==0), and runs + fails closed when a wait actually occurred!
     disp = DisplayInfo(1, 0.0, 0.0, 1440.0, 900.0, 2880, 1800, 2.0, True)
     ctl = GatedController(disp, dry_run=False, gate=DispatchGate())
     ctl.confirm_mode = "off"
-    ctl.post_wait_guard = lambda _s: (_ for _ in ()).throw(RuntimeError("capture broke"))
+    ctl.pre_action_delay_s = 0.0
+    guard_calls = 0
+
+    def _counting_failing_guard(_s: Any) -> Optional[str]:
+        nonlocal guard_calls
+        guard_calls += 1
+        raise RuntimeError("capture broke")
+
+    ctl.post_wait_guard = _counting_failing_guard
+    # Patch parent execute so we don't emit real OS mouse events during zero-wait check
+    from skydive.mac.client import ActionExecutionResult, MacInputController
+
+    orig_exec = MacInputController.execute
+    try:
+        MacInputController.execute = lambda self_c, st: ActionExecutionResult(  # type: ignore[method-assign]
+            dispatched=True, dry_run=False, action_type=st.action_type, logical_point=(10.0, 10.0)
+        )
+        res_nowait = ctl.execute(click)
+        assert res_nowait.dispatched is True and guard_calls == 0
+    finally:
+        MacInputController.execute = orig_exec  # type: ignore[method-assign]
+
+    ctl.pre_action_delay_s = 0.001
     res = ctl.execute(click)
+    assert guard_calls == 1
     assert res.dispatched is False
     assert "post-wait target check failed" in (res.error or "")
+
+    # 2b. #109: FreshFrameGuard.allocate_ack_id enforces strictly monotonic IDs even with stale explicit_id
+    from skydive.runner.guard import FreshFrameGuard
+
+    g_mono = FreshFrameGuard()
+    assert g_mono.allocate_ack_id() == 1
+    assert g_mono.allocate_ack_id(1) == 2  # stale explicit_id=1 must NOT duplicate 1!
+    assert g_mono.allocate_ack_id(5) == 5
+    assert g_mono.allocate_ack_id(3) == 6
+
+    # 2c. #109: crop_norm_bbox caps zoom area <= 880 tokens even for skinny vertical or 16:10 crops!
+    from skydive.mac.capture import crop_norm_bbox
+
+    retina = Image.new("RGB", (2940, 1912), (40, 40, 40))
+    skinny_crop = crop_norm_bbox(retina, (0.0, 0.0, 0.10, 0.99))  # extreme tall skinny bbox
+    assert skinny_crop.width % 128 == 0 and skinny_crop.height % 32 == 0
+    assert (skinny_crop.width // 32) * (skinny_crop.height // 32) <= 880
+    crop_16_10 = crop_norm_bbox(retina, (0.0, 0.0, 0.80, 0.77))  # ~16:10 crop
+    assert (crop_16_10.width // 32) * (crop_16_10.height // 32) <= 880
 
     # 3. #65 Real Mac Hardware Fix: ViT global-attention bleed across 100% of embeddings with only 1
     # pixel cell changed must stay sparse (NOT escalate to dense keyframe!)

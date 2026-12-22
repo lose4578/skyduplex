@@ -81,7 +81,7 @@ def smart_resize_128x32(
     ar = width / float(height)
     if preset == "default":
         for lo, hi, cw, ch in _CANONICAL_DEFAULT_TABLE:
-            if lo <= ar <= hi:
+            if lo <= ar <= hi and min_pixels <= cw * ch <= max_pixels:
                 return (cw, ch)
     elif preset == "low_res":
         if 1.72 <= ar <= 1.85:
@@ -106,7 +106,12 @@ def smart_resize_128x32(
     best_cost = float("inf")
     for wk in range(max(1, w_lo - 1), w_hi + 2):
         cw = wk * QUAD_WIDTH_PIXELS
-        for hm in range(max(1, h_lo - 1), h_hi + 2):
+        hm_cands = set(range(max(1, h_lo - 1), h_hi + 2))
+        if preset == "default":
+            max_hm = max_pixels // (cw * MERGED_PATCH_PIXELS)
+            if max_hm >= 1:
+                hm_cands.add(max_hm)
+        for hm in sorted(hm_cands):
             ch = hm * MERGED_PATCH_PIXELS
             area = cw * ch
             if preset == "default" and (area < min_pixels or area > max_pixels):
@@ -122,6 +127,9 @@ def smart_resize_128x32(
     if best_pair is None:
         cw = max(QUAD_WIDTH_PIXELS, int(round(ideal_w / QUAD_WIDTH_PIXELS)) * QUAD_WIDTH_PIXELS)
         ch = max(MERGED_PATCH_PIXELS, int(round(ideal_h / MERGED_PATCH_PIXELS)) * MERGED_PATCH_PIXELS)
+        if preset == "default" and cw * ch > max_pixels:
+            max_hm = max(1, max_pixels // (cw * MERGED_PATCH_PIXELS))
+            ch = max_hm * MERGED_PATCH_PIXELS
         best_pair = (cw, ch)
 
     assert best_pair[0] % QUAD_WIDTH_PIXELS == 0

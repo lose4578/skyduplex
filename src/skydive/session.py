@@ -532,15 +532,20 @@ class StreamSession:
 
         if self._runner.vit is None:
             raise RuntimeError("Runner has no ViT encoder available to encode zoom crop.")
-        eff_size = (
-            target_size
-            if target_size is not None
-            else (
-                crop_img.size
-                if (crop_img.size[0] % 128 == 0 and crop_img.size[1] % 32 == 0)
-                else None
+        if target_size is not None:
+            eff_size: Optional[Tuple[int, int]] = target_size
+        elif (
+            crop_img.size[0] % 128 == 0
+            and crop_img.size[1] % 32 == 0
+            and (crop_img.size[0] // 32) * (crop_img.size[1] // 32) <= 880
+        ):
+            eff_size = crop_img.size
+        else:
+            from skydive.perception.resize import smart_resize_128x32
+
+            eff_size = smart_resize_128x32(
+                crop_img.size[0], crop_img.size[1], preset="default", max_pixels=880 * 32 * 32
             )
-        )
         zoom_embeds = self._runner.vit.encode_frame(crop_img, target_size=eff_size)
         self._runner.ingest_zoom_observation(
             zoom_embeds=zoom_embeds,

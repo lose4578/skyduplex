@@ -126,9 +126,8 @@ class FreshFrameGuard:
     def allocate_ack_id(self, explicit_id: Optional[int] = None) -> int:
         """Allocate a strictly monotonic unique ack ID across both clicks and zoom observations."""
         if explicit_id is not None:
-            ack_id = int(explicit_id)
-            if ack_id >= self._next_ack_id:
-                self._next_ack_id = ack_id + 1
+            ack_id = max(int(explicit_id), self._next_ack_id)
+            self._next_ack_id = ack_id + 1
             return ack_id
         ack_id = self._next_ack_id
         self._next_ack_id += 1

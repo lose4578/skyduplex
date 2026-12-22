@@ -387,9 +387,11 @@ class GatedController(MacInputController):
                         self._log_fn(f"[CONSOLE] could not move the console UI aside: {exc!r}")
                     reason = self._hold("target under the console bar")
             if reason is None:
+                did_wait = why is not None
                 if self.pre_action_delay_s > 0 and not self.dry_run:
                     time.sleep(self.pre_action_delay_s)
-                if not self.dry_run and self.post_wait_guard is not None:
+                    did_wait = True
+                if did_wait and not self.dry_run and self.post_wait_guard is not None:
                     try:
                         guard_reason = self.post_wait_guard(step)
                     except Exception as exc:
@@ -483,13 +485,14 @@ def end_task_session(backend: MacAgentBackend) -> None:
 TARGET_GUARD_MODES = ("off", "pixel", "strict")
 TARGET_PIXEL_DIFF = 32  # per-pixel max RGB channel abs change that counts as "changed"
 TARGET_PIXEL_MIN = 6  # this many changed pixels in the target neighbourhood = target changed
-KEYBOARD_SCREEN_CHANGE_RATIO = 0.02  # >=2% screen shift during wait/confirm = modal/window change
+KEYBOARD_SCREEN_CHANGE_RATIO = 0.15  # >=15% screen shift during wait/confirm = true modal/window change
 
 
 def target_pixels_changed(action: ActionStep, pre_image: Optional[Image.Image], fresh_image: Optional[Image.Image], *, cell: int = 32) -> bool:
     """Did the pixels around the action target really change between the decision frame and the
     fresh frame? Uses full RGB max-channel diff (catching isoluminant red->green shifts), checks
-    both endpoints of ``drag`` actions, and detects >=2% modal/window shifts for keyboard actions.
+    both endpoints of ``drag`` actions, and detects >=15% true modal/window shifts for keyboard
+    actions (avoiding false blocks on 2-4% background animations/spinners).
     Missing images count as changed (fail-closed)."""
     if pre_image is None or fresh_image is None:
         return True
@@ -535,8 +538,8 @@ def target_pixels_changed(action: ActionStep, pre_image: Optional[Image.Image], 
             if _point_changed(ex, ey):
                 return True
         return False
-    # Non-coordinate keyboard actions (`type`, `key`, `hotkey`): ignore tiny blinking carets,
-    # reject if a modal / window change shifted >= 2% of screen pixels.
+    # Non-coordinate keyboard actions (`type`, `key`, `hotkey`): ignore blinking carets and small
+    # 2-4% background animations; reject only when a true modal / window switch shifts >= 15% of screen pixels.
     changed_ratio = float((diff > TARGET_PIXEL_DIFF).mean())
     return changed_ratio >= KEYBOARD_SCREEN_CHANGE_RATIO
 
