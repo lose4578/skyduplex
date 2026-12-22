@@ -53,16 +53,16 @@ scenario_loss_scales:
   recovery_: 10.0
   s3_fork_neg: 8.5
   s3_fork_pos: 10.0
-  a1_: 3.0
-  a2_: 3.0
-  a3_: 3.0
+  a1_: 2.5
+  a2_: 1.5
+  a3_: 1.5
   b1_completion_narration: 1.5
   b2_: 3.0
   c_: 3.0
 b2r_wait_weight_scale: 0.12
 b2r_say_open_weight_scale: 1.5
 gui_wait_weight_scale: 0.25
-gui_say_open_weight_scale: 2.0
+gui_say_open_weight_scale: 1.5
 normalize_loss_weights_global_mean: true
 
 max_seq_len: 16384
