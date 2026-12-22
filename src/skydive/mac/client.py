@@ -711,6 +711,15 @@ def build_mac_parser() -> argparse.ArgumentParser:
     parser.add_argument("--console-display", type=int, default=None, help="Display index for the console (default: a display other than --display).")
     parser.add_argument("--allow-console-on-target", action="store_true", default=False, help="Allow Execute mode when the console must share the agent's display.")
     parser.add_argument("--runs-dir", default="~/skyduplex-runs/console", help="Console: parent dir for per-task recordings.")
+    parser.add_argument(
+        "--ui",
+        choices=("auto", "split", "overlay"),
+        default="auto",
+        help="Console layout. split: console window with the full timeline on another display. "
+        "overlay: single screen, Skydive-style (actions drawn on the page, floating input bar, "
+        "status capsule and toasts top-right). auto (default): split when another display exists, "
+        "else overlay.",
+    )
     return parser
 
 

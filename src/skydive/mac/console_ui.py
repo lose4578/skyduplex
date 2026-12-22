@@ -55,6 +55,7 @@ HOLD_TEXT = {
     "mouse": "mouse in use",
     "console has keyboard focus": "console had focus",
     "target under the console window": "under the console",
+    "target under the console bar": "under the input bar",
 }
 
 
@@ -283,6 +284,28 @@ PALETTE: Dict[str, Tuple[float, float, float]] = {
     "accent": (0.04, 0.52, 1.00),
     "exec": (0.96, 0.40, 0.22),
 }
+# Darker variants for the light ink theme (text and badges on light glass).
+PALETTE_LIGHT: Dict[str, Tuple[float, float, float]] = {
+    "ok": (0.10, 0.60, 0.30),
+    "dry": (0.13, 0.45, 0.90),
+    "held": (0.82, 0.48, 0.00),
+    "bad": (0.86, 0.22, 0.20),
+    "wait": (0.16, 0.46, 0.88),
+    "muted": (0.42, 0.44, 0.48),
+    "accent": (0.04, 0.48, 0.98),
+    "exec": (0.90, 0.33, 0.12),
+}
+# "dark": light ink on dark glass (the split console always). "light": dark ink on light glass;
+# ``white(w, a)`` then means "foreground ink of strength w", so painters work in both themes.
+_INK = {"theme": "dark"}
+
+
+def set_ink_theme(theme: str) -> None:
+    _INK["theme"] = "light" if theme == "light" else "dark"
+
+
+def ink_theme() -> str:
+    return _INK["theme"]
 
 
 def _classes() -> Dict[str, Any]:
@@ -297,11 +320,18 @@ def _classes() -> Dict[str, Any]:
     kit = _appkit_classes()
 
     def col(key: str, a: float = 1.0) -> Any:
-        r, g, b = PALETTE.get(key, PALETTE["muted"])
+        pal = PALETTE_LIGHT if _INK["theme"] == "light" else PALETTE
+        r, g, b = pal.get(key, pal["muted"])
         return AppKit.NSColor.colorWithSRGBRed_green_blue_alpha_(r, g, b, a)
 
     def white(w: float, a: float = 1.0) -> Any:
+        if _INK["theme"] == "light":
+            return AppKit.NSColor.colorWithWhite_alpha_(max(0.0, 1.0 - 0.9 * w), a)
         return AppKit.NSColor.colorWithWhite_alpha_(w, a)
+
+    def on_accent(a: float = 1.0) -> Any:
+        """Text on a solid accent / status fill: white in both themes."""
+        return AppKit.NSColor.colorWithWhite_alpha_(1.0, a)
 
     def sf(size: float, weight: str = "regular", mono: bool = False) -> Any:
         wt = {"regular": AppKit.NSFontWeightRegular, "medium": AppKit.NSFontWeightMedium,
@@ -470,7 +500,7 @@ def _classes() -> Dict[str, Any]:
             kit["paint_stripes"](((0.0, 0.0), (b.size.width, b.size.height)))
 
     _CLASSES = {
-        "AppKit": AppKit, "kit": kit, "col": col, "white": white, "sf": sf, "attr": attr, "measure": measure,
+        "AppKit": AppKit, "kit": kit, "col": col, "white": white, "on_accent": on_accent, "sf": sf, "attr": attr, "measure": measure,
         "draw": draw, "rrect": rrect, "symbol": symbol, "draw_image": draw_image, "draw_symbol": draw_symbol,
         "Flipped": SkyFlippedView, "Painter": SkyPainterView, "Input": SkyConsoleInput, "Target": SkyConsoleTarget,
         "Window": SkyConsoleWindow, "Stripes": SkyStripeView,
@@ -912,7 +942,7 @@ class ConsoleUI:
             bubble = inner * 0.84
             k = card.kind
             if k == "user":
-                s = attr(card.text, sf(13.0), white(1.0), line=2.0)
+                s = attr(card.text, sf(13.0), c["on_accent"](1.0), line=2.0)
                 tw, th = c["measure"](s, bubble - 24.0)
                 bw = min(bubble, tw + 24.0)
                 bx = x + w - P - bw
@@ -1158,6 +1188,18 @@ class ConsoleUI:
     def window_id(self) -> Optional[int]:
         return int(self.window.windowNumber()) if self.window is not None else None
 
+    def window_ids(self) -> List[int]:
+        """Every window of this UI (all are dropped from the model's capture)."""
+        wid = self.window_id()
+        return [wid] if wid is not None else []
+
+    # Overlay-mode hooks; the split console never sits under the model's clicks (blocked instead).
+    def dodge(self, points: List[Tuple[float, float]]) -> Optional[Callable[[], None]]:
+        return None
+
+    def exempt_rects(self) -> List[Tuple[float, float, float, float]]:
+        return []
+
     def set_calibration(self, on: bool) -> None:
         self.stripes.setHidden_(not on)
         self.stripes.setNeedsDisplay_(True)
@@ -1209,12 +1251,15 @@ class ConsoleUI:
             focus_since_s=self._focus_since_s,
         )
 
+    def _update_compose(self) -> None:
+        composing, detail = self.compose()
+        self._compose_detail = detail
+        self.core.set_composing(composing)
+
     def _on_timer(self, _t: Any) -> None:
         AppKit = self.AppKit
         try:
-            composing, detail = self.compose()
-            self._compose_detail = detail
-            self.core.set_composing(composing)
+            self._update_compose()
             self._app_active = bool(AppKit.NSApplication.sharedApplication().isActive())
             f = self.window.frame()
             main_h = AppKit.NSScreen.screens()[0].frame().size.height
@@ -1268,11 +1313,11 @@ class ConsoleUI:
             time.sleep(0.03)
         return False
 
-    def refresh(self, force: bool = False) -> None:
+    def _compute_status(self, now: float) -> Tuple[str, str, str]:
+        """``(pill text, color key, banner)`` right now (see :func:`status_model`), countdown filled in."""
         from skydive.mac.console import wait_status
 
         core = self.core
-        now = time.monotonic()
         wt = wait_status(self._wait_since, self._next_check, now=now) if core.running else ""
         status = status_model(core, compose_detail=self._compose_detail, wait_text=wt, now=now)
         if self._compose_detail in ("draft", "focused") and status[2]:
@@ -1281,6 +1326,12 @@ class ConsoleUI:
             ref = self._last_edit_s if self._compose_detail == "draft" else max(x for x in (self._last_edit_s, self._focus_since_s, 0.0) if x is not None)
             left = (DRAFT_IDLE_S if self._compose_detail == "draft" else COMPOSE_FOCUS_GRACE_S) - (now - (ref or now))
             status = (status[0], status[1], status[2].replace("{left}", f"{max(0.0, left):.0f}"))
+        return status
+
+    def refresh(self, force: bool = False) -> None:
+        core = self.core
+        now = time.monotonic()
+        status = self._compute_status(now)
         relayout = status[2] != self._status[2] or force
         if status != self._status or force:
             self._status = status
@@ -1508,9 +1559,12 @@ class ConsoleUI:
             else:
                 self._wait_since = self._next_check = None
             self.timeline.tick(rec, thumb=thumb, hold=hold, error=error)
-            self.header.setNeedsDisplay_(True)
+            self._after_tick(rec)
 
         self._post(_apply)
+
+    def _after_tick(self, rec: Dict[str, Any]) -> None:
+        self.header.setNeedsDisplay_(True)
 
     def on_session_end(self, history: Sequence["TickTelemetry"], reason: str) -> None:
         n = self.core.task_count
@@ -1525,4 +1579,4 @@ class ConsoleUI:
         self._post(_apply)
 
 
-__all__ = ["Card", "ConsoleUI", "FocusKeeper", "Timeline", "outcome_badge", "status_model"]
+__all__ = ["Card", "ConsoleUI", "FocusKeeper", "Timeline", "ink_theme", "outcome_badge", "set_ink_theme", "status_model"]

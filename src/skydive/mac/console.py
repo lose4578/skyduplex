@@ -1,8 +1,18 @@
 """Resident SkyDuplex console: a foreground window to command the desktop agent across tasks.
 
 Launch: ``skyduplex mac --console --gguf M.gguf --mmproj mmproj.gguf`` (or
-``python -m skydive.mac.console ...``). The window lives on a display other than the
-agent's target display (AppKit window: :mod:`skydive.mac.console_ui`) and offers:
+``python -m skydive.mac.console ...``). Two layouts (``--ui``):
+
+* ``split`` (default with a second display): a console window on a display other than the
+  agent's target display (:mod:`skydive.mac.console_ui`), described below.
+* ``overlay`` (default with a single display): Skydive-style, everything floats on the agent's
+  display -- actions drawn on the page, a floating input bar with a status orb, an expandable
+  timeline above it, a status capsule and toasts top right (:mod:`skydive.mac.console_overlay`).
+  The bar steps aside (transparent + click-through) for the model's clicks under it
+  (:attr:`GatedController.dodge`) and the cursor resting on it is not a mouse takeover
+  (:attr:`ConsoleSafetyMonitor.exempt_rects`).
+
+The split console window offers:
 
 * a chat-like timeline (goal and hints, think / say / actions with outcome badges and the
   frame the model saw, collapsed waits), a status pill (Running / Waiting N s / Paused / Held)
@@ -142,6 +152,24 @@ def _point_in_rect(p: Tuple[float, float], rect: Tuple[float, float, float, floa
     return (x - margin) <= p[0] <= (x + w + margin) and (y - margin) <= p[1] <= (y + h + margin)
 
 
+Rect = Tuple[float, float, float, float]
+
+
+def points_in_rects(points: Sequence[Tuple[float, float]], rects: Sequence[Rect], margin: float = 0.0) -> List[int]:
+    """Indices of ``rects`` (global Quartz points, top-left origin) that contain any of ``points``."""
+    return [i for i, r in enumerate(rects) if any(_point_in_rect(p, r, margin) for p in points)]
+
+
+def step_points(display: DisplayInfo, step: ActionStep) -> List[Tuple[float, float]]:
+    """Global logical points an action touches (its point and, for drag, its end point)."""
+    pts: List[Tuple[float, float]] = []
+    if step.has_point:
+        pts.append(display.norm_to_logical_point(step.x, step.y))  # type: ignore[arg-type]
+    if step.end_x is not None and step.end_y is not None:
+        pts.append(display.norm_to_logical_point(step.end_x, step.end_y))
+    return pts
+
+
 class ConsoleSafetyMonitor(HumanSafetyMonitor):
     """:class:`HumanSafetyMonitor` that also reports console pause / queued input as user input.
 
@@ -154,7 +182,8 @@ class ConsoleSafetyMonitor(HumanSafetyMonitor):
     synthetic cursor, which only moves on a dispatch; once the user had moved the mouse and left
     it on the target display, every later action was rejected and nothing ever re-baselined.)
     Cursor positions outside the target display (e.g. the user working in the console on
-    another screen) do not count.
+    another screen) and inside ``exempt_rects()`` (the overlay console's input bar / panel on the
+    target display) do not count.
     """
 
     def __init__(
@@ -170,11 +199,25 @@ class ConsoleSafetyMonitor(HumanSafetyMonitor):
         self.target_bounds = target_bounds
         self.override_hold_s = float(override_hold_s)
         self.extra_pending: Callable[[], bool] = lambda: False
+        # Interactive console UI on the target display (overlay mode: input bar, expanded panel).
+        # The cursor resting there is the user talking to the agent, not taking over the screen.
+        self.exempt_rects: Callable[[], Sequence[Rect]] = lambda: ()
         self.last_override_s: Optional[float] = None
         self.last_hold: Optional[Tuple[float, str]] = None  # (monotonic, reason) of the last held action
 
     def check_mouse_override(self, current_x_pt: float, current_y_pt: float, threshold_pt: Optional[float] = None) -> bool:
         if self.target_bounds is not None and not _point_in_rect((current_x_pt, current_y_pt), self.target_bounds):
+            return False
+        try:
+            rects = list(self.exempt_rects() or ())
+        except Exception:
+            rects = []
+        if points_in_rects([(current_x_pt, current_y_pt)], rects, margin=6.0):
+            # On the console UI: not a takeover. Re-baseline (only if there is a baseline, i.e. Execute)
+            # so that moving from the console back onto the page later still counts as a move.
+            with self._lock:
+                if self._last_synthetic_cursor is not None:
+                    self._last_synthetic_cursor = (float(current_x_pt), float(current_y_pt))
             return False
         hit = super().check_mouse_override(current_x_pt, current_y_pt, threshold_pt=threshold_pt)
         if hit:
@@ -258,6 +301,10 @@ class GatedController(MacInputController):
         self.console_rect: Callable[[], Optional[Tuple[float, float, float, float]]] = lambda: None
         self.console_active: Callable[[], bool] = lambda: False
         self.reclaim_focus: Callable[[], bool] = lambda: False  # UI: give focus back; True = console inactive now
+        # Overlay mode: move our interactive windows out of the way of a real pointer action whose
+        # points lie under them. Returns a restore callable (or None if nothing was in the way);
+        # raising means "could not get out of the way" and blocks the action.
+        self.dodge: Callable[[List[Tuple[float, float]]], Optional[Callable[[], None]]] = lambda pts: None
         self.last_hold: Optional[Tuple[float, str]] = None  # (monotonic, reason)
 
     def _hold(self, reason: str) -> str:
@@ -286,20 +333,31 @@ class GatedController(MacInputController):
         if self.gate.paused:
             return self._hold(f"paused ({self.gate.reason})")
         rect = self.console_rect()
-        if rect is not None:
-            pts = []
-            if step.has_point:
-                pts.append(self.display.norm_to_logical_point(step.x, step.y))  # type: ignore[arg-type]
-            if step.end_x is not None and step.end_y is not None:
-                pts.append(self.display.norm_to_logical_point(step.end_x, step.end_y))
-            if any(_point_in_rect(p, rect, margin=8.0) for p in pts):
-                return self._hold("target under the console window")
+        if rect is not None and points_in_rects(step_points(self.display, step), [rect], margin=8.0):
+            return self._hold("target under the console window")
         return self.focus_block_reason(step)
 
     def execute(self, step: ActionStep) -> ActionExecutionResult:
         reason = self.block_reason(step)
         if reason is None:
-            return super().execute(step)
+            pts = step_points(self.display, step) if not self.dry_run else []
+            restore: Optional[Callable[[], None]] = None
+            if pts:
+                try:
+                    restore = self.dodge(pts)
+                except Exception as exc:
+                    if self._log_fn is not None:
+                        self._log_fn(f"[CONSOLE] could not move the console UI aside: {exc!r}")
+                    reason = self._hold("target under the console bar")
+            if reason is None:
+                try:
+                    return super().execute(step)
+                finally:
+                    if restore is not None:
+                        try:
+                            restore()
+                        except Exception:  # pragma: no cover
+                            pass
         pt = self.display.norm_to_logical_point(step.x, step.y) if step.has_point else None  # type: ignore[arg-type]
         if self._log_fn is not None:
             self._log_fn(f"[CONSOLE] blocked {step.action_type}: {reason}")
@@ -739,6 +797,23 @@ def format_tick_lines(rec: Dict[str, Any]) -> List[Tuple[str, str]]:
 # ---------------------------------------------------------------------------
 
 
+def pick_ui_mode(requested: Optional[str], displays: Sequence[DisplayInfo], target: DisplayInfo, console_display: Optional[int] = None) -> Tuple[str, str]:
+    """``(mode, why)`` with mode ``split`` or ``overlay``.
+
+    ``auto``: an explicit ``--console-display`` or another display -> split (the console window
+    keeps the full timeline off the agent's screen); a single display -> overlay (everything floats
+    on the agent's screen and gets out of the way of the model's clicks)."""
+    req = (requested or "auto").lower()
+    if req in ("split", "overlay"):
+        return req, f"--ui {req}"
+    if console_display is not None:
+        return "split", "--console-display given"
+    others = [d for d in displays if d.display_id != target.display_id]
+    if others:
+        return "split", f"{len(others)} other display(s) for the console window"
+    return "overlay", "only one display: the console floats on the agent's screen (use --ui split to force the window)"
+
+
 def _pick_console_display(displays: List[DisplayInfo], target: DisplayInfo, requested: Optional[int]) -> DisplayInfo:
     if requested is not None and displays:
         return displays[min(max(0, int(requested)), len(displays) - 1)]
@@ -786,10 +861,20 @@ def run_console(
 
     status = check_macos_permissions(prompt=False)
     target = _select_display(status, args.display)
-    console_display = _pick_console_display(list(status.displays), target, args.console_display)
-    same = console_display.display_id == target.display_id
-    execute_allowed = (not same) or bool(args.allow_console_on_target)
-    if same:
+    ui_mode, ui_why = pick_ui_mode(getattr(args, "ui", "auto"), list(status.displays), target, args.console_display)
+    overlay_mode = ui_mode == "overlay"
+    if overlay_mode:
+        # Everything floats on the agent's display; model clicks under the bar / panel move them aside.
+        console_display = target
+        same = True
+        execute_allowed = True
+        print(f"[console] UI: overlay ({ui_why}). Actions are drawn on the page; the input bar steps aside for the model's clicks.", flush=True)
+    else:
+        console_display = _pick_console_display(list(status.displays), target, args.console_display)
+        same = console_display.display_id == target.display_id
+        execute_allowed = (not same) or bool(args.allow_console_on_target)
+        print(f"[console] UI: split ({ui_why}).", flush=True)
+    if same and not overlay_mode:
         print(
             "[console] Only the agent's display is available for the console: "
             + ("Execute allowed by --allow-console-on-target (actions under the console window stay blocked)."
@@ -855,6 +940,21 @@ def run_console(
 
     def startup_check() -> Tuple[bool, str]:
         ui = holder["ui"]
+        if overlay_mode:
+            regions = overlay_probe_regions(overlay)
+            ui_regions = OverlayController.call_on_main(lambda: ui.probe_regions())
+            regions.update(ui_regions)
+
+            def calib_o(on: bool) -> None:
+                OverlayController.call_on_main(lambda: (overlay.set_calibration(on), ui.set_calibration(on)))
+
+            def share_o(on: bool) -> None:
+                OverlayController.call_on_main(lambda: (overlay.set_shareable(on), ui.set_shareable(on)))
+
+            rep_o = verify_exclusion_multi([CaptureProbe("target", capturer, regions, cfg.target_size)], set_calibration=calib_o, set_shareable=share_o)
+            missing = [n for n in ui.required_probe_names() if not any(k.endswith(":" + n) for k in rep_o.regions)]
+            msg = rep_o.format() + (f"\n  missing console regions: {', '.join(missing)}" if missing else "")
+            return rep_o.ok and not missing, msg
         probes = [CaptureProbe("target", capturer, overlay_probe_regions(overlay), cfg.target_size)]
         con_frame = OverlayController.call_on_main(lambda: ui.window.frame())
         r = window_norm_rect(AppKit, con_frame, target)
@@ -886,17 +986,23 @@ def run_console(
         on_event=on_event,
         startup_check=startup_check,
     )
-    ui = ConsoleUI(core, console_display=console_display, target_display=target, overlay=overlay)
+    if overlay_mode:
+        from skydive.mac.console_overlay import OverlayConsoleUI
+
+        ui: Any = OverlayConsoleUI(core, target_display=target, overlay=overlay)
+    else:
+        ui = ConsoleUI(core, console_display=console_display, target_display=target, overlay=overlay)
     holder["ui"] = ui
     overlay.create_windows()
     ui.build()
     core.controller.console_rect = ui.console_rect
     core.controller.console_active = ui.console_active
     core.controller.reclaim_focus = ui.reclaim_focus
+    core.controller.dodge = ui.dodge
+    core.safety_monitor.exempt_rects = ui.exempt_rects
     core.observers = [overlay, ui]
     ids = set(overlay.window_ids())
-    if ui.window_id() is not None:
-        ids.add(int(ui.window_id()))
+    ids.update(int(w) for w in ui.window_ids())
     for cap in (capturer, console_capturer):
         if cap is not None:
             cap.excluded_window_ids = set(ids)
@@ -907,6 +1013,8 @@ def run_console(
     ui.install_key_monitors()
     if activate:
         app.activateIgnoringOtherApps_(True)
+        if overlay_mode:
+            ui.focus_input()
 
     forced = {"n": 0}
 
@@ -928,8 +1036,9 @@ def run_console(
         threading.Thread(target=on_ready, args=(core, ui), daemon=True).start()
     log(
         f"[console] target display {target.width_pt:.0f}x{target.height_pt:.0f}pt @({target.origin_x_pt:.0f},{target.origin_y_pt:.0f}); "
-        f"console on {console_display.width_pt:.0f}x{console_display.height_pt:.0f}pt @({console_display.origin_x_pt:.0f},{console_display.origin_y_pt:.0f}); "
-        f"backend={backend_name}; runs → {core.runs_dir}"
+        + ("console UI floats on it (overlay); " if overlay_mode else
+           f"console on {console_display.width_pt:.0f}x{console_display.height_pt:.0f}pt @({console_display.origin_x_pt:.0f},{console_display.origin_y_pt:.0f}); ")
+        + f"backend={backend_name}; runs → {core.runs_dir}"
     )
     try:
         app.run()
@@ -978,7 +1087,10 @@ __all__ = [
     "end_task_session",
     "format_tick_lines",
     "main",
+    "pick_ui_mode",
+    "points_in_rects",
     "run_console",
+    "step_points",
 ]
 
 

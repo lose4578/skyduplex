@@ -608,3 +608,131 @@ def test_timeline_compaction_note_does_not_split_a_wait_run() -> None:
     assert [c.kind for c in tl.cards] == ["wait", "system"] and tl.cards[0].count == 3
     tl.tick({"tick": 3, "t": 9.0, "mode": "act", "action_text": "click(1,2)", "action": {"type": "click"}, "outcome": "dry_run"})
     assert not tl.cards[0].live and Timeline.wait_text(tl.cards[0]) == "Waited 9.0 s · 3 checks"
+
+
+# ---------------------------------------------------------------------------
+# Overlay (single-screen) mode
+# ---------------------------------------------------------------------------
+
+BAR_Q = (425.0, 876.0, 620.0, 56.0)  # input bar on the target display (Quartz, top-left origin)
+
+
+def test_mouse_resting_on_overlay_bar_is_not_a_takeover() -> None:
+    """Overlay mode: the bar lives on the target display. Clicking / typing in it must not latch
+    a mouse takeover (that latch is what held ticks 054-068 in the split console); moving the
+    mouse on the page still does."""
+    gate = DispatchGate()
+    sm = ConsoleSafetyMonitor(gate, target_bounds=(0.0, 0.0, 1470.0, 956.0), override_hold_s=0.3)
+    sm.exempt_rects = lambda: [BAR_Q]
+    sm.rebaseline(dispatching=True, cursor=(100.0, 100.0))
+    assert sm.check_mouse_override(700.0, 900.0) is False  # in the bar, far from the last click
+    assert sm.consume_user_override() is False and sm.hold_reason() is None
+    assert sm.check_mouse_override(720.0, 905.0) is False  # still in the bar
+    assert sm.check_mouse_override(700.0, 500.0) is True  # back on the page: takeover
+    assert sm.consume_user_override() is True
+    sm.rebaseline(dispatching=False)  # dry-run: the bar never creates a baseline
+    assert sm.check_mouse_override(700.0, 900.0) is False
+    assert sm.check_mouse_override(100.0, 100.0) is False
+
+
+def test_model_click_under_overlay_bar_moves_it_aside_then_restores() -> None:
+    gate = DispatchGate()
+    q = RecQuartz()
+    ctl = GatedController(TARGET, dry_run=False, gate=gate, quartz_module=q)
+    calls: List[Any] = []
+
+    def dodge(pts: List[Tuple[float, float]]) -> Optional[Callable[[], None]]:
+        from skydive.mac.console import points_in_rects
+
+        calls.append(list(pts))
+        if not points_in_rects(pts, [BAR_Q], margin=10.0):
+            return None
+        posted_before = len(q.posted)
+        return lambda: calls.append(("restored", posted_before, len(q.posted)))
+
+    ctl.dodge = dodge
+    under = ActionStep(action_type=ActionType.CLICK, x=0.5, y=0.94)  # (735, 898.6)pt: under the bar
+    res = ctl.execute(under)
+    assert res.dispatched is True and res.error is None  # not blocked: the bar stepped aside
+    assert calls[0] == [(735.0, pytest.approx(898.64))]
+    restored = calls[-1]
+    assert restored[0] == "restored" and restored[1] == 0 and restored[2] > 0  # restored only after posting
+    calls.clear()
+    drag = ActionStep(action_type=ActionType.DRAG, x=0.2, y=0.2, end_x=0.5, end_y=0.94)
+    assert ctl.execute(drag).dispatched is True
+    assert len(calls[0]) == 2 and calls[-1][0] == "restored"  # drag end point counts too
+    calls.clear()
+    ctl.dry_run = True
+    assert ctl.execute(under).dry_run is True and calls == []  # dry-run never touches the UI
+
+    def broken(_pts: Any) -> None:
+        raise TimeoutError("main thread busy")
+
+    ctl.dry_run = False
+    ctl.dodge = broken
+    n = len(q.posted)
+    res = ctl.execute(under)
+    assert res.dispatched is False and res.error == "blocked: target under the console bar"
+    assert len(q.posted) == n  # never clicks into our own UI
+
+
+def test_pick_ui_mode() -> None:
+    from skydive.mac.console import pick_ui_mode
+
+    other = DisplayInfo(2, -322.0, -858.0, 2048.0, 858.0, 4096, 1716, 2.0, False)
+    assert pick_ui_mode("auto", [TARGET, other], TARGET)[0] == "split"  # unchanged default with 2 displays
+    assert pick_ui_mode("auto", [TARGET], TARGET)[0] == "overlay"
+    assert pick_ui_mode(None, [TARGET], TARGET, console_display=0)[0] == "split"
+    assert pick_ui_mode("overlay", [TARGET, other], TARGET)[0] == "overlay"
+    assert pick_ui_mode("split", [TARGET], TARGET)[0] == "split"
+    args = build_mac_parser().parse_args(["--console", "--ui", "overlay"])
+    assert args.ui == "overlay" and build_mac_parser().parse_args(["--console"]).ui == "auto"
+
+
+def test_overlay_focus_hand_back() -> None:
+    from skydive.mac.console_overlay import OverlayFocus
+
+    st = {"active": False, "key": True, "drops": 0, "activations": 0}
+
+    def drop() -> None:
+        st["drops"] += 1
+        st["key"] = False
+
+    def activate() -> bool:
+        st["activations"] += 1
+        st["active"] = False
+        return True
+
+    f = OverlayFocus(app_active=lambda: st["active"], panel_key=lambda: st["key"], drop_panel_key=drop, activate_target=activate)
+    # non-activating panel is key while the app is inactive: still "console has focus"
+    assert f.console_has_focus() is True
+    assert f.hand_back() is True and st == {"active": False, "key": False, "drops": 1, "activations": 0}
+    st.update(active=True, key=True)  # e.g. at launch the console activated itself
+    assert f.hand_back() is True and st["drops"] == 2 and st["activations"] == 1
+    f.activate_target = lambda: False  # the agent's app could not be activated
+    st.update(active=True, key=False)
+    assert f.hand_back() is False
+
+
+def test_overlay_typing_waits_for_panel_focus_hand_back(tmp_path: Path) -> None:
+    """After Send the non-activating bar can still be key: the model's typing must first hand
+    focus back (and is dispatched), never be typed into our own input box."""
+    from skydive.mac.console_overlay import OverlayFocus
+
+    be = StubBackend(action=ActionStep(action_type=ActionType.CLICK_AND_TYPE, x=0.5, y=0.3, params={"text": "你好"}))
+    core, q, events = _core(tmp_path, be, max_ticks=2)
+    st = {"key": True}
+    f = OverlayFocus(app_active=lambda: False, panel_key=lambda: st["key"], drop_panel_key=lambda: st.update(key=False), activate_target=lambda: True)
+    core.controller.console_active = f.console_has_focus
+    core.controller.reclaim_focus = f.hand_back
+    core.start()
+    _wait(lambda: core.state == "idle")
+    core.set_dry_run(False)
+    core.new_task("type hello")
+    _wait(_ended(events))
+    assert st["key"] is False
+    assert be.verify_pending == [False, False]
+    assert all(r["dispatched"] for r in be.reports)
+    assert any(ev[0] == "key" for ev in q.posted)
+    core.quit()
+    core.join(5)
