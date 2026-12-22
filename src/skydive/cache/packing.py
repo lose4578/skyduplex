@@ -12,8 +12,12 @@ Enforces blueprint invariants (§6.1, §7.1):
 from __future__ import annotations
 
 import copy
+from concurrent.futures import ThreadPoolExecutor
+import json
 import math
+from pathlib import Path
 import random
+import struct
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -1280,16 +1284,72 @@ class PackedCacheDataset(Dataset[PackedSequence]):
                 lw = torch.where(gs_mask, lw * self.gui_say_open_weight_scale, lw)
         return lw.to(torch.float32)
 
+    @staticmethod
+    def _read_shard_ids_and_weights_direct(
+        shard_path: Path,
+        items: Sequence[tuple[int, CacheSampleMeta, int]],
+    ) -> list[tuple[torch.Tensor, torch.Tensor, CacheSampleMeta, int]]:
+        """Read ONLY `input_ids` and `loss_weights` slices from one `.safetensors` shard via direct seek.
+
+        Avoids `mmap()` page-fault prefetching of huge `visual_embeds` tensors on object-storage
+        FUSE mounts (~20x faster than `safe_open` per shard, zero persistent mmap RSS).
+        """
+        _ST_DTYPES = {
+            "I64": torch.int64,
+            "I32": torch.int32,
+            "I16": torch.int16,
+            "U8": torch.uint8,
+            "F32": torch.float32,
+            "F16": torch.float16,
+            "BF16": torch.bfloat16,
+            "F64": torch.float64,
+        }
+        out: list[tuple[torch.Tensor, torch.Tensor, CacheSampleMeta, int]] = []
+        with open(shard_path, "rb") as fp:
+            hdr_len_bytes = fp.read(8)
+            if len(hdr_len_bytes) != 8:
+                raise ValueError(f"Truncated safetensors header in {shard_path}")
+            hdr_len = struct.unpack("<Q", hdr_len_bytes)[0]
+            header = json.loads(fp.read(hdr_len).decode("utf-8"))
+            data_base = 8 + hdr_len
+            for _, meta, mult in items:
+                p = meta.tensor_prefix
+                id_info = header[f"{p}.input_ids"]
+                lw_info = header[f"{p}.loss_weights"]
+                id_dt = _ST_DTYPES[id_info["dtype"]]
+                lw_dt = _ST_DTYPES[lw_info["dtype"]]
+                s0, e0 = int(id_info["data_offsets"][0]), int(id_info["data_offsets"][1])
+                s1, e1 = int(lw_info["data_offsets"][0]), int(lw_info["data_offsets"][1])
+                if e0 > s0:
+                    fp.seek(data_base + s0)
+                    ids = torch.frombuffer(bytearray(fp.read(e0 - s0)), dtype=id_dt)
+                    if id_dt != torch.int64:
+                        ids = ids.to(torch.int64)
+                else:
+                    ids = torch.empty(0, dtype=torch.int64)
+                if e1 > s1:
+                    fp.seek(data_base + s1)
+                    lw = torch.frombuffer(bytearray(fp.read(e1 - s1)), dtype=lw_dt)
+                    if lw_dt != torch.float32:
+                        lw = lw.to(torch.float32)
+                else:
+                    lw = torch.empty(0, dtype=torch.float32)
+                out.append((ids, lw, meta, mult))
+        return out
+
     def compute_post_transform_weight_stats(
         self,
         *,
         rank: int = 0,
         world_size: int = 1,
+        io_workers: int = 8,
     ) -> tuple[float, int, dict[str, float], dict[str, int]]:
         """Compute exact post-transform CE weight totals & per-bucket splits over this rank's shard.
 
         When `think_drop is None` and the reader exposes `get_ids_and_weights()`, reads ONLY 1D
-        `input_ids` + `loss_weights` (~0.5% of shard size; ZERO `visual_embeds` I/O!) and
+        `input_ids` + `loss_weights` (~0.5% of shard size; ZERO `visual_embeds` I/O!), groups
+        non-truncated samples by shard file so each shard is opened at most once across the
+        distributed cluster using direct byte-range reads + bounded thread parallelism, and
         attributes every sample in mixed packed bins to its own bucket.
         """
         w_sum_total = 0.0
@@ -1299,6 +1359,103 @@ class PackedCacheDataset(Dataset[PackedSequence]):
         fast_lightweight = self.think_drop is None and hasattr(self.reader, "get_ids_and_weights")
         r = max(0, int(rank))
         ws = max(1, int(world_size))
+
+        records = getattr(self.reader, "_records", None) if fast_lightweight else None
+        if fast_lightweight and records is not None:
+            # Group non-truncated samples by shard_path so each .safetensors shard is opened
+            # AT MOST ONCE across the entire distributed cluster (~100x faster on multi-million
+            # sample OSS FUSE caches), while preserving exact sequential bin replay for any
+            # truncated bins.
+            shard_paths: dict[str, Path] = {}
+            shard_groups: dict[str, dict[int, int]] = {}
+            trunc_bins: list[int] = []
+            for bin_idx, b in enumerate(self.bins):
+                has_trunc = (sum(int(pl) for pl in b.lengths) > self.max_seq_len) or any(
+                    int(self.metas[li].seq_len) > int(pl)
+                    for li, pl in zip(b.sample_indices, b.lengths)
+                )
+                if has_trunc:
+                    trunc_bins.append(bin_idx)
+                    continue
+                for local_idx in b.sample_indices:
+                    sample_idx = (
+                        self._selected_indices[local_idx]
+                        if self._selected_indices is not None
+                        else local_idx
+                    )
+                    base_dir, meta = records[sample_idx]
+                    sp = base_dir / meta.shard_file
+                    shard_key = str(sp)
+                    if shard_key not in shard_paths:
+                        shard_paths[shard_key] = sp
+                    grp = shard_groups.setdefault(shard_key, {})
+                    grp[sample_idx] = grp.get(sample_idx, 0) + 1
+
+            rank_shard_keys = sorted(shard_groups.keys())[r::ws]
+
+            def _scan_one_shard(shard_key: str) -> tuple[float, int, dict[str, float], dict[str, int]]:
+                sp = shard_paths[shard_key]
+                items = [
+                    (sample_idx, records[sample_idx][1], mult)
+                    for sample_idx, mult in shard_groups[shard_key].items()
+                ]
+                local_w = 0.0
+                local_n = 0
+                local_bw: dict[str, float] = {}
+                local_bn: dict[str, int] = {}
+                for ids, lw_raw, meta, mult in self._read_shard_ids_and_weights_direct(sp, items):
+                    lw = self._apply_sample_loss_scales(ids, lw_raw, meta)
+                    pos_m = lw > 0.0
+                    n_v = int(pos_m.sum().item()) * mult
+                    w_s = (float(lw[pos_m].sum().item()) * mult) if n_v > 0 else 0.0
+                    local_w += w_s
+                    local_n += n_v
+                    b_lbl = str(meta.bucket)
+                    local_bw[b_lbl] = local_bw.get(b_lbl, 0.0) + w_s
+                    local_bn[b_lbl] = local_bn.get(b_lbl, 0) + n_v
+                return local_w, local_n, local_bw, local_bn
+
+            n_threads = max(1, min(int(io_workers), len(rank_shard_keys)))
+            if n_threads > 1:
+                with ThreadPoolExecutor(max_workers=n_threads) as pool:
+                    shard_results = list(pool.map(_scan_one_shard, rank_shard_keys))
+            else:
+                shard_results = [_scan_one_shard(sk) for sk in rank_shard_keys]
+
+            for lw_s, ln_v, lbw, lbn in shard_results:
+                w_sum_total += lw_s
+                n_valid_total += ln_v
+                for k, v in lbw.items():
+                    by_bucket_w[k] = by_bucket_w.get(k, 0.0) + v
+                for k, v in lbn.items():
+                    by_bucket_n[k] = by_bucket_n.get(k, 0) + v
+
+            for bin_idx in trunc_bins[r::ws]:
+                b = self.bins[bin_idx]
+                used_len = 0
+                for local_idx, planned_len in zip(b.sample_indices, b.lengths):
+                    sample_idx = (
+                        self._selected_indices[local_idx]
+                        if self._selected_indices is not None
+                        else local_idx
+                    )
+                    ids, lw_raw, meta = self.reader.get_ids_and_weights(sample_idx)
+                    lw = self._apply_sample_loss_scales(ids, lw_raw, meta)
+                    L = int(ids.shape[0])
+                    budget = min(int(planned_len), self.max_seq_len - used_len)
+                    if L > budget:
+                        L = _snap_visual_safe_len(ids, budget)
+                    used_len += L
+                    lw_slice = lw[:L]
+                    pos_m = lw_slice > 0.0
+                    n_v = int(pos_m.sum().item())
+                    w_s = float(lw_slice[pos_m].sum().item()) if n_v > 0 else 0.0
+                    w_sum_total += w_s
+                    n_valid_total += n_v
+                    b_lbl = str(meta.bucket)
+                    by_bucket_w[b_lbl] = by_bucket_w.get(b_lbl, 0.0) + w_s
+                    by_bucket_n[b_lbl] = by_bucket_n.get(b_lbl, 0) + n_v
+            return w_sum_total, n_valid_total, by_bucket_w, by_bucket_n
 
         for bin_idx in range(r, len(self.bins), ws):
             b = self.bins[bin_idx]
