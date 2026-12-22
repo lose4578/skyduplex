@@ -1782,21 +1782,26 @@ def run_packed_isolation_self_check(
                 position_hook=hooks.position_hook,
                 skip_loss=True,
             )
+            la = (out_a.logits if hasattr(out_a, "logits") else out_a["logits"])[:, L1:, :].float().cpu()
+            del out_a
+
             out_b, _ = forward_with_offline_visual_hooks(
                 model,
                 _make_batch(torch.cat([s1_b, s2], dim=1), pos_pack, cu_pack, seq_idx_pack, max(L1, L2)),
                 position_hook=hooks.position_hook,
                 skip_loss=True,
             )
+            lb = (out_b.logits if hasattr(out_b, "logits") else out_b["logits"])[:, L1:, :].float().cpu()
+            del out_b
+
             out_solo, _ = forward_with_offline_visual_hooks(
                 model,
                 _make_batch(s2, pos_solo, torch.tensor([0, L2], dtype=torch.int32), torch.zeros((1, L2), dtype=torch.int32), L2),
                 position_hook=hooks.position_hook,
                 skip_loss=True,
             )
-        la = (out_a.logits if hasattr(out_a, "logits") else out_a["logits"])[:, L1:, :].float()
-        lb = (out_b.logits if hasattr(out_b, "logits") else out_b["logits"])[:, L1:, :].float()
-        ls = (out_solo.logits if hasattr(out_solo, "logits") else out_solo["logits"]).float()
+            ls = (out_solo.logits if hasattr(out_solo, "logits") else out_solo["logits"]).float().cpu()
+            del out_solo
 
         perturb_diff = float((la - lb).abs().max().item())
         solo_diff = float((la - ls).abs().max().item())
@@ -1806,10 +1811,16 @@ def run_packed_isolation_self_check(
         log_pa = F.log_softmax(la, dim=-1)
         ps = F.softmax(ls, dim=-1)
         solo_kl = float(F.kl_div(log_pa, ps, reduction="batchmean").item() / max(1, L2))
+        del la, lb, ls, log_pa, ps
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
 
         s2_bwd_s1_grad_max: float | None = None
         if check_s2_backward_zero_grad:
             # P1-09: Verify CE-only backward on S2 tokens leaks ZERO gradient into S1 inputs!
+            # Enable train() mode so gradient_checkpointing stays active during the S1+S2 backward pass
+            # (prevents ~55 GB un-checkpointed MoE activation OOM on 35B FSDP2 when L2=2304 > 2048).
+            model.train()
             inp_cat = torch.cat([s1_a, s2], dim=1).to(dev)
             b_bwd = _make_batch(inp_cat, pos_pack, cu_pack, seq_idx_pack, max(L1, L2))
             lw_s2 = torch.zeros((1, L1 + L2), dtype=torch.float32, device=dev)
@@ -1823,6 +1834,7 @@ def run_packed_isolation_self_check(
                 return out
 
             h_bwd = embed_tokens.register_forward_hook(_emb_grad_hook)
+            loss_bwd: Any = None
             try:
                 _, loss_bwd = forward_with_offline_visual_hooks(
                     model, b_bwd, position_hook=hooks.position_hook, skip_loss=False
@@ -1835,10 +1847,12 @@ def run_packed_isolation_self_check(
                     s2_bwd_s1_grad_max = float(s1_grad_box[-1].item())
             finally:
                 h_bwd.remove()
+                del loss_bwd, b_bwd, lw_s2, inp_cat
                 model.zero_grad(set_to_none=True)
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
     finally:
-        if was_training:
-            model.train()
+        model.train(was_training)
 
     tm_cfg = getattr(text_model, "config", None)
     is_sparse_moe = int(getattr(tm_cfg, "num_experts", 0) or 0) > 1
