@@ -36,6 +36,7 @@ def test_target_pixels_changed():
 
 class _Guard:
     tau_target_changed = 0.06
+    next_ack_id = 7
 
 
 class _Inner:
@@ -43,10 +44,21 @@ class _Inner:
         self.guard = _Guard()
         self._session = SimpleNamespace(_runner=SimpleNamespace(guard=self.guard))
         self.seen = []
+        self.calls = []
 
     def verify_action(self, action, seq, pre, fresh, ts, *, user_input_pending=False):
         self.seen.append(self.guard.tau_target_changed)
+        self.calls.append(("verify", seq, user_input_pending))
         return "ok"
+
+    def report_action_result(self, seq, ts, dispatched, error=None):
+        self.calls.append(("report", seq, dispatched))
+
+    def step_frame(self, image, ts, *, force_keyframe=False, on_token=None):
+        self.calls.append(("step", ts))
+
+    def connect(self, goal, mode="gui", screen_info=None, reasoning_effort=None):
+        self.calls.append(("connect", goal))
 
 
 def test_task_scoped_backend_target_guard_modes():
@@ -79,3 +91,41 @@ def test_target_guard_setting_defaults_off():
     f = FIELD_BY_KEY["target_guard"]
     assert f.section == "safety" and f.hot
     assert defaults()["target_guard"] == "off"
+
+
+def test_deferred_guard_clicks_first_then_acks_in_order():
+    f = _frame()
+    inner = _Inner()
+    b = TaskScopedBackend(inner)  # default "off"
+    res = b.verify_action(CLICK, 1, f, f, 1.0)
+    assert res.dispatched and res.status == "dispatched" and res.ack_id == 7
+    assert inner.calls == []  # no encode before the click
+    b.report_action_result(1, 1.0, dispatched=True)
+    assert inner.calls == [("verify", 1, False), ("report", 1, True)]  # ack first, same order as before
+    assert inner.seen == [float("inf")] and inner.guard.tau_target_changed == 0.06
+    b.step_frame(f, 2.0)
+    assert inner.calls[-1] == ("step", 2.0)  # nothing pending any more
+
+
+def test_deferred_guard_flushes_before_next_frame_and_drops_on_new_session():
+    f = _frame()
+    inner = _Inner()
+    b = TaskScopedBackend(inner)
+    b.verify_action(CLICK, 1, f, f, 1.0)
+    b.step_frame(f, 2.0)  # e.g. dispatch raised before report_action_result
+    assert inner.calls == [("verify", 1, False), ("step", 2.0)]
+    b.verify_action(CLICK, 2, f, f, 3.0)
+    b.connect("new task")
+    assert inner.calls[-1] == ("connect", "new task") and ("verify", 2, False) not in inner.calls
+
+
+def test_user_input_pending_and_real_pixel_change_stay_synchronous():
+    f = _frame()
+    near = _patched(f, (180, 170, 200, 190))
+    inner = _Inner()
+    b = TaskScopedBackend(inner)
+    b.verify_action(CLICK, 1, f, f, 1.0, user_input_pending=True)
+    assert inner.calls == [("verify", 1, True)]
+    b.target_guard = "pixel"
+    b.verify_action(CLICK, 2, f, near, 2.0)
+    assert inner.calls[-1] == ("verify", 2, False) and inner.seen[-1] == 0.06
