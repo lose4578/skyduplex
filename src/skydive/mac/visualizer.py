@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, List, Optional, Se
 
 import numpy as np
 
+from skydive.mac.fonts import ui_font as _ui_font
 from skydive.mac.recorder import classify_outcome, describe_action
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -446,9 +447,7 @@ def _appkit_classes() -> Dict[str, Any]:
         path.fill()
 
     def font(size: float, bold: bool = False) -> Any:
-        weight = AppKit.NSFontWeightSemibold if bold else AppKit.NSFontWeightRegular
-        f = AppKit.NSFont.monospacedSystemFontOfSize_weight_(size, weight)
-        return f or AppKit.NSFont.systemFontOfSize_(size)
+        return _ui_font(size, "semibold" if bold else "regular", mono=True, AppKit=AppKit)
 
     para = AppKit.NSMutableParagraphStyle.alloc().init()
     para.setLineBreakMode_(AppKit.NSLineBreakByTruncatingTail)
@@ -528,7 +527,7 @@ def _appkit_classes() -> Dict[str, Any]:
                 ctrl._log(f"[viz] HUD draw error: {exc!r}")
 
     def ui_font(size: float, weight: Any = None) -> Any:
-        return AppKit.NSFont.systemFontOfSize_weight_(size, AppKit.NSFontWeightMedium if weight is None else weight)
+        return _ui_font(size, "medium" if weight is None else weight, AppKit=AppKit)
 
     def shadowed(fn: Callable[[], None], blur: float = 10.0, alpha: float = 0.45) -> None:
         AppKit.NSGraphicsContext.saveGraphicsState()
@@ -965,7 +964,7 @@ class OverlayController:
         k["rgba"]("blocked", 0.95).setStroke()
         arc.stroke()
         s = AppKit.NSAttributedString.alloc().initWithString_attributes_(secs, {
-            AppKit.NSFontAttributeName: AppKit.NSFont.monospacedDigitSystemFontOfSize_weight_(20.0, AppKit.NSFontWeightBold),
+            AppKit.NSFontAttributeName: _ui_font(20.0, "bold", AppKit=AppKit),
             AppKit.NSForegroundColorAttributeName: AppKit.NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.98),
         })
         sz = s.size()

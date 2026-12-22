@@ -20,6 +20,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from skydive.mac.fonts import ui_font
 from skydive.mac.i18n import tr
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -455,11 +456,7 @@ def _classes() -> Dict[str, Any]:
         return AppKit.NSColor.colorWithWhite_alpha_(1.0, a)
 
     def sf(size: float, weight: str = "regular", mono: bool = False) -> Any:
-        wt = {"regular": AppKit.NSFontWeightRegular, "medium": AppKit.NSFontWeightMedium,
-              "semibold": AppKit.NSFontWeightSemibold, "bold": AppKit.NSFontWeightBold}[weight]
-        if mono:
-            return AppKit.NSFont.monospacedSystemFontOfSize_weight_(size, wt)
-        return AppKit.NSFont.systemFontOfSize_weight_(size, wt)
+        return ui_font(size, weight, mono=mono, AppKit=AppKit)
 
     def attr(text: str, font: Any, color: Any, *, wrap: bool = True, align: int = 0, line: float = 0.0) -> Any:
         text = tr(text)  # UI strings are English in code; rendered in the --lang language

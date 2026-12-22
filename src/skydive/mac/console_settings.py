@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from skydive.mac.console_config import FIELD_BY_KEY, FIELDS, Field, coerce, normalise, restart_needed
+from skydive.mac.fonts import ui_font
 from skydive.mac.i18n import get_lang, tr
 
 Values = Dict[str, Any]
@@ -430,7 +431,7 @@ class SettingsWindow:
         t.setFrame_(frame)
         w = {"regular": AppKit.NSFontWeightRegular, "medium": AppKit.NSFontWeightMedium, "semibold": AppKit.NSFontWeightSemibold,
              "bold": AppKit.NSFontWeightBold}[weight]
-        t.setFont_(AppKit.NSFont.systemFontOfSize_weight_(size, w))
+        t.setFont_(ui_font(size, w, AppKit=AppKit))
         t.setTextColor_(self._color(color))
         t.setAlignment_(align)
         if wrap:
@@ -451,7 +452,7 @@ class SettingsWindow:
         b.setBezelStyle_(AppKit.NSBezelStyleRounded)
         if small:
             b.setControlSize_(AppKit.NSControlSizeSmall)
-            b.setFont_(AppKit.NSFont.systemFontOfSize_(11.0))
+        b.setFont_(ui_font(11.0 if small else 13.0, AppKit=AppKit))
         b.sizeToFit()
         if frame is not None:
             b.setFrame_(frame)
@@ -643,7 +644,7 @@ class SettingsWindow:
             summary.setContentTintColor_(self._color("systemGreenColor" if ok else "systemRedColor"))
         summary.setAttributedTitle_(AppKit.NSAttributedString.alloc().initWithString_attributes_(
             " " + tr(summary_text(self._health_items)),
-            {AppKit.NSFontAttributeName: AppKit.NSFont.systemFontOfSize_weight_(11.0, AppKit.NSFontWeightMedium),
+            {AppKit.NSFontAttributeName: ui_font(11.0, "medium", AppKit=AppKit),
              AppKit.NSForegroundColorAttributeName: self._color("labelColor" if ok else "systemRedColor")}))
         summary.setToolTip_(tr("Show the environment check") if ok else tr("Go to the first item that needs attention"))
         summary.sizeToFit()
@@ -760,6 +761,7 @@ class SettingsWindow:
                 ctl.setSelectedSegment_(self._choice_vals[f.key].index(val))
             except ValueError:
                 ctl.setSelectedSegment_(0)
+            ctl.setFont_(ui_font(13.0, AppKit=AppKit))
             ctl.sizeToFit()
             desc = CHOICE_NOTES.get((f.key, val), desc)
         elif f.kind == "display":
@@ -774,6 +776,7 @@ class SettingsWindow:
                 ctl.selectItemAtIndex_(0)
             ctl.setTarget_(self.target)
             ctl.setAction_("popup:")
+            ctl.setFont_(ui_font(13.0, AppKit=AppKit))
             ctl.sizeToFit()
             ctl.setFrameSize_((min(210.0, max(150.0, float(ctl.frame().size.width))), 26.0))
         elif f.kind == "bool":
@@ -786,6 +789,7 @@ class SettingsWindow:
             lo, hi, step = INT_RANGES.get(f.key, (0, 100000, 1))
             box = self.c["Flipped"].alloc().initWithFrame_(((0.0, 0.0), (84.0, 24.0)))
             tf = AppKit.NSTextField.alloc().initWithFrame_(((0.0, 1.0), (60.0, 22.0)))
+            tf.setFont_(ui_font(13.0, AppKit=AppKit))
             tf.setStringValue_(str(val if val is not None else ""))
             tf.setAlignment_(AppKit.NSTextAlignmentRight)
             tf.setBezelStyle_(AppKit.NSTextFieldRoundedBezel)
@@ -809,6 +813,7 @@ class SettingsWindow:
             return self._place(card, y, cw, f, box, desc, restart)
         else:  # text
             ctl = AppKit.NSTextField.alloc().initWithFrame_(((0.0, 0.0), (220.0 if f.key == "llama_url" else 170.0, 22.0)))
+            ctl.setFont_(ui_font(13.0, AppKit=AppKit))
             ctl.setStringValue_("" if val is None else str(val))
             ctl.setPlaceholderString_(PLACEHOLDERS.get(f.key) or tr(f.help))
             ctl.setBezelStyle_(AppKit.NSTextFieldRoundedBezel)
@@ -884,7 +889,7 @@ class SettingsWindow:
             r = AppKit.NSButton.radioButtonWithTitle_target_action_(tr(title), self.target, "radio:")
             r.setTag_(idx * 10 + i)
             r.setState_(AppKit.NSControlStateValueOn if value == cur else AppKit.NSControlStateValueOff)
-            r.setFont_(AppKit.NSFont.systemFontOfSize_weight_(13.0, AppKit.NSFontWeightRegular))
+            r.setFont_(ui_font(13.0, AppKit=AppKit))
             r.sizeToFit()
             rw = float(r.frame().size.width)
             r.setFrameOrigin_((PAD, y + 11.0))
