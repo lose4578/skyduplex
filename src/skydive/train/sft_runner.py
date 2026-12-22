@@ -466,7 +466,16 @@ def apply_fsdp2_sharding(
         return model
     from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
-    freeze_zero_grad_qsa_indexer(model)
+    frozen_qsa = freeze_zero_grad_qsa_indexer(model)
+    if frozen_qsa and (not dist.is_available() or not dist.is_initialized() or dist.get_rank() == 0):
+        frozen_elems = sum(
+            int(p.numel()) for n, p in model.named_parameters() if n in set(frozen_qsa)
+        )
+        logger.info(
+            "P1-07/F-P1-5 froze %d zero-grad QSA indexer params (%d elems) before FSDP2 sharding",
+            len(frozen_qsa),
+            frozen_elems,
+        )
 
     if cfg.fsdp2_fp32_master_weights:
         for p in model.parameters():
@@ -511,17 +520,19 @@ class WeightMovementTracker:
     def __init__(self, model: nn.Module, *, max_sample_elems: int = 200_000) -> None:
         self._snapshots: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         self._param_refs: dict[str, nn.Parameter] = {}
+        self._a_log_items: list[tuple[torch.Tensor, torch.Tensor, nn.Parameter]] = []
         raw = model.module if hasattr(model, "module") else model
 
         picked: dict[str, tuple[str, nn.Parameter]] = {}
+        a_log_params: list[tuple[str, nn.Parameter]] = []
         for name, p in raw.named_parameters():
             if not p.requires_grad or not p.is_floating_point():
                 continue
             lname = name.lower()
             if "norm" not in picked and ("input_layernorm.weight" in lname or lname.endswith(".norm.weight")):
                 picked["norm"] = (name, p)
-            elif "a_log" not in picked and "a_log" in lname:
-                picked["a_log"] = (name, p)
+            elif "a_log" in lname:
+                a_log_params.append((name, p))
             elif "large_linear" not in picked and p.ndim == 2 and p.numel() >= 4096 and any(
                 k in lname for k in ("q_proj", "down_proj", "in_proj_qkv", "fc", "linear", "lm_head")
             ):
@@ -545,8 +556,39 @@ class WeightMovementTracker:
             self._snapshots[role] = (idx, snap)
             self._param_refs[role] = p
 
+        # Track ALL a_log layers combined so 16-GPU FSDP2 rank-0 shards (e.g. 2 elems/layer)
+        # never false-fail when layer 0's local 2 heads happen to be saturated instant-decay (>4.0).
+        for _, p in a_log_params:
+            flat = _local_tensor(p.detach()).reshape(-1)
+            n = int(flat.numel())
+            if n == 0:
+                continue
+            idx = torch.arange(0, n, dtype=torch.long)
+            snap = flat.cpu().clone()
+            self._a_log_items.append((idx, snap, p))
+
     def compute_report(self, optimizer: torch.optim.Optimizer | None = None) -> dict[str, Any]:
         report: dict[str, Any] = {}
+        if self._a_log_items:
+            tot_elems = 0
+            tot_changed = 0
+            max_delta = 0.0
+            dtypes = {str(p.dtype) for _, _, p in self._a_log_items}
+            for idx, snap, p in self._a_log_items:
+                flat = _local_tensor(p.detach()).reshape(-1)
+                cur = flat.index_select(0, idx.to(flat.device)).cpu()
+                ch = cur != snap
+                tot_elems += int(cur.numel())
+                tot_changed += int(ch.sum().item())
+                if cur.numel() > 0:
+                    max_delta = max(max_delta, float((cur.float() - snap.float()).abs().max().item()))
+            report["a_log"] = {
+                "dtype": next(iter(dtypes)) if len(dtypes) == 1 else sorted(dtypes),
+                "num_tensors": len(self._a_log_items),
+                "num_elems": tot_elems,
+                "changed_frac": round(tot_changed / float(max(1, tot_elems)), 5),
+                "max_abs_delta": round(max_delta, 7),
+            }
         for role, (idx, snap) in self._snapshots.items():
             p = self._param_refs[role]
             flat = _local_tensor(p.detach()).reshape(-1)
