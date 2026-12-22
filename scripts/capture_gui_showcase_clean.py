@@ -346,6 +346,7 @@ def _run_showcase_session(
         f0, f0_png, _ = _snap_and_record(t0_wall, "init")
         last_captured_img: Image.Image = f0
         just_zoomed = False
+        just_said = False
         tv0 = time.perf_counter()
         emb0 = vit.encode_frame(f0, target_size=(width, height))
         if torch.cuda.is_available():
@@ -486,10 +487,15 @@ def _run_showcase_session(
                     elif dec.has_visual_update and tick_built is not None:
                         vis_fed = len(tick_built.visual_coords)
                         mod4_pad = int(tick_built.pad_count)
-                    else:
+                    elif not just_said:
                         runner.ingest_wait_heartbeat(t_tick_start_s)
                         vis_fed = 0
                         mod4_pad = 0
+                    else:
+                        # #74 zero-delay post-<|/say|> boundary: skip redundant wait heartbeat when screen is clean
+                        vis_fed = 0
+                        mod4_pad = 0
+                    just_said = False
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()
                     extend_ms = (time.perf_counter() - te) * 1000.0
@@ -769,6 +775,8 @@ def _run_showcase_session(
                 }
             )
 
+            just_said = (out.mode == "say")
+
             # Allow 1 settled post-pass tick so the model can autonomously emit completion `<|say|>`
             # before advancing to the next chained subtask via LIVE streaming user input (ZERO KV reset!).
             if (
@@ -783,6 +791,7 @@ def _run_showcase_session(
                 post_pass_narrate_pending = False
                 runner.complete_goal(cur_tmpl.goal)
                 just_zoomed = False
+                just_said = False
                 subtask_results.append(
                     {
                         "template_id": cur_tmpl.template_id,
@@ -1039,6 +1048,7 @@ def _run_zoom_foveation_sessions(
             cur_sub_idx = 0
             subtask_tick_count = 0
             tick_i = 0
+            just_said = False
 
             while cur_sub_idx < len(specs) and (time.monotonic() - t0_wall) < max_wall_s:
                 cur_spec = specs[cur_sub_idx]
@@ -1090,8 +1100,9 @@ def _run_zoom_foveation_sessions(
                         elif dec.has_visual_update and tick_built is not None:
                             vis_fed = len(tick_built.visual_coords)
                             mod4_pad = int(tick_built.pad_count)
-                        else:
+                        elif not just_said:
                             runner.ingest_wait_heartbeat(t_tick_start_s)
+                        just_said = False
                         if torch.cuda.is_available():
                             torch.cuda.synchronize()
                         extend_ms = (time.perf_counter() - te) * 1000.0
@@ -1271,10 +1282,12 @@ def _run_zoom_foveation_sessions(
                     }
                 )
 
+                just_said = (out.mode == "say")
                 done_read = cur_spec.category == "z2_tiny_read" and bool(say_hits)
                 if subtask_passed or done_read or subtask_tick_count >= 5:
                     runner.complete_goal(cur_spec.goal)
                     just_zoomed = False
+                    just_said = False
                     subtask_results.append(
                         {
                             "template_id": cur_spec.task_id,
@@ -1513,8 +1526,8 @@ def main() -> None:
     parser.add_argument(
         "--max-uninterrupted-tokens",
         type=int,
-        default=160,
-        help="Max tokens per micro-turn (160 supports full ~100-token <think> + <|act|> in 1 turn).",
+        default=512,
+        help="Max tokens per micro-turn (512 matches RunnerConfig P1-11 default for full <think> + <|say|>/<|act|>).",
     )
     parser.add_argument("--model-family", default=None, choices=["qwen3_5", "qwen4"])
     parser.add_argument("--reasoning-effort", default=None, choices=["off", "low", "high", "xhigh"])
