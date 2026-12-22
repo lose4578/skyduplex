@@ -937,7 +937,8 @@ class SkyDuplexWSServer:
             runner = getattr(sess, "runner", None)
             if runner is not None and hasattr(runner, "config"):
                 model_family = str(getattr(runner.config, "model_family", "qwen3_5"))
-                grid_hw = [int(runner.config.grid_hw[0]), int(runner.config.grid_hw[1])]
+                ghw = runner.config.grid_hw or runner.cursor.grid_hw
+                grid_hw = [int(ghw[0]), int(ghw[1])]
             else:
                 model_family = str(getattr(sess, "model_family", "qwen3_5"))
                 default_hw = req_grid or ((22, 40) if mode == "gui" else (11, 20))

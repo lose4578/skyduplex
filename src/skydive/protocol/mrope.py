@@ -143,9 +143,16 @@ def compute_sparse_mrope_positions(
             s += 1
             i += 1
         else:
-            # Contiguous visual span (all tokens of the same visual block).
+            # Contiguous visual span of a single modality token (`<|video_pad|>` vs `<|image_pad|>`).
+            # - `<|video_pad|>`: streaming canvas patches bounded by session `grid_hw` and advancing
+            #   by `full_advance = max(h_merged, w_merged)` in `full_canvas` mode.
+            # - `<|image_pad|>`: independent static image / Option A zoom crop grid (arbitrary aspect
+            #   ratio!) — validated only for non-negative coords and advancing by `max(max_h, max_w) + 1`,
+            #   matching official HF Qwen3.5/Qwen4 `get_rope_index()` per-image grid advance.
+            span_tok = tok
+            is_image_span = span_tok == image_token_id
             span_start = i
-            while i < seq_len and (ids_list[i] == video_token_id or ids_list[i] == image_token_id):
+            while i < seq_len and ids_list[i] == span_tok:
                 i += 1
             span_len = i - span_start
             s_vis = s
@@ -154,10 +161,16 @@ def compute_sparse_mrope_positions(
             for j in range(span_start, i):
                 h, w = flat_coords[coord_idx]
                 coord_idx += 1
-                if not (0 <= h < h_merged and 0 <= w < w_merged):
-                    raise ValueError(
-                        f"Visual coord ({h}, {w}) out of bounds for grid_hw={grid_hw}"
-                    )
+                if is_image_span:
+                    if h < 0 or w < 0:
+                        raise ValueError(
+                            f"Image visual coord ({h}, {w}) must be non-negative"
+                        )
+                else:
+                    if not (0 <= h < h_merged and 0 <= w < w_merged):
+                        raise ValueError(
+                            f"Visual coord ({h}, {w}) out of bounds for grid_hw={grid_hw}"
+                        )
                 if h > max_h:
                     max_h = h
                 if w > max_w:
@@ -173,7 +186,7 @@ def compute_sparse_mrope_positions(
 
             assert span_len > 0
             if mode == "full_canvas":
-                s = s_vis + full_advance
+                s = s_vis + (max(max_h, max_w) + 1 if is_image_span else full_advance)
             elif mode == "max_emitted":
                 s = s_vis + max(max_h, max_w) + 1
             else:  # decoupled_40_40

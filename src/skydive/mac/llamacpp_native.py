@@ -1013,10 +1013,16 @@ class MtmdStaticPairViT:
         frame: FrameLike,
         preset: ResizePreset = "default",
         target_size: Optional[Tuple[int, int]] = None,
+        pixel_pregate_max_diff: Optional[int] = None,
     ) -> torch.Tensor:
+        eff_pregate = (
+            self.pixel_pregate_max_diff
+            if pixel_pregate_max_diff is None
+            else max(0, int(pixel_pregate_max_diff))
+        )
         rgb = self.prepare_rgb(frame, preset=preset, target_size=target_size)
         if (
-            self.pixel_pregate_max_diff > 0
+            eff_pregate > 0
             and self._last_pregate_rgb is not None
             and self._last_pregate_embeds is not None
             and rgb.shape == self._last_pregate_rgb.shape
@@ -1024,11 +1030,11 @@ class MtmdStaticPairViT:
             max_diff = int(
                 np.max(np.abs(rgb.astype(np.int16) - self._last_pregate_rgb.astype(np.int16)))
             )
-            if max_diff <= self.pixel_pregate_max_diff:
+            if max_diff <= eff_pregate:
                 self.pregate_skips += 1
                 return self._last_pregate_embeds
         emb = torch.from_numpy(self.engine.encode_image(rgb))
-        if self.pixel_pregate_max_diff > 0:
+        if eff_pregate > 0:
             self._last_pregate_rgb = rgb.copy()
             self._last_pregate_embeds = emb
         return emb

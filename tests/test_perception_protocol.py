@@ -1521,9 +1521,14 @@ def test_p0_p1_grid_hw_autosync_ingest_frame_and_verify_and_ack() -> None:
     assert comp_clean is False
     assert tick_clean is not None and tick_clean.tick_type == "wait_heartbeat"
 
-    # Mismatched raw embeds raise ValueError cleanly
-    with pytest.raises(ValueError, match="does not match active session grid_hw"):
-        runner.ingest_frame_embeds(torch.zeros((4, 8, 16)), timestamp_sec=1.0)
+    # Mid-session resolution change seamlessly triggers a keyframe and syncs cursor.grid_hw
+    dec_sw, _, _ = runner.ingest_frame_embeds(torch.zeros((4, 8, 16)), timestamp_sec=1.0)
+    assert dec_sw.is_keyframe is True
+    assert runner.cursor.grid_hw == (4, 8)
+    # Restore original (11, 20) canvas before verifying verify_and_ack below
+    dec_back, _, _ = runner.ingest_frame(img0, timestamp_sec=1.1)
+    assert dec_back.is_keyframe is True
+    assert runner.cursor.grid_hw == (11, 20)
 
     # 3. verify_and_ack: dispatched path vs rejected path (updating last_seen_frame_embeds & is_keyframe)
     step = ActionStep(action_type=ActionType.CLICK, width=640, height=352, x=0.5, y=0.5)
@@ -1742,3 +1747,111 @@ def test_p0_p1_atomic_act_eos_note_reset_and_s4_compaction_format() -> None:
 
 
 
+
+
+def test_arbitrary_aspect_ratio_dynamic_canvas_and_image_mrope() -> None:
+    """Verify independent `<|image_pad|>` M-RoPE, dynamic native aspect ratio, mid-session monitor switch, and dynamic action width/height."""
+    from skydive.perception.resize import smart_resize_128x32
+    from skydive.protocol.ticks import build_static_image_tokens
+    from skydive.protocol.tokens import IMAGE_TOKEN_ID, VIDEO_TOKEN_ID
+    from skydive.runner.stateful_runner import RunnerConfig, StatefulSessionRunner
+
+    # 1. `<|image_pad|>` advances by its own max(H_img, W_img) without failing global grid_hw bounds,
+    #    while `<|video_pad|>` still strictly enforces session grid_hw bounds.
+    img_ids, img_coords = build_static_image_tokens(28, 16)  # portrait 28 > 22
+    res_img = compute_sparse_mrope_positions(img_ids, img_coords, grid_hw=(22, 40), mode="full_canvas")
+    assert res_img.next_cursor == 30
+
+    wide_ids, wide_coords = build_static_image_tokens(14, 48)  # 3:1 wide 48 > 40
+    res_wide = compute_sparse_mrope_positions(wide_ids, wide_coords, grid_hw=(22, 40), mode="full_canvas")
+    assert res_wide.next_cursor == 1 + 48 + 1
+
+    with pytest.raises(ValueError, match="non-negative"):
+        compute_sparse_mrope_positions([IMAGE_TOKEN_ID], [(-1, 0)], grid_hw=(22, 40))
+
+    with pytest.raises(ValueError, match="out of bounds"):
+        compute_sparse_mrope_positions([VIDEO_TOKEN_ID], [(22, 0)], grid_hw=(22, 40))
+    with pytest.raises(ValueError, match="out of bounds"):
+        compute_sparse_mrope_positions([VIDEO_TOKEN_ID], [(0, 40)], grid_hw=(22, 40))
+
+    # 2. RunnerConfig(grid_hw=None) handles Mac 16:10, 4:3, 21:9, 9:16, monitor switch & non-16:9 zooms.
+    tok = DummyQwenTokenizer()
+    pt = bind_protocol_tokens(tok)
+    vit = FrozenStaticPairViT(MockVisualEncoder(hidden_size=16), model_id="mock-vit")
+
+    class _ActEmitterLM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = torch.nn.Embedding(DEFAULT_QWEN_VOCAB_SIZE, 16)
+            self._seq: List[int] = []
+            self._ptr = 0
+
+        def get_input_embeddings(self):
+            return self.embed
+
+        def arm_action(self, text: str) -> None:
+            self._seq = tok.encode(text, add_special_tokens=False)
+            self._ptr = 0
+
+        def forward(self, inputs_embeds, attention_mask, **kwargs):
+            if self._seq:
+                if inputs_embeds.shape[1] > 1:
+                    nxt = self._seq[0]
+                    self._ptr = 1
+                else:
+                    nxt = self._seq[self._ptr] if self._ptr < len(self._seq) else pt.wait_id
+                    self._ptr += 1
+            else:
+                nxt = pt.wait_id
+            logits = torch.full((1, inputs_embeds.shape[1], DEFAULT_QWEN_VOCAB_SIZE), -10.0)
+            logits[:, -1, nxt] = 10.0
+
+            class _O:
+                pass
+
+            o = _O()
+            o.logits = logits
+            o.past_key_values = ("c",)
+            return o
+
+    for raw_w, raw_h in [(1512, 982), (1024, 768), (2560, 1080), (720, 1280)]:
+        exp_w, exp_h = smart_resize_128x32(raw_w, raw_h)
+        exp_grid = (exp_h // 32, exp_w // 32)
+        lm = _ActEmitterLM()
+        r = StatefulSessionRunner(lm, tok, pt, vit=vit, config=RunnerConfig())
+        assert r.config.grid_hw is None
+        img = Image.new("RGB", (raw_w, raw_h), color=(80, 120, 160))
+        r.start_session(initial_frame=img, timestamp_sec=0.0, user_goal="Click center")
+        assert r.gate.grid_hw == exp_grid
+        assert r.cursor.grid_hw == exp_grid
+
+        lm.arm_action("<|act|>click(500,500)<|/act|>")
+        r.ingest_wait_heartbeat(0.5)
+        out = r.decode_micro_turn()
+        assert out.parsed_action is not None
+        assert out.parsed_action.width == exp_w
+        assert out.parsed_action.height == exp_h
+
+    # 3. Mid-session monitor switch (Mac 16:10 -> 16:9 -> 4:3) + arbitrary non-16:9 zoom crops (4:3, 1:2, 3:1).
+    lm_sw = _ActEmitterLM()
+    runner = StatefulSessionRunner(lm_sw, tok, pt, vit=vit, config=RunnerConfig())
+    for idx, (rw, rh) in enumerate([(1512, 982), (1920, 1080), (1024, 768)]):
+        ew, eh = smart_resize_128x32(rw, rh)
+        egrid = (eh // 32, ew // 32)
+        frame = Image.new("RGB", (rw, rh), color=(30 + idx * 50, 90, 140))
+        if idx == 0:
+            runner.start_session(initial_frame=frame, timestamp_sec=0.0, user_goal="Switch screens")
+        else:
+            dec, _, _ = runner.ingest_frame(frame, timestamp_sec=float(idx))
+            assert dec.is_keyframe is True
+        assert runner.gate.grid_hw == egrid
+        assert runner.cursor.grid_hw == egrid
+
+        for hz, wz in [(24, 32), (36, 16), (14, 48)]:
+            ztick = runner.ingest_zoom_observation(
+                zoom_embeds=torch.zeros((hz, wz, 16)),
+                bbox=(0.1, 0.1, 0.5, 0.5),
+                timestamp_sec=float(idx) + 0.25,
+            )
+            assert len(ztick.visual_coords) == hz * wz
+            assert runner.cursor.grid_hw == egrid

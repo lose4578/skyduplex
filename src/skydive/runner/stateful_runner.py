@@ -49,6 +49,7 @@ from skydive.protocol.ticks import (
 )
 from skydive.protocol.tokens import (
     IMAGE_TOKEN_ID,
+    SAY_START,
     VIDEO_TOKEN_ID,
     ProtocolTokens,
 )
@@ -70,7 +71,7 @@ class RunnerConfig:
 
     mode: InferenceMode = "gui"
     system_prompt: str = GUI_SYSTEM_PROMPT
-    grid_hw: Tuple[int, int] = (22, 40)
+    grid_hw: Optional[Tuple[int, int]] = None  # None = dynamic native aspect ratio via smart_resize_128x32
     auto_sync_grid_hw: bool = True
     mrope_mode: MRoPEMode = "full_canvas"
     soft_budget_min: int = 12
@@ -85,6 +86,7 @@ class RunnerConfig:
     model_family: ModelFamily = "qwen3_5"
     reasoning_effort: Optional[ReasoningEffort] = None
     temperature: float = 0.0  # greedy default for deterministic evals
+    pixel_pregate_max_diff: int = 0  # opt-in conservative static-frame ViT skip (0=off; 2=live inference)
 
     def __post_init__(self) -> None:
         if self.mode not in ("gui", "video"):
@@ -97,7 +99,8 @@ class RunnerConfig:
             self.reasoning_effort,
             self.model_family,
         )
-        self.grid_hw = (int(self.grid_hw[0]), int(self.grid_hw[1]))
+        if self.grid_hw is not None:
+            self.grid_hw = (int(self.grid_hw[0]), int(self.grid_hw[1]))
 
     @classmethod
     def for_mode(
@@ -402,7 +405,7 @@ class StatefulSessionRunner:
         self.dtype = first_param.dtype if first_param is not None else torch.float32
 
         self.gate = DualKeyBeliefGate(self.config.gate_config)
-        self.cursor = MRoPECursor(grid_hw=self.config.grid_hw, mode=self.config.mrope_mode)
+        self.cursor = MRoPECursor(grid_hw=self.config.grid_hw or (22, 40), mode=self.config.mrope_mode)
         self.guard = FreshFrameGuard(
             tau_target_changed=self.config.tau_target_changed,
             max_ledger_entries=self.config.compaction_config.max_ledger_entries,
@@ -515,7 +518,7 @@ class StatefulSessionRunner:
             )
             target_size = (
                 None
-                if self.config.auto_sync_grid_hw
+                if (self.config.grid_hw is None or self.config.auto_sync_grid_hw)
                 else (self.config.grid_hw[1] * 32, self.config.grid_hw[0] * 32)
             )
             initial_frame_embeds = self.vit.encode_frame(
@@ -530,7 +533,9 @@ class StatefulSessionRunner:
                     f"Expected initial_frame_embeds [H, W, D], got shape {tuple(initial_frame_embeds.shape)}"
                 )
             frame_hw = (int(initial_frame_embeds.shape[0]), int(initial_frame_embeds.shape[1]))
-            if self.config.auto_sync_grid_hw:
+            if self.config.grid_hw is None:
+                self.cursor.grid_hw = frame_hw
+            elif self.config.auto_sync_grid_hw:
                 self.config.grid_hw = frame_hw
                 self.cursor.grid_hw = frame_hw
 
@@ -595,10 +600,12 @@ class StatefulSessionRunner:
             dialogue_lines=self.dialogue_history,
         )
         # Reset M-RoPE cursor & belief_ref synchronously and single-step Prefill the rebuilt prefix.
+        self.cursor.grid_hw = (int(latest_frame_embeds.shape[0]), int(latest_frame_embeds.shape[1]))
         self.cursor.cursor = prefix.next_cursor
         self.cursor.seq_pos = prefix.next_seq_pos
         self.gate.reset(belief_ref=latest_frame_embeds)
         self.last_seen_frame_embeds = latest_frame_embeds.detach().clone()
+        self.active_zoom_bbox = None
         self.has_active_keyframe = True
         self.stale_keyframes = 0
 
@@ -665,12 +672,9 @@ class StatefulSessionRunner:
             timestamp_sec=float(timestamp_sec),
         )
         flat_embeds = zoom_embeds.reshape(h_z * w_z, d_z).detach()
-        orig_grid_hw = self.cursor.grid_hw
-        try:
-            self.cursor.grid_hw = (max(orig_grid_hw[0], h_z), max(orig_grid_hw[1], w_z))
-            self.ingest_tick(tick, visual_embeds=flat_embeds)
-        finally:
-            self.cursor.grid_hw = orig_grid_hw
+        # `<|image_pad|>` spans use their own independent local grid advance in mrope.py,
+        # so arbitrary non-16:9 zoom crops never collide with the global streaming canvas `grid_hw`.
+        self.ingest_tick(tick, visual_embeds=flat_embeds)
         return tick
 
     def resolve_action_to_global(self, step: ActionStep, *, clear_zoom: bool = True) -> ActionStep:
@@ -735,14 +739,6 @@ class StatefulSessionRunner:
         if frame_embeds.ndim != 3:
             raise ValueError(f"Expected frame_embeds [H, W, D], got shape {tuple(frame_embeds.shape)}")
         frame_hw = (int(frame_embeds.shape[0]), int(frame_embeds.shape[1]))
-        if self.config.auto_sync_grid_hw and not self.has_active_keyframe:
-            self.config.grid_hw = frame_hw
-            self.cursor.grid_hw = frame_hw
-        elif frame_hw != self.cursor.grid_hw:
-            raise ValueError(
-                f"Frame embedding grid {frame_hw} does not match active session grid_hw={self.cursor.grid_hw}. "
-                "Resize to (grid_hw[1]*32, grid_hw[0]*32) or start a new session."
-            )
 
         self.last_timestamp_sec = float(timestamp_sec)
         decision = self.gate.step(
@@ -751,11 +747,18 @@ class StatefulSessionRunner:
             is_gop_keyframe=is_gop_keyframe,
             force_keyframe=force_keyframe,
         )
+        # Keep M-RoPE canvas grid_hw synced with live frame grid (supports arbitrary aspect ratio & monitor switch).
+        if frame_hw != self.cursor.grid_hw:
+            self.cursor.grid_hw = frame_hw
+        if self.config.grid_hw is not None and self.config.auto_sync_grid_hw and frame_hw != self.config.grid_hw:
+            self.config.grid_hw = frame_hw
         self.last_seen_frame_embeds = frame_embeds.detach().clone()
 
         if not decision.has_visual_update:
             return (decision, None, False)
 
+        # Global visual update supersedes any active zoom crop canvas.
+        self.active_zoom_bbox = None
         self.silence.on_real_event()
 
         # Check soft/hard compaction with incoming keyframe before appending.
@@ -802,16 +805,18 @@ class StatefulSessionRunner:
         if self.vit is None:
             raise ValueError("vit must be provided to call ingest_frame() with raw images")
         eff_target_size = target_size
-        if eff_target_size is None and (self.has_active_keyframe or not self.config.auto_sync_grid_hw):
-            eff_target_size = (self.cursor.grid_hw[1] * 32, self.cursor.grid_hw[0] * 32)
+        if eff_target_size is None and self.config.grid_hw is not None and not self.config.auto_sync_grid_hw:
+            eff_target_size = (self.config.grid_hw[1] * 32, self.config.grid_hw[0] * 32)
         eff_preset: ResizePreset = (
             preset if preset is not None else ("low_res" if self.config.mode == "video" else "default")
         )
-        frame_embeds = self.vit.encode_frame(
-            frame,
-            preset=eff_preset,
-            target_size=eff_target_size,
-        )
+        encode_kwargs: Dict[str, Any] = {
+            "preset": eff_preset,
+            "target_size": eff_target_size,
+        }
+        if self.config.pixel_pregate_max_diff > 0:
+            encode_kwargs["pixel_pregate_max_diff"] = self.config.pixel_pregate_max_diff
+        frame_embeds = self.vit.encode_frame(frame, **encode_kwargs)
         decision, tick, compacted = self.ingest_frame_embeds(
             frame_embeds=frame_embeds,
             timestamp_sec=timestamp_sec,
@@ -1142,10 +1147,18 @@ class StatefulSessionRunner:
             self.open_block = None
 
         gen_text = "".join(generated_pieces)
+        if stop_reason == "closed_block" and SAY_START in gen_text:
+            # Record verbatim Assistant <|say|> utterance (excluding <think>) for rich dialogue compaction.
+            say_idx = gen_text.find(SAY_START)
+            say_span = gen_text[say_idx:].strip()
+            if say_span:
+                self.dialogue_history.append(
+                    f"{format_timestamp(self.last_timestamp_sec)} Assistant: {say_span}"
+                )
         parsed_action: Optional[ActionStep] = None
         if stop_reason == "act_closed":
             try:
-                h_m, w_m = self.config.grid_hw
+                h_m, w_m = self.gate.grid_hw or self.cursor.grid_hw or (22, 40)
                 parsed_action = parse_action_text(
                     gen_text,
                     width=w_m * 32,
