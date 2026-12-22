@@ -112,6 +112,8 @@ class Marker:
     end_point: Optional[Tuple[float, float]] = None
     scroll: Optional[Tuple[float, float]] = None
     anchored: bool = True  # False when the label has no real screen point
+    rect: Optional[Tuple[float, float, float, float]] = None  # zoom region (logical x1, y1, x2, y2)
+    after_zoom: bool = False  # a click chosen on a zoom crop (zoom_*click), remapped to the screen
 
 
 @dataclass
@@ -231,6 +233,14 @@ class OverlayState:
             self.last_point = point
         end = action.get("logical_end_point")
         scroll = action.get("scroll")
+        lb = action.get("logical_bbox")
+        rect = (float(lb[0]), float(lb[1]), float(lb[2]), float(lb[3])) if lb and len(lb) == 4 else None
+        if rect is not None and str(action.get("kind")) == "zoom":
+            point = ((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0)
+            anchored = True
+        label = str(action.get("label") or "")
+        if str(action.get("type")) == "refuse":
+            label = label or "refused"
         self.markers.append(
             Marker(
                 tick=n,
@@ -239,11 +249,13 @@ class OverlayState:
                 action_text=str(rec.get("action_text") or ""),
                 kind=str(action.get("kind") or "other"),
                 atype=str(action.get("type") or ""),
-                label=str(action.get("label") or ""),
+                label=label,
                 point=point,
                 end_point=(float(end[0]), float(end[1])) if end else None,
                 scroll=(float(scroll[0]), float(scroll[1])) if scroll else None,
                 anchored=anchored,
+                rect=rect,
+                after_zoom=bool(action.get("after_zoom")),
             )
         )
         while len(self.markers) > self.trail_len:
@@ -329,6 +341,8 @@ def tick_summary(event: "TickEvent") -> Dict[str, Any]:
         "decode_ms": tel.decode_ms,
         "compacted": tel.compacted,
         "next_wait_sec": tel.next_wait_sec,
+        # zoom follow-up turn: the normalized region whose high-res crop the model just saw
+        "zoom_bbox": [float(v) for v in event.zoom_bbox] if getattr(event, "zoom_bbox", None) is not None else None,
     }
 
 
@@ -855,6 +869,8 @@ class OverlayController:
         return (p[0] - self.display.origin_x_pt, p[1] - self.display.origin_y_pt)
 
     def _draw_overlay(self, view: Any) -> None:
+        from skydive.mac.i18n import tr
+
         k = self._kit
         AppKit = self._AppKit
         bounds = view.bounds()
@@ -927,19 +943,53 @@ class OverlayController:
                 k["rgba"](key, a * 0.85).setFill()
                 # Quartz wheel: negative dy scrolls the view down, positive dx scrolls left.
                 k["arrow"]((p[0], p[1]), (p[0] - dx / n * length, p[1] - dy / n * length), 2.4)
+            if m.kind == "zoom" and m.rect is not None:
+                self._draw_zoom_rect(m, key, a, newest, float(bounds.size.width))
+                continue
             if newest or m.kind == "text" or not m.anchored:
                 tag = OUTCOME_TEXT.get(m.outcome or "", m.outcome or "")
                 body = m.action_text or m.atype
                 if m.kind == "text" and m.label:
                     body = f"{m.atype}  “{m.label}”"
+                if m.atype == "refuse":
+                    body = f"{tr('Refused')}: {m.label}"
+                    p = (bounds.size.width / 2.0 - 160.0, 70.0)
+                elif m.after_zoom:
+                    body = f"{body} · {tr('after zoom')}"
                 left = p[0] > bounds.size.width - 420.0
                 at = (p[0] - 24.0, p[1]) if left else (p[0] + 24.0, p[1])
-                k["label_pill"](_one_line(body, 60), tag, at, key, a, bounds.size.width, left)
+                k["label_pill"](_one_line(body, 60 if m.atype != "refuse" else 90), tag, at, key, a, bounds.size.width, left)
 
         if self.state.banner:
             k["banner"](self.state.banner, self.state.banner_key, bounds.size.width)
         if self.countdown is not None:
             self._draw_countdown(bounds)
+
+    def _draw_zoom_rect(self, m: Marker, key: str, a: float, newest: bool, bounds_w: float) -> None:
+        """Zoom region: soft fill, outline with corner brackets and a magnifier tag at the top-left."""
+        k = self._kit
+        AppKit = self._AppKit
+        assert m.rect is not None
+        p1 = self._to_view((m.rect[0], m.rect[1]))
+        p2 = self._to_view((m.rect[2], m.rect[3]))
+        x, y = min(p1[0], p2[0]), min(p1[1], p2[1])
+        w, h = abs(p2[0] - p1[0]), abs(p2[1] - p1[1])
+        if w < 2.0 or h < 2.0:
+            return
+        path = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(((x, y), (w, h)), 6.0, 6.0)
+        k["rgba"](key, a * 0.10).setFill()
+        path.fill()
+        k["rgba"](key, a * (0.9 if newest else 0.55)).setStroke()
+        path.setLineWidth_(2.0 if newest else 1.4)
+        path.stroke()
+        c = min(18.0, w / 3.0, h / 3.0)  # corner brackets
+        k["rgba"](key, a).setStroke()
+        for (cx, cy, sx, sy) in ((x, y, 1, 1), (x + w, y, -1, 1), (x, y + h, 1, -1), (x + w, y + h, -1, -1)):
+            k["stroke_line"]((cx, cy + sy * c), (cx, cy), 3.0)
+            k["stroke_line"]((cx, cy), (cx + sx * c, cy), 3.0)
+        if newest:
+            tag = OUTCOME_TEXT.get(m.outcome or "", m.outcome or "")
+            k["label_pill"]("🔍 " + _one_line(m.label or m.action_text, 40), tag, (x, max(16.0, y - 18.0)), key, a, bounds_w, False)
 
     def _draw_countdown(self, bounds: Any) -> None:
         import math

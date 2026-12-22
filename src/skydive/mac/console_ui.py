@@ -78,6 +78,10 @@ def outcome_badge(outcome: Optional[str], guard: Optional[str], error: Optional[
     if outcome == "refuse":
         return "Refused", "bad"
     if outcome == "zoom":
+        if guard == "zoom_depth_limit":
+            return "Zoom skipped · depth limit", "held"
+        if guard == "invalid_zoom_bbox":
+            return "Zoom skipped · invalid region", "held"
         return "Zoom", "dry"
     if outcome == "declined":
         return "Declined", "bad"
@@ -192,10 +196,28 @@ class Timeline:
                 c.touch()
         return self._add(Card("end", text))
 
-    def tick(self, rec: Dict[str, Any], *, thumb: Any = None, hold: Optional[str] = None, error: Optional[str] = None) -> None:
+    def zoom_viewed(self, tick: Any, zoom_thumb: Any = None) -> Optional[Card]:
+        """A zoom follow-up turn arrived: show the crop the model saw on the zoom card of that tick."""
+        for c in reversed(self.cards):
+            if c.kind == "action" and c.data.get("zoom") and c.tick == tick:
+                if zoom_thumb is not None:
+                    c.thumb = zoom_thumb
+                    c.data.pop("nsimage", None)
+                c.data["zoom_viewed"] = True
+                if "viewed" not in c.meta:
+                    c.meta = (c.meta + " · " if c.meta else "") + "viewed"
+                c.touch()
+                self.changed += 1
+                return c
+        return None
+
+    def tick(self, rec: Dict[str, Any], *, thumb: Any = None, hold: Optional[str] = None, error: Optional[str] = None,
+             zoom_thumb: Any = None) -> None:
         n = rec.get("tick")
         t = float(rec.get("t") or 0.0)
         mode = str(rec.get("mode") or "")
+        if rec.get("zoom_bbox") is not None:
+            self.zoom_viewed(n, zoom_thumb)
         if mode not in ("wait", "sleep"):
             self._close_wait(t)
         if rec.get("compacted"):
@@ -222,15 +244,25 @@ class Timeline:
             if rec.get("action") is None and txt:
                 txt += "  (unparseable)"
             badge, key = outcome_badge(rec.get("outcome"), rec.get("guard_status"), error, hold)
+            atype = str(a.get("type") or "")
+            data: Dict[str, Any] = {}
+            if atype == "refuse":
+                txt = str(a.get("label") or txt)  # show the model's reason, not refuse("...")
+            elif atype == "zoom":
+                data["zoom"] = True
+                if a.get("norm_bbox"):
+                    data["bbox_norm"] = [float(v) for v in a["norm_bbox"]]
             meta = [f"#{n}"]
+            if a.get("after_zoom"):
+                meta.append("after zoom")
             if rec.get("decode_ms"):
                 meta.append(f"{float(rec['decode_ms']) / 1000:.1f} s")
             if rec.get("kv_len"):
                 meta.append(f"kv {_k(int(rec['kv_len']))}")
-            norm = a.get("norm")
-            self._add(Card("action", txt, tick=n, icon=ACTION_ICONS.get(str(a.get("type") or ""), "sparkles"),
+            norm = a.get("norm") if atype != "zoom" else None
+            self._add(Card("action", txt, tick=n, icon=ACTION_ICONS.get(atype, "sparkles"),
                            badge=badge, badge_key=key, meta=" · ".join(meta), thumb=thumb,
-                           point_norm=(float(norm[0]), float(norm[1])) if norm else None))
+                           point_norm=(float(norm[0]), float(norm[1])) if norm else None, data=data))
         elif mode == "say" and rec.get("text"):
             self._add(Card("say", " ".join(str(rec["text"]).split()), tick=n))
         elif rec.get("text") and mode not in ("think",):
@@ -377,7 +409,7 @@ def status_model(core: "ConsoleCore", *, compose_detail: str, wait_text: str, no
     if st != "running":
         reason = core.last_end_reason or ""
         if reason:
-            return ("Done" if reason == "terminate" else "Stopped"), "muted", ""
+            return {"terminate": "Done", "refuse": "Refused"}.get(reason, "Stopped"), ("bad" if reason == "refuse" else "muted"), ""
         return "Idle", "muted", ""
     gate = core.gate
     if gate.paused and gate.reason == "composing":
@@ -743,12 +775,19 @@ class FocusKeeper:
             self._obs = None
 
 
-def _thumb_from_frame(frame: Any, width: int = 176) -> Optional[bytes]:
-    """JPEG bytes of a small thumbnail of the frame the model saw (worker thread)."""
+def _thumb_from_frame(frame: Any, width: int = 176, bbox: Optional[Sequence[float]] = None) -> Optional[bytes]:
+    """JPEG bytes of a small thumbnail of the frame the model saw (worker thread).
+
+    ``bbox`` (normalized x1, y1, x2, y2) outlines a zoom region on the thumbnail."""
     try:
         w, h = frame.size
         th = max(1, int(round(h * width / float(w))))
         img = frame.convert("RGB").resize((width, th))
+        if bbox is not None and len(bbox) == 4:
+            from PIL import ImageDraw
+
+            x1, y1, x2, y2 = (float(v) for v in bbox)
+            ImageDraw.Draw(img).rectangle((x1 * width, y1 * th, x2 * width, y2 * th), outline=(90, 217, 250), width=2)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=72)
         return buf.getvalue()
@@ -1812,7 +1851,11 @@ class ConsoleUI:
 
         rec = tick_summary(event)
         tel = event.telemetry
-        thumb = _thumb_from_frame(event.frame) if rec.get("action") is not None and event.frame is not None else None
+        act = rec.get("action") or {}
+        thumb = (_thumb_from_frame(event.frame, bbox=act.get("norm_bbox") if act.get("type") == "zoom" else None)
+                 if rec.get("action") is not None and event.frame is not None else None)
+        zcrop = getattr(event, "zoom_crop", None)
+        zoom_thumb = _thumb_from_frame(zcrop) if zcrop is not None else None
         hold = None
         sm_hold = self.core.safety_monitor.last_hold
         if tel.guard_status == "rejected: user_input_pending":
@@ -1836,7 +1879,7 @@ class ConsoleUI:
                 self._next_check = now + wait_s
             else:
                 self._wait_since = self._next_check = None
-            self.timeline.tick(rec, thumb=thumb, hold=hold, error=error)
+            self.timeline.tick(rec, thumb=thumb, hold=hold, error=error, zoom_thumb=zoom_thumb)
             self._after_tick(rec)
 
         self._post(_apply)
@@ -1846,7 +1889,7 @@ class ConsoleUI:
 
     def on_session_end(self, history: Sequence["TickTelemetry"], reason: str) -> None:
         n = self.core.task_count
-        nice = {"terminate": "finished", "stopped: console_stop": "stopped by you", "stopped: esc_double_press": "stopped (Esc Esc)",
+        nice = {"terminate": "finished", "refuse": "refused", "stopped: console_stop": "stopped by you", "stopped: esc_double_press": "stopped (Esc Esc)",
                 "stopped: new_task": "replaced by a new task", "stopped: quit": "console closed"}.get(reason, reason)
 
         def _apply() -> None:

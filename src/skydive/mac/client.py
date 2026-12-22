@@ -107,7 +107,10 @@ class TickTelemetry:
 class TickEvent:
     """Full per-tick context handed to observers (session recorder, live overlay).
 
-    ``frame`` is the exact resized image passed to ``backend.step_frame``.
+    ``frame`` is the exact resized image passed to ``backend.step_frame``. For an Option A zoom
+    follow-up turn (same ``tick`` as the turn that emitted ``zoom(...)``), ``frame`` is still that
+    tick's full screen and ``zoom_crop`` / ``zoom_bbox`` carry the high-res crop the model actually
+    saw and its normalized ``(x1, y1, x2, y2)`` region; both are ``None`` for ordinary turns.
     """
 
     telemetry: TickTelemetry
@@ -117,6 +120,8 @@ class TickEvent:
     guard: Optional[BackendGuardResult] = None
     execution: Optional[ActionExecutionResult] = None
     timings_ms: Dict[str, float] = field(default_factory=dict)
+    zoom_crop: Any = None
+    zoom_bbox: Optional[Tuple[float, float, float, float]] = None
 
 
 def _fallback_display() -> DisplayInfo:
@@ -194,6 +199,7 @@ class MacDesktopAgent:
         self.display: DisplayInfo = _fallback_display()
         self.permission_status: Optional[PermissionStatus] = None
         self._terminated: bool = False
+        self._refused: Optional[str] = None  # refuse("...") reason when the model declined the task
         self._pending_user_input: bool = False
         self._active_zoom_bbox: Optional[Tuple[float, float, float, float]] = None
         self._max_zoom_depth: int = 2
@@ -423,6 +429,8 @@ class MacDesktopAgent:
         t_captured: float,
         t_stepped: float,
         zoom_depth: int = 0,
+        zoom_crop: Any = None,
+        zoom_bbox: Optional[Tuple[float, float, float, float]] = None,
     ) -> TickTelemetry:
         assert self._capturer is not None and self._controller is not None
         t_guarded: Optional[float] = None
@@ -452,6 +460,7 @@ class MacDesktopAgent:
             elif action.action_type == ActionType.REFUSE.value:
                 reason = str((action.params or {}).get("reason", "refused"))
                 self._terminated = True
+                self._refused = reason
                 guard_status = "refuse"
                 dispatched = False
                 self._log(f"[REFUSE] {reason}")
@@ -594,6 +603,8 @@ class MacDesktopAgent:
                     guard=guard_res,
                     execution=exec_res,
                     timings_ms=timings,
+                    zoom_crop=zoom_crop,
+                    zoom_bbox=zoom_bbox,
                 ),
             )
 
@@ -620,6 +631,8 @@ class MacDesktopAgent:
                     t_captured=t_zcap,
                     t_stepped=t_zstep,
                     zoom_depth=zoom_depth + 1,
+                    zoom_crop=crop_img,
+                    zoom_bbox=tuple(float(v) for v in followup_zoom_bbox),
                 )
             except NotImplementedError as exc:
                 self._log(f"[WARN] zoom crop ignored (backend does not support step_zoom): {exc}")
@@ -685,6 +698,7 @@ class MacDesktopAgent:
     ) -> List[TickTelemetry]:
         """Run the real-time macOS desktop agent loop until completion, ``max_ticks``, or stop."""
         self._terminated = False
+        self._refused = None
         self._active_zoom_bbox = None
         self._pending_user_input = False
         self._preflight()
@@ -731,8 +745,12 @@ class MacDesktopAgent:
                 tick_idx += 1
 
                 if self._terminated:
-                    self._log("Agent emitted terminate() — ending session.")
-                    end_reason = "terminate"
+                    if self._refused is not None:
+                        self._log(f"Agent refused the task ({self._refused}) — ending session.")
+                        end_reason = "refuse"
+                    else:
+                        self._log("Agent emitted terminate() — ending session.")
+                        end_reason = "terminate"
                     break
                 if self.safety_monitor.is_stopped:
                     self._log(f"Stopped by HumanSafetyMonitor ({self.safety_monitor.stop_reason}).")

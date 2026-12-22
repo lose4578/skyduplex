@@ -152,6 +152,19 @@ def describe_action(
             out["frame_end_point"] = [float(action.end_x) * frame_size[0], float(action.end_y) * frame_size[1]]
     if action.bbox is not None:
         out["norm_bbox"] = [float(v) for v in action.bbox]
+        if display is not None:
+            x1, y1 = display.norm_to_logical_point(action.bbox[0], action.bbox[1])
+            x2, y2 = display.norm_to_logical_point(action.bbox[2], action.bbox[3])
+            out["logical_bbox"] = [float(x1), float(y1), float(x2), float(y2)]
+        if frame_size is not None:
+            out["frame_bbox"] = [float(action.bbox[0]) * frame_size[0], float(action.bbox[1]) * frame_size[1],
+                                 float(action.bbox[2]) * frame_size[0], float(action.bbox[3]) * frame_size[1]]
+    if params.get("mapped_from"):
+        # zoom_*click(u, v) chosen on a zoom crop, already remapped to global coordinates
+        out["after_zoom"] = True
+        zb = params.get("zoom_bbox")
+        if isinstance(zb, (list, tuple)) and len(zb) == 4:
+            out["zoom_bbox"] = [float(v) for v in zb]
     if atype == "scroll":
         try:
             out["scroll"] = [
@@ -207,6 +220,7 @@ class SessionRecorder:
         self._lock = threading.Lock()
         self._last_frame_digest: Optional[str] = None
         self._last_frame_path: Optional[str] = None
+        self._zoom_crops = 0
         self.ticks_written = 0
         self.closed = False
 
@@ -236,6 +250,16 @@ class SessionRecorder:
         self._last_frame_digest = digest
         self._last_frame_path = rel
         return rel, model_size
+
+    def _save_zoom_crop(self, tick: int, crop: Any) -> Tuple[Optional[str], Optional[List[int]]]:
+        """Save the high-res zoom crop the model saw (own file; never replaces the tick's frame)."""
+        if crop is None:
+            return None, None
+        img = crop.convert("RGB") if getattr(crop, "mode", "RGB") != "RGB" else crop
+        self._zoom_crops += 1
+        rel = f"{FRAMES_DIR}/{tick:06d}-zoom{self._zoom_crops}.jpg"
+        img.save(self.run_dir / rel, format="JPEG", quality=self.jpeg_quality)
+        return rel, [int(img.size[0]), int(img.size[1])]
 
     # -- observer hooks ------------------------------------------------------
 
@@ -324,6 +348,15 @@ class SessionRecorder:
             "frame": frame_rel,
             "frame_size": model_size,
         }
+        zbbox = getattr(event, "zoom_bbox", None)
+        zcrop = getattr(event, "zoom_crop", None)
+        if zbbox is not None or zcrop is not None:
+            crop_rel, crop_size = self._save_zoom_crop(tel.tick, zcrop)
+            record["zoom_view"] = {
+                "bbox": [float(v) for v in zbbox] if zbbox is not None else None,
+                "crop": crop_rel,
+                "crop_size": crop_size,
+            }
         self._write(record)
         self.ticks_written += 1
 
@@ -415,6 +448,19 @@ def build_replay(
                     frames[frame] = "data:image/jpeg;base64," + base64.b64encode(fp.read_bytes()).decode("ascii")
                 else:
                     ev["frame"] = None
+            zv = ev.get("zoom_view")
+            if isinstance(zv, dict):
+                crop = zv.get("crop")
+                if not (isinstance(crop, str) and _FRAME_PATH_RE.match(crop)):
+                    zv["crop"] = None
+                elif embed_frames and crop not in frames:
+                    cp = run_path / crop
+                    if cp.is_file():
+                        frames[crop] = "data:image/jpeg;base64," + base64.b64encode(cp.read_bytes()).decode("ascii")
+                    else:
+                        zv["crop"] = None
+            elif zv is not None:
+                ev["zoom_view"] = None
             ticks.append(ev)
     data = {
         "session": session,
@@ -440,7 +486,7 @@ _REPLAY_TEMPLATE = r"""<!doctype html>
 :root {
   --bg:#111418; --panel:#1a1f26; --panel2:#222831; --fg:#e6e9ee; --muted:#8a94a3; --line:#2d3440;
   --act:#3ccf6e; --say:#36c2e0; --think:#b39ddb; --wait:#d7b54a; --sleep:#6c8fbf; --text:#c9ced6; --note:#e0a3c8;
-  --executed:#3ccf6e; --dry:#ffb800; --blocked:#ff4d4d; --declined:#ff7a45; --terminate:#b388ff; --error:#ff4d4d;
+  --executed:#3ccf6e; --dry:#ffb800; --blocked:#ff4d4d; --declined:#ff7a45; --terminate:#b388ff; --error:#ff4d4d; --refuse:#ff9459; --zoom:#5ad9fa;
 }
 * { box-sizing:border-box; }
 body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
@@ -453,6 +499,9 @@ main { display:grid; grid-template-columns:minmax(0,1fr) 420px; gap:12px; paddin
 .stage { position:relative; background:#000; border:1px solid var(--line); border-radius:6px; overflow:hidden; }
 .stage img, .stage canvas { display:block; width:100%; height:auto; }
 .stage canvas { position:absolute; inset:0; height:100%; }
+.refuse { background:rgba(255,148,89,.14); border:1px solid var(--refuse); color:var(--fg); border-radius:6px; padding:8px 10px; margin:0 0 8px; font-weight:600; }
+.zoomimg { display:block; max-width:100%; border:1px solid var(--zoom); border-radius:6px; margin:4px 0 8px; cursor:zoom-in; }
+.stage canvas { cursor:default; }
 .stage .noframe { padding:80px 0; text-align:center; color:var(--muted); }
 .controls { display:flex; gap:8px; align-items:center; margin:10px 0 6px; flex-wrap:wrap; }
 .controls input[type=range] { flex:1; min-width:200px; }
@@ -528,8 +577,8 @@ details summary { cursor:pointer; color:var(--muted); }
   const S = D.session || {}, T = D.ticks || [], INPUTS = D.inputs || [];
   const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
   const MODES = ["act", "say", "think", "wait", "sleep", "text", "note"];
-  const OUTCOME_VAR = { executed: "--executed", dry_run: "--dry", blocked: "--blocked", declined: "--declined", terminate: "--terminate", error: "--error" };
-  const OUTCOME_LABEL = { executed: "executed", dry_run: "dry-run: would have acted", blocked: "guard-blocked", declined: "declined (risky)", terminate: "terminate", error: "dispatch error" };
+  const OUTCOME_VAR = { executed: "--executed", dry_run: "--dry", blocked: "--blocked", declined: "--declined", terminate: "--terminate", error: "--error", refuse: "--refuse", zoom: "--zoom" };
+  const OUTCOME_LABEL = { executed: "executed", dry_run: "dry-run: would have acted", blocked: "guard-blocked", declined: "declined (risky)", terminate: "terminate", error: "dispatch error", refuse: "refused", zoom: "zoom" };
   const $ = (id) => document.getElementById(id);
   const el = (tag, props, kids) => { const e = document.createElement(tag); if (props) Object.assign(e, props); (kids || []).forEach((k) => e.append(k)); return e; };
   const modeColor = (m) => css("--" + (MODES.includes(m) ? m : "text"));
@@ -591,6 +640,10 @@ details summary { cursor:pointer; color:var(--muted); }
   // Frame + marker
   const img = $("frame"), cvs = $("overlay");
   img.addEventListener("load", draw);
+  cvs.addEventListener("click", () => {
+    const t = view.length ? T[view[cur]] : null;
+    if (t && t.zoom_view && t.zoom_view.crop) window.open(D.frames[t.zoom_view.crop] || t.zoom_view.crop, "_blank");
+  });
   window.addEventListener("resize", draw);
   function frameSrc(t) { if (!t.frame) return null; return D.frames[t.frame] || t.frame; }
   function draw() {
@@ -599,6 +652,12 @@ details summary { cursor:pointer; color:var(--muted); }
     const dpr = window.devicePixelRatio || 1;
     cvs.width = w * dpr; cvs.height = h * dpr; cvs.style.width = w + "px"; cvs.style.height = h + "px";
     const g = cvs.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+    if (t && t.zoom_view && t.zoom_view.bbox) {  // follow-up turn: the model is looking at this region, zoomed
+      const [x1, y1, x2, y2] = t.zoom_view.bbox; const zc = css("--zoom");
+      g.lineWidth = 2.5; g.strokeStyle = zc; g.setLineDash([8, 5]);
+      g.strokeRect(x1 * w, y1 * h, (x2 - x1) * w, (y2 - y1) * h); g.setLineDash([]);
+      pill(g, "🔍 zoomed view (click to open)", x1 * w, Math.max(4, y1 * h - 28), zc, w);
+    }
     if (!t || !t.action) return;
     const a = t.action; const col = css(OUTCOME_VAR[t.outcome] || "--text");
     const P = (n) => [n[0] * w, n[1] * h];
@@ -606,6 +665,15 @@ details summary { cursor:pointer; color:var(--muted); }
     g.setLineDash(t.outcome === "dry_run" ? [6, 4] : []);
     if (a.norm_bbox) { const [x1, y1, x2, y2] = a.norm_bbox; g.strokeRect(x1 * w, y1 * h, (x2 - x1) * w, (y2 - y1) * h); }
     let anchor = a.norm ? P(a.norm) : [w / 2, 40];
+    if (a.kind === "zoom" && a.norm_bbox) {  // a zoom request: the region box above is the marker
+      pill(g, "🔍 zoom " + (a.label || ""), a.norm_bbox[0] * w, Math.max(4, a.norm_bbox[1] * h - 28), col, w);
+      return;
+    }
+    if (a.type === "refuse") {
+      const txt = "refused: " + (a.label || "");
+      pill(g, txt.length > 90 ? txt.slice(0, 89) + "…" : txt, w / 2 - 160, 16, col, w);
+      return;
+    }
     if (a.norm) {
       const [x, y] = anchor;
       g.beginPath(); g.arc(x, y, 14, 0, Math.PI * 2); g.stroke();
@@ -623,7 +691,7 @@ details summary { cursor:pointer; color:var(--muted); }
       // Quartz wheel convention: positive dy scrolls content up (wheel up), negative scrolls down.
       arrow(g, anchor, [anchor[0] - dx / len * L, anchor[1] - dy / len * L]);
     }
-    const lbl = (a.type || "") + (a.label ? "  " + a.label : "");
+    const lbl = (a.type || "") + (a.label ? "  " + a.label : "") + (a.after_zoom ? "  · after zoom" : "");
     pill(g, lbl.length > 80 ? lbl.slice(0, 79) + "…" : lbl, anchor[0] + 20, anchor[1] - 30, col, w);
   }
   function arrow(g, [x0, y0], [x1, y1]) {
@@ -662,6 +730,15 @@ details summary { cursor:pointer; color:var(--muted); }
     INPUTS.filter((u) => u.t !== undefined && u.t > prevT && u.t <= t.t).forEach((u) => head.append(el("div", { className: "input", textContent: "user @" + u.t + "s: " + u.text })));
 
     const act = $("action"); act.replaceChildren();
+    if (t.outcome === "refuse") {
+      const r = el("div", { className: "refuse", textContent: "Model refused: " + ((t.action && t.action.label) || "") });
+      act.append(r);
+    }
+    if (t.zoom_view) {
+      const zv = t.zoom_view; const zsrc = zv.crop ? (D.frames[zv.crop] || zv.crop) : null;
+      act.append(el("div", { className: "meta", textContent: "zoomed view the model saw" + (zv.bbox ? "  bbox " + zv.bbox.map((v) => Math.round(v * 1000)).join(",") : "") + (zv.crop_size ? "  (" + zv.crop_size.join("×") + ")" : "") }));
+      if (zsrc) act.append(el("a", { href: zsrc, target: "_blank" }, [el("img", { src: zsrc, className: "zoomimg", alt: "zoom crop" })]));
+    }
     if (t.action_text || t.action) {
       if (t.outcome) { const b = el("span", { className: "badge", textContent: OUTCOME_LABEL[t.outcome] || t.outcome }); b.style.background = css(OUTCOME_VAR[t.outcome] || "--text"); act.append(b, " "); }
       act.append(el("pre", { textContent: t.action_text || "" }));
@@ -670,6 +747,8 @@ details summary { cursor:pointer; color:var(--muted); }
         ["type", a.type], ["label", a.label], ["normalized", a.norm ? a.norm.map((v) => v.toFixed(4)).join(", ") : null],
         ["screen point (pt)", fmtPt(a.logical_point)], ["screen end (pt)", fmtPt(a.logical_end_point)],
         ["frame point (px)", fmtPt(a.frame_point)], ["guard", t.guard_status], ["guard cos dist", t.guard ? t.guard.max_target_cos_dist : null],
+        ["zoom region", a.norm_bbox ? a.norm_bbox.map((v) => Math.round(v * 1000)).join(", ") : null],
+        ["mapped from", a.after_zoom ? (a.params && a.params.mapped_from) + " on zoom " + (a.zoom_bbox || []).map((v) => Math.round(v * 1000)).join(",") : null],
         ["dispatched", t.dispatched], ["dry run", t.dry_run], ["error", t.execution_error], ["parse failed", t.action_parse_failed ? "yes (action text not parseable)" : null],
       ]); act.append(tb);
     } else act.append(el("span", { className: "meta", textContent: "no action this tick" }));

@@ -178,12 +178,16 @@ def toast_for_card(card: Card) -> Optional[Tuple[str, str, str, float]]:
     k = card.kind
     if k == "say" and card.text:
         return card.text, "accent", "text.bubble.fill", min(12.0, 4.0 + len(card.text) / 18.0)
+    if k == "action" and card.badge == "Refused":
+        return f"{card.badge} — {card.text}", "bad", "hand.raised.fill", 10.0
     if k == "action" and card.badge_key in ("held", "bad"):
         return f"{card.badge} — {card.text}", card.badge_key, "hand.raised.fill" if card.badge_key == "held" else "xmark.octagon.fill", 4.0
     if k == "note":
         warn = card.level == "warn"
         return card.text, "held" if warn else "muted", "exclamationmark.triangle.fill" if warn else "info.circle.fill", 6.0 if warn else 3.5
     if k == "end":
+        if " refused" in card.text:
+            return card.text.replace(" · open replay ›", ""), "bad", "hand.raised.fill", 8.0
         return card.text.replace(" · open replay ›", ""), "ok", "checkmark.circle.fill", 8.0
     if k == "system" and card.text:
         if card.text.startswith("Context compacted"):
