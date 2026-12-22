@@ -581,7 +581,7 @@ def evaluate_zoom_20(
                         fresh_img = Image.open(io.BytesIO(page.screenshot(type="png"))).convert("RGB")
                         fresh_emb = runner.vit.encode_frame(fresh_img, target_size=global_target_size)
                         ts_guard = time.monotonic() - t0
-                        px_changed = target_pixels_changed(pre_img, fresh_img, step_global)
+                        px_changed = target_pixels_changed(step_global, pre_img, fresh_img)
                         dec = runner.guard.evaluate(
                             step=step_global,
                             timestamp_sec=ts_guard,

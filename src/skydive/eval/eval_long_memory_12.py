@@ -236,7 +236,7 @@ def evaluate_long_memory_12(
                         fresh_img = Image.open(io.BytesIO(page.screenshot(type="png"))).convert("RGB")
                         fresh_emb = runner.vit.encode_frame(fresh_img)
                         ts_guard = time.monotonic() - t0
-                        px_changed = target_pixels_changed(pre_img, fresh_img, step_g)
+                        px_changed = target_pixels_changed(step_g, pre_img, fresh_img)
                         dec = runner.guard.evaluate(
                             step=step_g,
                             timestamp_sec=ts_guard,

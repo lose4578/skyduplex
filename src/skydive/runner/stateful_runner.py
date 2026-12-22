@@ -54,6 +54,7 @@ from skydive.protocol.ticks import (
 )
 from skydive.protocol.tokens import (
     IMAGE_TOKEN_ID,
+    SAY_END,
     SAY_START,
     VIDEO_TOKEN_ID,
     ProtocolTokens,
