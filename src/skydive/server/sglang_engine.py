@@ -44,6 +44,13 @@ from skydive.protocol.effort import (
     validate_effort_for_model_family,
 )
 from skydive.protocol.ir import ActionStep, CoordConfig, parse_action_text
+from skydive.protocol.rendering import (
+    build_deterministic_progress_note,
+    render_action_ledger_section,
+    render_dialogue_history_section,
+    render_goal_stack_section,
+    render_system_prefix,
+)
 from skydive.protocol.ticks import AckStatus, format_ack_text, format_timestamp
 from skydive.protocol.tokens import (
     ACT_END,
@@ -418,10 +425,16 @@ class SGLangConfig:
     tile_diff_threshold: float = 0.035
     min_dirty_tiles: int = 1
     tau_target_changed: float = 0.06
+    compaction_mode: Literal[
+        "c1_legacy_stale3",
+        "c2_watermark_rich_dialogue",
+        "c3_watermark_model_note",
+    ] = "c2_watermark_rich_dialogue"
     context_window: int = 16384
     soft_watermark_ratio: float = 0.75
     max_stale_keyframes: int = 3
     max_ledger_entries: int = 32
+    max_dialogue_entries: int = 32
     max_note_chars: int = 600
     sparse_mrope_extension: bool = False
     prefer_httpx: bool = True
@@ -449,6 +462,10 @@ class SGLangConfig:
     @property
     def soft_watermark_tokens(self) -> int:
         return int(self.context_window * self.soft_watermark_ratio)
+
+    @property
+    def preserves_dialogue_history(self) -> bool:
+        return self.compaction_mode in ("c2_watermark_rich_dialogue", "c3_watermark_model_note")
 
     @property
     def target_pixel_size(self) -> Tuple[int, int]:
@@ -647,6 +664,7 @@ class SGLangSessionEngine:
         self.session_id: str = uuid.uuid4().hex
         self.silence = DualSilenceController()
         self.action_ledger: List[SGLangActionLedgerEntry] = []
+        self.dialogue_history: List[str] = []
         self._next_ack_id: int = 1
         self.last_note: str = ""
         self.compaction_count: int = 0
@@ -760,6 +778,7 @@ class SGLangSessionEngine:
         self.session_id = uuid.uuid4().hex
         self.silence.reset()
         self.action_ledger.clear()
+        self.dialogue_history.clear()
         self._next_ack_id = 1
         self.last_note = ""
         self.compaction_count = 0
@@ -787,6 +806,7 @@ class SGLangSessionEngine:
         if goal:
             self.silence.push_goal(goal)
             ts_str = format_timestamp(float(timestamp_s))
+            self.dialogue_history.append(f"{ts_str} User: {goal}")
             self._prompt_text += f"{ts_str}{goal}\n"
             self._chat_messages.append({"role": "user", "content": f"{ts_str}{goal}"})
 
@@ -803,6 +823,7 @@ class SGLangSessionEngine:
             return
         self.silence.push_goal(text)
         ts_str = format_timestamp(ts)
+        self.dialogue_history.append(f"{ts_str} User: {text}")
         self._prompt_text += f"{ts_str}{text}\n"
         self._chat_messages.append({"role": "user", "content": f"{ts_str}{text}"})
         self.kv_len = self._estimate_tokens()
@@ -877,20 +898,14 @@ class SGLangSessionEngine:
         return True, dirty_quads
 
     def _should_compact(self, *, incoming_keyframe: bool = False) -> Tuple[bool, str]:
+        del incoming_keyframe
         est_tokens = max(self.kv_len, self._estimate_tokens())
         if est_tokens >= self.config.soft_watermark_tokens:
             return True, "soft_watermark"
-        if (
-            incoming_keyframe
-            and self.config.max_stale_keyframes > 0
-            and self.stale_keyframes >= self.config.max_stale_keyframes
-        ):
-            return True, "stale_keyframes"
-        if (
-            not incoming_keyframe
-            and self.config.max_stale_keyframes > 0
-            and self.stale_keyframes >= self.config.max_stale_keyframes
-        ):
+        # c2/c3 are strictly watermark-driven (disable legacy stale_keyframes=3 eviction).
+        if self.config.compaction_mode in ("c2_watermark_rich_dialogue", "c3_watermark_model_note"):
+            return False, ""
+        if self.config.max_stale_keyframes > 0 and self.stale_keyframes >= self.config.max_stale_keyframes:
             return True, "stale_keyframes"
         return False, ""
 
@@ -903,6 +918,7 @@ class SGLangSessionEngine:
         reason: str = "manual_compact",
     ) -> Tuple[bool, float]:
         """Rebuild the 5-section prefix with latest keyframe and rotate `session_id` to clear radix leaf."""
+        del reason
         t0 = time.perf_counter()
         img_b64 = latest_frame_b64 if latest_frame_b64 is not None else self._latest_frame_b64
         if img_b64 is None:
@@ -914,26 +930,31 @@ class SGLangSessionEngine:
         self.session_id = uuid.uuid4().hex
 
         # Section 1: Fixed system prompt (preserving leading reasoning effort header)
-        sec1 = build_streaming_system_prefix(
+        sec1 = render_system_prefix(
             self.config.system_prompt or GUI_SYSTEM_PROMPT,
             reasoning_effort=self.config.reasoning_effort,
             model_family=self.model_family,
         )
 
         # Section 2: Verbatim original user goal stack (NEVER paraphrased!)
-        if self.silence.goal_stack:
-            goals_body = "\n".join(f"- {g}" for g in self.silence.goal_stack)
-        else:
-            goals_body = "- (none)"
-        sec2 = f"[Goal Stack (verbatim)]\n{goals_body}\n"
+        sec2 = render_goal_stack_section(self.silence.goal_stack)
+
+        # Optional C2/C3 verbatim User + Assistant <|say|> dialogue history
+        sec_dlg = (
+            render_dialogue_history_section(
+                self.dialogue_history,
+                max_entries=self.config.max_dialogue_entries,
+            )
+            if self.config.preserves_dialogue_history
+            else ""
+        )
 
         # Section 3: Structured action receipt ledger
-        recent = self.action_ledger[-self.config.max_ledger_entries :]
-        if recent:
-            ledger_body = "\n".join(e.format_line() for e in recent)
-        else:
-            ledger_body = "(no prior actions)"
-        sec3 = f"[Action Receipt Ledger]\n{ledger_body}\n"
+        ledger_lines = [e.format_line() for e in self.action_ledger]
+        sec3 = render_action_ledger_section(
+            ledger_lines,
+            max_entries=self.config.max_ledger_entries,
+        )
 
         # Section 4: Past-tense progress summary <note>...</note>
         note_clean = self.last_note.strip()
@@ -941,19 +962,23 @@ class SGLangSessionEngine:
             note_clean = note_clean[len(NOTE_START) :]
         if note_clean.endswith(NOTE_END):
             note_clean = note_clean[: -len(NOTE_END)]
-        note_clean = note_clean.strip()[: self.config.max_note_chars]
+        note_clean = note_clean.strip()
+        if not note_clean:
+            note_clean = build_deterministic_progress_note(ledger_lines=ledger_lines)
+        note_clean = note_clean[: self.config.max_note_chars]
         sec4 = f"{NOTE_START}{note_clean}{NOTE_END}\n"
 
         # Section 5: Latest full-screen keyframe anchor
         ts_str = format_timestamp(ts)
         sec5 = f"{ts_str}{VISION_START_TOKEN}{IMAGE_PAD_TOKEN}{VISION_END_TOKEN}"
 
-        self._prompt_text = sec1 + sec2 + sec3 + sec4 + sec5
+        prefix_before_vis = sec1 + sec2 + sec_dlg + sec3 + sec4
+        self._prompt_text = prefix_before_vis + sec5
         self._images_b64 = [img_b64]
 
         data_uri = f"data:image/jpeg;base64,{img_b64}"
         self._chat_messages = [
-            {"role": "system", "content": (sec1 + sec2 + sec3 + sec4).strip()},
+            {"role": "system", "content": prefix_before_vis.strip()},
             {
                 "role": "user",
                 "content": [
@@ -1194,6 +1219,11 @@ class SGLangSessionEngine:
 
         if note_body is not None:
             self.last_note = note_body
+        if SAY_START in full_raw:
+            say_idx = full_raw.find(SAY_START)
+            say_span = full_raw[say_idx:].strip()
+            if say_span:
+                self.dialogue_history.append(f"{format_timestamp(ts)} Assistant: {say_span}")
 
         # Update DualSilenceController (including anti-deadlock <|sleep|> -> 30s <|wait|> override).
         next_wait_sec = self.silence.next_wait_delay_sec

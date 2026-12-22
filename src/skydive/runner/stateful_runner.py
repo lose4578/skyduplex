@@ -547,6 +547,7 @@ class StatefulSessionRunner:
         sys_ids = [int(i) for i in self.tokenizer.encode(sys_prefix, add_special_tokens=False)]
         if user_goal:
             self.silence.push_goal(user_goal)
+            self.dialogue_history.append(f"{format_timestamp(timestamp_sec)} User: {user_goal}")
             usr_tick = build_user_input_tick(timestamp_sec, user_goal, self.tokenizer)
             sys_ids = sys_ids + usr_tick.token_ids
 
@@ -561,27 +562,20 @@ class StatefulSessionRunner:
     def is_safe_point(self) -> bool:
         return self.open_block is None
 
-    def maybe_compact(
+    def _execute_compaction(
         self,
         latest_frame_embeds: torch.Tensor,
         timestamp_sec: float,
-        incoming_keyframe: bool = False,
+        *,
+        reason: str,
         note_text: Optional[str] = None,
-        goal_switched: bool = False,
-    ) -> Optional[CompactedPrefix]:
-        """Trigger `16K` 5-section synchronous compaction if watermark / stale-keyframe condition met."""
-        should, reason = self.compactor.should_compact(
-            seq_len=self.seq_len,
-            is_safe_point=self.is_safe_point,
-            incoming_keyframe=incoming_keyframe,
-            stale_keyframes=self.stale_keyframes,
-            is_qwen4=bool(self.config.is_qwen4 or self.config.model_family == "qwen4"),
-            goal_switched=goal_switched,
+    ) -> CompactedPrefix:
+        """Rebuild the 5-section prefix with `s = 0` M-RoPE reset and re-prefill live KV/DeltaNet state."""
+        unclosed = (
+            self.unclosed_buffer
+            if reason == "hard_watermark" and self.open_block is not None
+            else None
         )
-        if not should:
-            return None
-
-        unclosed = self.unclosed_buffer if reason == "hard_watermark" and self.open_block is not None else None
         prefix = self.compactor.build_prefix(
             system_prompt=self.config.system_prompt,
             goal_stack=self.silence.goal_stack,
@@ -618,6 +612,53 @@ class StatefulSessionRunner:
         )
         self.compactor.metrics.record_compaction(len(prefix.token_ids))
         return prefix
+
+    def compact_now(
+        self,
+        *,
+        latest_frame_embeds: Optional[torch.Tensor] = None,
+        timestamp_sec: Optional[float] = None,
+        note_text: Optional[str] = None,
+        reason: str = "manual_compact",
+    ) -> Optional[CompactedPrefix]:
+        """Force synchronous 5-section compaction immediately around the latest visual frame."""
+        frame_embeds = latest_frame_embeds if latest_frame_embeds is not None else self.last_seen_frame_embeds
+        if frame_embeds is None:
+            return None
+        ts = self.last_timestamp_sec if timestamp_sec is None else float(timestamp_sec)
+        return self._execute_compaction(
+            latest_frame_embeds=frame_embeds,
+            timestamp_sec=ts,
+            reason=reason,
+            note_text=note_text,
+        )
+
+    def maybe_compact(
+        self,
+        latest_frame_embeds: torch.Tensor,
+        timestamp_sec: float,
+        incoming_keyframe: bool = False,
+        note_text: Optional[str] = None,
+        goal_switched: bool = False,
+    ) -> Optional[CompactedPrefix]:
+        """Trigger `16K` 5-section synchronous compaction if watermark / stale-keyframe condition met."""
+        should, reason = self.compactor.should_compact(
+            seq_len=self.seq_len,
+            is_safe_point=self.is_safe_point,
+            incoming_keyframe=incoming_keyframe,
+            stale_keyframes=self.stale_keyframes,
+            is_qwen4=bool(self.config.is_qwen4 or self.config.model_family == "qwen4"),
+            goal_switched=goal_switched,
+        )
+        if not should:
+            return None
+
+        return self._execute_compaction(
+            latest_frame_embeds=latest_frame_embeds,
+            timestamp_sec=timestamp_sec,
+            reason=reason,
+            note_text=note_text,
+        )
 
     def ingest_zoom_observation(
         self,

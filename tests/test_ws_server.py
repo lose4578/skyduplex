@@ -801,6 +801,7 @@ def test_sglang_engine_direct_gating_guard_compaction_and_fallbacks() -> None:
             base_url=mock_sgl.base_url,
             mode="gui",
             grid_hw=(4, 8),
+            compaction_mode="c1_legacy_stale3",
             max_stale_keyframes=2,
             reasoning_effort=None,
             sparse_mrope_extension=True,
@@ -882,13 +883,100 @@ def test_sglang_engine_direct_gating_guard_compaction_and_fallbacks() -> None:
             req4 = mock_sgl.state.generate_requests[4]
             assert req4["session_id"] == r4.session_id
             assert len(req4["image_data"]) == 1  # reset to latest keyframe only!
-            assert "[Goal Stack (verbatim)]" in req4["text"]
+            assert "[GOAL_STACK]" in req4["text"]
             assert "- Submit the form" in req4["text"]
-            assert "[Action Receipt Ledger]" in req4["text"]
+            assert "[ACTION_LEDGER]" in req4["text"]
             assert "[ack #1: dispatched]" in req4["text"]
             assert "[ack #2: rejected: target_changed]" in req4["text"]
             assert "<note>Clicked submit once.</note>" in req4["text"]
             assert "Reasoning effort is set to" not in req4["text"]
+
+
+def test_sglang_engine_default_c2_watermark_and_dialogue_history() -> None:
+    """Default SGLangConfig uses c2_watermark_rich_dialogue: no stale_keyframes=3 eviction,
+    and watermark compaction preserves verbatim User + Assistant <|say|> dialogue history."""
+    responses = [
+        {
+            "text": "<think>Check screen</think><|say|>Ready to assist.",
+            "meta_info": {
+                "finish_reason": {"type": "stop", "matched": "<|/say|>"},
+                "prompt_tokens": 200,
+                "completion_tokens": 12,
+            },
+        },
+        {
+            "text": "",
+            "meta_info": {
+                "finish_reason": {"type": "stop", "matched": "<|wait|>"},
+                "prompt_tokens": 300,
+                "completion_tokens": 1,
+            },
+        },
+        {
+            "text": "",
+            "meta_info": {
+                "finish_reason": {"type": "stop", "matched": "<|wait|>"},
+                "prompt_tokens": 400,
+                "completion_tokens": 1,
+            },
+        },
+        {
+            "text": "",
+            "meta_info": {
+                "finish_reason": {"type": "stop", "matched": "<|wait|>"},
+                "prompt_tokens": 1600,  # exceeds 75% of context_window=2000 (1500)
+                "completion_tokens": 1,
+            },
+        },
+        {
+            "text": "",
+            "meta_info": {
+                "finish_reason": {"type": "stop", "matched": "<|wait|>"},
+                "prompt_tokens": 450,
+                "completion_tokens": 1,
+            },
+        },
+    ]
+    frames = [
+        _solid_img((20, 40, 60), size=(256, 128)),
+        _solid_img((200, 40, 40), size=(256, 128)),
+        _solid_img((40, 200, 60), size=(256, 128)),
+        _solid_img((60, 40, 200), size=(256, 128)),
+        _solid_img((200, 200, 40), size=(256, 128)),
+    ]
+    with _MockSGLangServer(responses) as mock_sgl:
+        cfg = SGLangConfig(
+            base_url=mock_sgl.base_url,
+            mode="gui",
+            grid_hw=(4, 8),
+            context_window=2000,
+            prefer_httpx=False,
+        )
+        assert cfg.compaction_mode == "c2_watermark_rich_dialogue"
+        with SGLangSessionEngine(cfg) as engine:
+            engine.start_session(goal="Open Settings", timestamp_s=0.0)
+            r0 = engine.step(frames[0], timestamp_s=0.0)
+            assert r0.mode == "say" and r0.compacted is False
+            engine.push_user_input("Check Wi-Fi name", timestamp_s=0.5)
+            # 3 stale keyframes below watermark MUST NOT trigger compaction under C2!
+            r1 = engine.step(frames[1], timestamp_s=1.0)
+            r2 = engine.step(frames[2], timestamp_s=2.0)
+            r3 = engine.step(frames[3], timestamp_s=3.0)
+            assert (r1.compacted, r2.compacted) == (False, False)
+            # Turn 3 reports 1601 tokens >= 1500 soft watermark -> post-turn wait compacts!
+            assert r3.compacted is True
+            assert engine.compaction_count == 1
+
+            # Next turn request must carry verbatim [GOAL_STACK], [DIALOGUE_HISTORY] (without <think>), and [ACTION_LEDGER]
+            engine.step(frames[4], timestamp_s=4.0)
+            req_after = mock_sgl.state.generate_requests[-1]["text"]
+            assert "[GOAL_STACK]" in req_after
+            assert "[DIALOGUE_HISTORY]" in req_after
+            assert "<0.0 seconds> User: Open Settings" in req_after
+            assert "<0.0 seconds> Assistant: <|say|>Ready to assist.<|/say|>" in req_after
+            assert "<0.5 seconds> User: Check Wi-Fi name" in req_after
+            assert "<think>" not in req_after.split("[DIALOGUE_HISTORY]")[1].split("[/DIALOGUE_HISTORY]")[0]
+            assert "[ACTION_LEDGER]" in req_after
 
 
 def test_sglang_engine_openai_mode_and_older_models_endpoint() -> None:

@@ -586,6 +586,10 @@ class StreamSession:
             self._record_vis_accounting(fresh_gate)
         return gdec
 
+    def compact(self, *, reason: str = "manual_compact") -> bool:
+        """Force synchronous 5-section compaction immediately on the underlying runner."""
+        return self._runner.compact_now(reason=reason) is not None
+
     @property
     def next_wait_sec(self) -> float:
         silence = self._runner.silence

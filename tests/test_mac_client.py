@@ -683,9 +683,11 @@ def test_local_gguf_backend_with_mock_llama_server() -> None:
         req3 = recorded_completions[2]
         assert isinstance(req3["prompt"], dict)
         p3 = req3["prompt"]["prompt_string"]
-        assert "[Goal Stack (verbatim)]" in p3
+        assert "[GOAL_STACK]" in p3
         assert "Click the submit button" in p3
-        assert "[Action Receipt Ledger]" in p3
+        assert "[DIALOGUE_HISTORY]" in p3
+        assert "<0.0 seconds> User: Click the submit button" in p3
+        assert "[ACTION_LEDGER]" in p3
         assert "[ack #1: dispatched]" in p3
         assert "[ack #2: rejected: target_changed]" in p3
         assert "<note>" in p3
@@ -1362,22 +1364,63 @@ def test_local_gguf_launch_cmd_and_stale_keyframe_compaction() -> None:
         "8091",
     ]
 
-    # Verify stale keyframe compaction triggers when max_stale_keyframes == 2
+    # Verify default C2 watermark-only compaction (no stale_keyframes eviction) + verbatim dialogue history,
+    # AND backward-compatible C1 stale_keyframes eviction when explicitly requested.
     prompts_seen: List[str] = []
+    turn_idx = {"n": 0}
 
     def _handler(method: str, path: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         if method == "GET" and path == "/health":
             return 200, {"status": "ok"}
         if method == "POST" and path == "/completion":
-            prompts_seen.append(str(body.get("prompt", "")))
+            p = body.get("prompt", "")
+            prompts_seen.append(str(p.get("prompt_string", "") if isinstance(p, dict) else p))
+            idx = turn_idx["n"]
+            turn_idx["n"] += 1
+            if idx == 0:
+                return 200, {
+                    "content": "<think>Inspecting</think><|say|>Watching screen.",
+                    "stopping_word": "<|/say|>",
+                    "tokens_evaluated": 100,
+                    "tokens_predicted": 8,
+                }
             return 200, {"content": "", "stopping_word": "<|wait|>", "tokens_evaluated": 100, "tokens_predicted": 1}
         return 404, {}
 
     server, base_url, thread = _start_mock_http_server(_handler)
     try:
+        # 1. Default C2 mode: 4 distinct keyframes well below 75% watermark MUST NOT compact!
+        b_c2 = LocalGGUFBackend(llama_url=base_url, ctx_size=16384, max_stale_keyframes=2)
+        assert b_c2.compaction_mode == "c2_watermark_rich_dialogue"
+        b_c2.connect(goal="Watch screen transitions", mode="gui")
+        b_c2.step_frame(_make_solid_image((10, 10, 10)), 0.0)
+        b_c2.send_user_input("Alert me on error", timestamp_s=0.5)
+        b_c2.step_frame(_make_solid_image((200, 10, 10)), 1.0)
+        b_c2.step_frame(_make_solid_image((10, 200, 10)), 2.0)
+        t4_c2 = b_c2.step_frame(_make_solid_image((10, 10, 200)), 3.0)
+        assert t4_c2.compacted is False
+        assert b_c2.compaction_count == 0
+
+        # Exceeding 75% watermark triggers C2 compaction and preserves verbatim User + Assistant <|say|>!
+        b_c2._estimated_tokens = int(16384 * 0.80)
+        t5_c2 = b_c2.step_frame(_make_solid_image((120, 120, 10)), 4.0)
+        assert t5_c2.compacted is True
+        assert b_c2.compaction_count == 1
+        p_c2 = prompts_seen[-1]
+        assert "[GOAL_STACK]" in p_c2
+        assert "[DIALOGUE_HISTORY]" in p_c2
+        assert "<0.0 seconds> User: Watch screen transitions" in p_c2
+        assert "<0.0 seconds> Assistant: <|say|>Watching screen.<|/say|>" in p_c2
+        assert "<0.5 seconds> User: Alert me on error" in p_c2
+        assert "<think>" not in p_c2.split("[DIALOGUE_HISTORY]")[1].split("[/DIALOGUE_HISTORY]")[0]
+        assert "[ACTION_LEDGER]" in p_c2
+        b_c2.close()
+
+        # 2. Explicit legacy C1 mode: stale_keyframes >= 2 triggers compaction
         b = LocalGGUFBackend(
             llama_url=base_url,
             ctx_size=16384,
+            compaction_mode="c1_legacy_stale3",
             max_stale_keyframes=2,
         )
         b.connect(goal="Watch screen transitions", mode="gui")
@@ -1388,8 +1431,9 @@ def test_local_gguf_launch_cmd_and_stale_keyframe_compaction() -> None:
         t4 = b.step_frame(_make_solid_image((10, 10, 200)), 3.0)
         assert t4.compacted is True
         assert b.compaction_count == 1
-        assert "[Goal Stack (verbatim)]" in prompts_seen[-1]
+        assert "[GOAL_STACK]" in prompts_seen[-1]
         assert "Watch screen transitions" in prompts_seen[-1]
+        assert "[DIALOGUE_HISTORY]" not in prompts_seen[-1]
 
         # Also check user_input_pending guard rejection
         step = ActionStep(action_type=ActionType.CLICK, x=0.5, y=0.5)
@@ -1423,6 +1467,7 @@ def test_local_pytorch_backend_lazy_and_mock_agent() -> None:
     class _FakeSession:
         cum_vis_fed = 0
         cum_vis_dense = 0
+        compact_calls = 0
 
         def __enter__(self) -> "_FakeSession":
             return self
@@ -1438,16 +1483,171 @@ def test_local_pytorch_backend_lazy_and_mock_agent() -> None:
         def push_user_input(self, text: str, timestamp_sec: float = 0.0) -> None:
             return
 
-    class _FakeAgent:
-        def session(self, **kwargs: Any) -> _FakeSession:
-            return _FakeSession()
+        def compact(self) -> bool:
+            self.compact_calls += 1
+            return True
 
-    lp = LocalPyTorchBackend(agent=_FakeAgent())
+    class _FakeAgent:
+        def __init__(self) -> None:
+            self.last_session: Optional[_FakeSession] = None
+
+        def session(self, **kwargs: Any) -> _FakeSession:
+            self.last_session = _FakeSession()
+            return self.last_session
+
+    fake_agent = _FakeAgent()
+    lp = LocalPyTorchBackend(agent=fake_agent)
     lp.connect(goal="Say hello", mode="gui")
     turn = lp.step_frame(_make_solid_image((30, 30, 30)), timestamp_s=0.5)
     assert turn.mode == "say"
     assert turn.text == "hello"
     assert turn.vis_tokens_fed == 880
     assert turn.vis_tokens_dense == 880
+    lp.compact()
+    assert fake_agent.last_session is not None
+    assert fake_agent.last_session.compact_calls == 1
+    lp.close()
+
+
+def test_local_pytorch_backend_compact_wires_to_real_stream_session_and_runner() -> None:
+    """Regression: LocalPyTorchBackend.compact() actually compacts a real StreamSession / StatefulSessionRunner
+    and preserves C2 verbatim dialogue_history across compaction."""
+    import torch
+
+    from skydive.perception.vit_wrapper import FrozenStaticPairViT, MockVisualEncoder
+    from skydive.protocol.tokens import (
+        DEFAULT_QWEN_VOCAB_SIZE,
+        IMAGE_TOKEN_ID,
+        VIDEO_TOKEN_ID,
+        VISION_END_ID,
+        VISION_START_ID,
+        bind_protocol_tokens,
+    )
+    from skydive.runner.stateful_runner import RunnerConfig, StatefulSessionRunner
+    from skydive.session import StreamSession
+
+    class _SimpleTok:
+        def __init__(self) -> None:
+            self._vocab: Dict[str, int] = {
+                "<|vision_start|>": VISION_START_ID,
+                "<|vision_end|>": VISION_END_ID,
+                "<|image_pad|>": IMAGE_TOKEN_ID,
+                "<|video_pad|>": VIDEO_TOKEN_ID,
+                "<|im_end|>": 151645,
+                "<think>": 151667,
+                "</think>": 151668,
+            }
+            self.eos_token_id = 151645
+            self._next = 248077
+            self._rev: Dict[int, str] = {v: k for k, v in self._vocab.items()}
+
+        def get_vocab(self) -> Dict[str, int]:
+            return dict(self._vocab)
+
+        def add_special_tokens(self, d: Dict[str, List[str]]) -> int:
+            added = 0
+            for t in d.get("additional_special_tokens", []):
+                if t not in self._vocab:
+                    self._vocab[t] = self._next
+                    self._rev[self._next] = t
+                    self._next += 1
+                    added += 1
+            return added
+
+        def __len__(self) -> int:
+            return len(self._vocab)
+
+        def convert_tokens_to_ids(self, tok: str) -> Optional[int]:
+            return self._vocab.get(tok)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
+            del add_special_tokens
+            ids: List[int] = []
+            i = 0
+            specials = sorted(self._vocab.keys(), key=len, reverse=True)
+            while i < len(text):
+                matched = False
+                for sp in specials:
+                    if text.startswith(sp, i):
+                        ids.append(self._vocab[sp])
+                        i += len(sp)
+                        matched = True
+                        break
+                if not matched:
+                    ch = text[i]
+                    if ch not in self._vocab:
+                        tid = 1000 + len(self._vocab)
+                        self._vocab[ch] = tid
+                        self._rev[tid] = ch
+                    ids.append(self._vocab[ch])
+                    i += 1
+            return ids
+
+        def decode(self, ids: List[int], skip_special_tokens: bool = False) -> str:
+            del skip_special_tokens
+            return "".join(self._rev.get(int(i), "") for i in ids)
+
+    class _SayThenWaitLM(torch.nn.Module):
+        def __init__(self, tok: _SimpleTok, pt: Any) -> None:
+            super().__init__()
+            self.embed = torch.nn.Embedding(DEFAULT_QWEN_VOCAB_SIZE, 16)
+            self._seq = tok.encode("<|say|>Ready.<|/say|>", add_special_tokens=False)
+            self._pt = pt
+            self._ptr = 0
+            self._armed = True
+
+        def get_input_embeddings(self) -> torch.nn.Embedding:
+            return self.embed
+
+        def forward(self, inputs_embeds: torch.Tensor, attention_mask: torch.Tensor, **kwargs: Any) -> Any:
+            del attention_mask, kwargs
+            if self._armed:
+                if inputs_embeds.shape[1] > 1:
+                    nxt = self._seq[0]
+                    self._ptr = 1
+                elif self._ptr < len(self._seq):
+                    nxt = self._seq[self._ptr]
+                    self._ptr += 1
+                    if self._ptr >= len(self._seq):
+                        self._armed = False
+                else:
+                    nxt = self._pt.wait_id
+            else:
+                nxt = self._pt.wait_id
+            logits = torch.full((1, inputs_embeds.shape[1], DEFAULT_QWEN_VOCAB_SIZE), -10.0)
+            logits[:, -1, nxt] = 10.0
+
+            class _Out:
+                pass
+
+            out = _Out()
+            out.logits = logits
+            out.past_key_values = ("kv",)
+            return out
+
+    tok = _SimpleTok()
+    pt = bind_protocol_tokens(tok)
+    vit = FrozenStaticPairViT(MockVisualEncoder(hidden_size=16), model_id="mock-vit")
+    lm = _SayThenWaitLM(tok, pt)
+    runner = StatefulSessionRunner(lm, tok, pt, vit=vit, config=RunnerConfig(grid_hw=(4, 8)))
+    assert runner.compactor.config.compaction_mode == "c2_watermark_rich_dialogue"
+    session = StreamSession(runner, goal="Check status", target_size=(256, 128))
+
+    class _RealSessionAgent:
+        def session(self, **kwargs: Any) -> StreamSession:
+            del kwargs
+            return session
+
+    lp = LocalPyTorchBackend(agent=_RealSessionAgent(), target_size=(256, 128))
+    lp.connect(goal="Check status", mode="gui")
+    turn = lp.step_frame(_make_solid_image((50, 70, 90), size=(256, 128)), timestamp_s=0.0)
+    assert turn.mode == "say"
+    assert session.compaction_count == 0
+    assert any("User: Check status" in line for line in runner.dialogue_history)
+    assert any("Assistant: <|say|>Ready.<|/say|>" in line for line in runner.dialogue_history)
+
+    lp.compact()
+    assert session.compaction_count == 1
+    assert runner.compactor.metrics.compaction_count == 1
     lp.close()
 

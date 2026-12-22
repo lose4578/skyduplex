@@ -44,7 +44,7 @@ CompactionMode = Literal[
 class CompactionConfig:
     """Thresholds and budgets for `16K` single-step synchronous compaction (Ablation C `c1/c2/c3`)."""
 
-    compaction_mode: CompactionMode = "c1_legacy_stale3"
+    compaction_mode: CompactionMode = "c2_watermark_rich_dialogue"
     context_window: int = 16384
     soft_watermark_ratio: float = 0.75  # 12,288 tokens
     hard_watermark_ratio: float = 0.95  # 15,564 tokens

@@ -825,7 +825,16 @@ def test_sync_compactor_watermarks_and_5_section_s0_reset() -> None:
 
     tok = DummyQwenTokenizer()
     pt = bind_protocol_tokens(tok)
-    comp = SyncCompactor(CompactionConfig(context_window=16384))
+    # Default config is c2_watermark_rich_dialogue: watermark-only (no early stale_keyframes eviction)
+    comp_default = SyncCompactor(CompactionConfig(context_window=16384))
+    assert comp_default.config.compaction_mode == "c2_watermark_rich_dialogue"
+    assert comp_default.config.preserves_dialogue_history is True
+    assert comp_default.should_compact(seq_len=5000, is_safe_point=True, stale_keyframes=5, is_qwen4=False) == (False, "")
+    assert comp_default.should_compact(seq_len=5000, is_safe_point=True, stale_keyframes=5, is_qwen4=True) == (False, "")
+    assert comp_default.should_compact(seq_len=12288, is_safe_point=True) == (True, "soft_safe_point")
+
+    # Legacy c1_legacy_stale3 retains early Qwen4/Qwen3.5 stale_keyframes trigger
+    comp = SyncCompactor(CompactionConfig(compaction_mode="c1_legacy_stale3", context_window=16384))
 
     assert comp.should_compact(seq_len=10000, is_safe_point=True) == (False, "")
     assert comp.should_compact(seq_len=12288, is_safe_point=False) == (False, "")
@@ -1101,7 +1110,18 @@ def test_regressions_52_agentnet_holdout_schema_and_stale_keyframes(tmp_path) ->
     model = _MockCausalMROPEModel(vocab_size=DEFAULT_QWEN_VOCAB_SIZE, hidden_dim=16)
     grid_hw = (4, 8)
     base = _make_base_grid(4, 8, 16)
-    runner = StatefulSessionRunner(model, tok, pt, config=RunnerConfig(grid_hw=grid_hw, is_qwen4=True))
+    from skydive.runner import CompactionConfig
+
+    runner = StatefulSessionRunner(
+        model,
+        tok,
+        pt,
+        config=RunnerConfig(
+            grid_hw=grid_hw,
+            is_qwen4=True,
+            compaction_config=CompactionConfig(compaction_mode="c1_legacy_stale3"),
+        ),
+    )
 
     # 1st keyframe is active -> 0 stale keyframes
     runner.start_session(initial_frame_embeds=base, timestamp_sec=0.0)
@@ -1200,7 +1220,7 @@ def test_qwen35_stale_keyframes_and_goal_switch_compaction() -> None:
     """
     from skydive.runner import CompactionConfig, RunnerConfig, StatefulSessionRunner, SyncCompactor
 
-    comp = SyncCompactor(CompactionConfig(context_window=16384))
+    comp = SyncCompactor(CompactionConfig(compaction_mode="c1_legacy_stale3", context_window=16384))
     # Non-Qwen4 (Qwen3.5-4B): stale_keyframes=2 does NOT compact; stale_keyframes=3 DOES at safe point
     assert comp.should_compact(seq_len=5000, is_safe_point=True, stale_keyframes=2, is_qwen4=False) == (False, "")
     assert comp.should_compact(seq_len=5000, is_safe_point=False, stale_keyframes=3, is_qwen4=False) == (False, "")
@@ -1228,8 +1248,17 @@ def test_qwen35_stale_keyframes_and_goal_switch_compaction() -> None:
     grid_hw = (4, 8)
     base = _make_base_grid(4, 8, 16)
 
-    # Part A: 3 stale keyframes -> next safe point (wait heartbeat) compacts synchronously!
-    runner = StatefulSessionRunner(model, tok, pt, config=RunnerConfig(grid_hw=grid_hw, is_qwen4=False))
+    # Part A: 3 stale keyframes -> next safe point (wait heartbeat) compacts synchronously (c1_legacy_stale3)!
+    runner = StatefulSessionRunner(
+        model,
+        tok,
+        pt,
+        config=RunnerConfig(
+            grid_hw=grid_hw,
+            is_qwen4=False,
+            compaction_config=CompactionConfig(compaction_mode="c1_legacy_stale3"),
+        ),
+    )
     runner.start_session(initial_frame_embeds=base, timestamp_sec=0.0, user_goal="Goal 1")
     assert runner.stale_keyframes == 0
     _, _, c1 = runner.ingest_frame_embeds(-base, timestamp_sec=1.0, force_keyframe=True)
@@ -1718,16 +1747,17 @@ def test_p0_p1_atomic_act_eos_note_reset_and_s4_compaction_format() -> None:
     sil.reset()
     assert sil.goal_stack == [] and sil.next_wait_delay_sec == pytest.approx(0.25) and sil.mode == "active"
 
-    # Trigger compaction inside decode_micro_turn() to verify compaction_ms > 0 while decode_ms excludes compaction
+    # Trigger C2 soft-watermark compaction inside decode_micro_turn() to verify compaction_ms > 0 while decode_ms excludes compaction
+    runner_note.compactor.config.context_window = max(64, int(runner_note.seq_len))
     runner_note.ingest_frame_embeds(-base, timestamp_sec=1.0, force_keyframe=True)
-    runner_note.ingest_frame_embeds(base, timestamp_sec=2.0, force_keyframe=True)
-    runner_note.ingest_frame_embeds(-base, timestamp_sec=3.0, force_keyframe=True)
     runner_note.guard.evaluate(
         ActionStep(action_type=ActionType.KEY, params={"key": "Enter"}),
         timestamp_sec=3.1,
         pre_act_embeds=None,
         fresh_embeds=None,
     )
+    # Push seq_len over 75% soft watermark so post-turn wait triggers C2 compaction cleanly
+    runner_note.seq_len = max(runner_note.seq_len, runner_note.compactor.config.soft_watermark_tokens)
     _prime(runner_note, [pt.wait_id])
     out_comp = runner_note.decode_micro_turn()
     assert out_comp.compacted is True

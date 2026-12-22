@@ -646,9 +646,14 @@ def _force_compact_transformers_session(session: Any) -> Tuple[bool, int, int]:
     runner = getattr(session, "runner", None)
     if runner is None:
         if hasattr(session, "compact") and callable(session.compact):
-            session.compact()
-            return True, int(getattr(session, "kv_len", 0)), int(getattr(session, "compaction_count", 0))
+            ok = session.compact()
+            compacted = True if ok is None else bool(ok)
+            return compacted, int(getattr(session, "kv_len", 0)), int(getattr(session, "compaction_count", 0))
         return False, int(getattr(session, "kv_len", 0)), int(getattr(session, "compaction_count", 0))
+
+    if hasattr(runner, "compact_now") and callable(runner.compact_now):
+        prefix = runner.compact_now(reason="manual_control")
+        return (prefix is not None), int(session.kv_len), int(session.compaction_count)
 
     if runner.last_seen_frame_embeds is None:
         return False, int(session.kv_len), int(session.compaction_count)
@@ -669,9 +674,14 @@ def _force_compact_transformers_session(session: Any) -> Tuple[bool, int, int]:
         completed_goals=getattr(runner, "completed_goals", ()),
         dialogue_lines=getattr(runner, "dialogue_history", ()),
     )
+    runner.cursor.grid_hw = (
+        int(runner.last_seen_frame_embeds.shape[0]),
+        int(runner.last_seen_frame_embeds.shape[1]),
+    )
     runner.cursor.cursor = prefix.next_cursor
     runner.cursor.seq_pos = prefix.next_seq_pos
     runner.gate.reset(belief_ref=runner.last_seen_frame_embeds)
+    runner.active_zoom_bbox = None
     runner.has_active_keyframe = True
     runner.stale_keyframes = 0
     runner._forward_chunk(

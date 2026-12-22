@@ -53,6 +53,13 @@ from skydive.protocol.effort import (
     validate_effort_for_model_family,
 )
 from skydive.protocol.ir import ActionStep, ActionType, CoordConfig, map_zoom_to_global, parse_action_text
+from skydive.protocol.rendering import (
+    build_deterministic_progress_note,
+    render_action_ledger_section,
+    render_dialogue_history_section,
+    render_goal_stack_section,
+    render_system_prefix,
+)
 from skydive.protocol.ticks import AckStatus, format_ack_text, format_timestamp
 from skydive.protocol.tokens import (
     ACT_END,
@@ -1013,9 +1020,15 @@ class LocalGGUFBackend(MacAgentBackend):
         jpeg_quality: int = 80,
         temperature: float = 0.0,
         max_tokens: int = 128,
+        compaction_mode: Literal[
+            "c1_legacy_stale3",
+            "c2_watermark_rich_dialogue",
+            "c3_watermark_model_note",
+        ] = "c2_watermark_rich_dialogue",
         soft_watermark_ratio: float = 0.75,
         max_stale_keyframes: int = 3,
         max_ledger_entries: int = 32,
+        max_dialogue_entries: int = 32,
         tau_target_changed: float = 0.06,
         tau_cell_l1: float = 0.03,
         tau_cell_cos: float = 0.015,
@@ -1047,9 +1060,15 @@ class LocalGGUFBackend(MacAgentBackend):
         self.jpeg_quality = int(jpeg_quality)
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
+        self.compaction_mode: Literal[
+            "c1_legacy_stale3",
+            "c2_watermark_rich_dialogue",
+            "c3_watermark_model_note",
+        ] = compaction_mode
         self.soft_watermark_ratio = float(soft_watermark_ratio)
         self.max_stale_keyframes = int(max_stale_keyframes)
         self.max_ledger_entries = int(max_ledger_entries)
+        self.max_dialogue_entries = int(max_dialogue_entries)
         self.tau_target_changed = float(tau_target_changed)
         self.coord_config = coord_config
         self.startup_timeout_s = float(startup_timeout_s)
@@ -1082,8 +1101,9 @@ class LocalGGUFBackend(MacAgentBackend):
         self.system_prompt: str = system_prompt or GUI_SYSTEM_PROMPT
         self.reasoning_effort: Optional[ReasoningEffort] = None
         self.goal_stack: List[str] = []
+        self.dialogue_history: List[str] = []
         self.action_ledger: List[_LedgerEntry] = []
-        self._progress_note: str = "Session started."
+        self._progress_note: str = ""
         self._prompt_history: str = ""
         self._multimodal_data: List[str] = []
         self._media_marker: str = "<__media__>"
@@ -1215,33 +1235,58 @@ class LocalGGUFBackend(MacAgentBackend):
                 prefix += f"{ts0}{g}\n"
         return prefix
 
+    @property
+    def _preserves_dialogue_history(self) -> bool:
+        return self.compaction_mode in ("c2_watermark_rich_dialogue", "c3_watermark_model_note")
+
+    def _record_assistant_say(self, raw_text: str, timestamp_s: float) -> None:
+        if SAY_START in raw_text:
+            say_idx = raw_text.find(SAY_START)
+            say_span = raw_text[say_idx:].strip()
+            if say_span:
+                self.dialogue_history.append(
+                    f"{format_timestamp(timestamp_s)} Assistant: {say_span}"
+                )
+
     def _build_5_section_prefix(self, timestamp_s: float, *, include_media_marker: bool) -> str:
         """Build deterministic 5-section compacted prefix matching ``SyncCompactor``."""
-        sec1 = build_streaming_system_prefix(
+        sec1 = render_system_prefix(
             self.system_prompt,
             reasoning_effort=self.reasoning_effort,
             model_family=self.model_family,
         )
-        goals_body = "\n".join(f"- {g}" for g in self.goal_stack) if self.goal_stack else "- (none)"
-        sec2 = f"[Goal Stack (verbatim)]\n{goals_body}\n"
+        sec2 = render_goal_stack_section(self.goal_stack)
+        sec_dlg = (
+            render_dialogue_history_section(
+                self.dialogue_history,
+                max_entries=self.max_dialogue_entries,
+            )
+            if self._preserves_dialogue_history
+            else ""
+        )
 
-        recent = self.action_ledger[-self.max_ledger_entries :]
-        ledger_body = "\n".join(e.format_line() for e in recent) if recent else "(no prior actions)"
-        sec3 = f"[Action Receipt Ledger]\n{ledger_body}\n"
+        ledger_lines = [e.format_line() for e in self.action_ledger]
+        sec3 = render_action_ledger_section(
+            ledger_lines,
+            max_entries=self.max_ledger_entries,
+        )
 
         note_clean = self._progress_note.strip()
         if note_clean.startswith(NOTE_START):
             note_clean = note_clean[len(NOTE_START) :]
         if note_clean.endswith(NOTE_END):
             note_clean = note_clean[: -len(NOTE_END)]
-        sec4 = f"{NOTE_START}{note_clean.strip()}{NOTE_END}\n"
+        note_clean = note_clean.strip()
+        if not note_clean:
+            note_clean = build_deterministic_progress_note(ledger_lines=ledger_lines)
+        sec4 = f"{NOTE_START}{note_clean}{NOTE_END}\n"
 
         ts_str = format_timestamp(timestamp_s)
         if include_media_marker:
             sec5 = f"{ts_str}{self._media_marker}"
         else:
             sec5 = f"{ts_str}"
-        return sec1 + sec2 + sec3 + sec4 + sec5
+        return sec1 + sec2 + sec_dlg + sec3 + sec4 + sec5
 
     def _perform_compaction(
         self,
@@ -1298,8 +1343,9 @@ class LocalGGUFBackend(MacAgentBackend):
 
         self.gate.reset()
         self.goal_stack = [goal] if goal else []
+        self.dialogue_history = [f"{format_timestamp(0.0)} User: {goal}"] if goal else []
         self.action_ledger.clear()
-        self._progress_note = "Session started."
+        self._progress_note = ""
         self._next_img_id = 1
         self._next_action_seq = 1
         self._next_ack_id = 1
@@ -1513,11 +1559,15 @@ class LocalGGUFBackend(MacAgentBackend):
         img_id: Optional[int] = None
         vis_tokens_fed = 0
 
-        # Check proactive 5-section compaction triggers BEFORE ingesting frame
-        should_compact = (
-            self._estimated_tokens >= self._soft_watermark_tokens
-            or (self.max_stale_keyframes > 0 and self._stale_keyframes >= self.max_stale_keyframes)
+        # Check proactive 5-section compaction triggers BEFORE ingesting frame.
+        # c2/c3 are strictly watermark-driven (disable legacy stale_keyframes=3 eviction).
+        watermark_hit = self._estimated_tokens >= self._soft_watermark_tokens
+        stale_hit = (
+            self.compaction_mode == "c1_legacy_stale3"
+            and self.max_stale_keyframes > 0
+            and self._stale_keyframes >= self.max_stale_keyframes
         )
+        should_compact = watermark_hit or stale_hit
 
         if should_compact:
             t_comp = time.perf_counter()
@@ -1600,6 +1650,7 @@ class LocalGGUFBackend(MacAgentBackend):
 
         if note_text:
             self._progress_note = note_text
+        self._record_assistant_say(raw_text, timestamp_s)
 
         # Keep prompt history continuous for KV prefix reuse
         if raw_text:
@@ -1752,6 +1803,7 @@ class LocalGGUFBackend(MacAgentBackend):
         action, self._active_zoom_bbox = _resolve_zoom_action_step(action, self._active_zoom_bbox)
         if note_text:
             self._progress_note = note_text
+        self._record_assistant_say(raw_text, timestamp_s)
         if raw_text:
             self._prompt_history += raw_text
             if self.api_mode == "openai":
@@ -1849,7 +1901,9 @@ class LocalGGUFBackend(MacAgentBackend):
         if not cleaned:
             return
         self.goal_stack.append(cleaned)
-        line = f"{format_timestamp(timestamp_s)}{cleaned}\n"
+        ts_str = format_timestamp(timestamp_s)
+        self.dialogue_history.append(f"{ts_str} User: {cleaned}")
+        line = f"{ts_str}{cleaned}\n"
         self._prompt_history += line
         self._estimated_tokens += self._estimate_text_tokens(line)
         if self.api_mode == "openai":
@@ -2142,10 +2196,14 @@ class LocalPyTorchBackend(MacAgentBackend):
         del action_seq, timestamp_s, dispatched, error
 
     def compact(self) -> None:
-        if self._session is not None and hasattr(self._session, "runner"):
-            runner = self._session.runner
-            if hasattr(runner, "compact_now"):
-                runner.compact_now()
+        if self._session is None:
+            return
+        if hasattr(self._session, "compact") and callable(self._session.compact):
+            self._session.compact()
+            return
+        runner = getattr(self._session, "runner", None)
+        if runner is not None and hasattr(runner, "compact_now") and callable(runner.compact_now):
+            runner.compact_now(reason="manual_compact")
 
     def close(self) -> None:
         if self._session is not None:
