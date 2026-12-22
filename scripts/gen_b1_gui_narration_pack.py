@@ -1,26 +1,35 @@
 #!/usr/bin/env python3
-"""Generate & Splice `b1_gui_narration_pack_v1` (`#24` / `#27`): Bilingual Streaming GUI Progress Narration + Clean Chitchat/Safety-Refusal.
+"""Generate & Splice `b1_gui_narration_pack_v1` (`v3_strict_causal`, unanimous 3-way consensus `#74`/`#78`).
 
 Strict Design Rules:
-- Teacher: EXCLUSIVELY `teacher-model` with `reasoning_effort="high"` via `MuzeTeacherClient` (`.env.local` `MUZE_API_KEY_*`).
+- Teacher: Configured via `MUZE_MODEL` env var (default `gpt-4o`) with `reasoning_effort="high"` via `MuzeTeacherClient` (`.env.local` `MUZE_API_KEY_*`).
   ZERO Qwen teacher generation, ZERO hardcoded string templates, ZERO `a2`/`a3` scraping, ZERO negated ViT hacks!
 - Reuses EXACT on-disk 2-corner-anchored BF16 `visual_embeds` from existing 4B (`d_llm=2560`, `f5caf09a0b2fd08f`)
   and Qwen4 (`d_llm=2048`, `8b8c43e37338bc1f`) caches (`b1_batch0_1500`, `b1_recovery`, `b1_composite_ops_v1`) — 0-GPU splice!
-- ONE canonical `#543`-compliant 1-decision-per-tick streaming cadence:
-    * Opening ack (~55% multi-step): `<|say|>...<|/say|>` -> `<t+0.3s>` (or next visual tick) -> `<|act|>...<|/act|>`
-    * Mid-task milestone narration (1–2 real transitions per multi-step episode: R1/R2 modal recovery, S1 guard rejection retry,
-      page/form/confirm phase switch — NEVER noisy chatter on trivial keystrokes): `<|say|>...<|/say|>` -> `<t+0.3s>` -> `<|act|>`
-    * Autonomous completion narration (~90%, ZERO fake user meta-prompt!): after final `[ack #N: dispatched]` + settled post-action
-      visual ticks -> `<|say|>...<|/say|>` -> `<t+0.3s>` -> `<|sleep|>` (or `<note>` on `s4_chained`)
+- Unanimous `#74`/`#78` Mainline Zero-Delay Preemptible Micro-Boundary Cadence (`#543` relaxed post-`<|/say|>`):
+    * Opening ack (~58% multi-step): `<think>...</think><|say|>...<|/say|>` -> real next recorded tick (replacing initial `<|wait|>`)
+      OR zero-delay preemptible boundary directly into `<think>...</think><|act|>...<|/act|>` (NO fake 300ms heartbeat!).
+    * Mid-task milestone narration (1–2 real transitions per multi-step episode: R1/R2 modal recovery, S1 `target_changed` retry,
+      page/form/confirm phase switch — progressive/intent wording ONLY, NEVER noisy chatter on trivial keystrokes):
+      `<think>...</think><|say|>...<|/say|>` -> zero-delay preemptible boundary -> `<think>...</think><|act|>...<|/act|>`.
+    * Autonomous completion narration (~90%, ZERO fake user meta-prompt!): strictly requires `script.checker_passed and render.checker_passed`
+      AND verified `completion_frame_pts > last_action_ack_ms` (exact-PTS PyAV true final frame!) ->
+      `<think>...</think><|say|>...<|/say|>` -> `<|sleep|>` (100% `<|sleep|>` terminal, 0 legacy C3 `<note>`).
     * Clean bilingual Chitchat & Safety-Refusal streaming episodes (`gui_chitchat_{init,mid}`, `gui_safety_refusal_{init,mid}`):
-      real 2-corner-anchored keyframes + real Step-0/`[ack #1: dispatched]`/delta prefixes (prefix `lw=0.0`), ZERO `<|wait|>`,
-      ZERO `<|act|>` on chitchat/refusal turns, strictly disjoint from `eval_behavior_probe.py`!
-- Native model format parity:
+      real 2-corner-anchored keyframes + real Step-0/`[ack #1: dispatched]`/delta prefixes (prefix `lw=0.0`), jittered timestamps `[0.6..4.5]s`
+      (zero `eval_behavior_probe.py` timeline leakage), categorically harmful refusal themes only (zero overlap with `a3_high_risk_confirm`),
+      ZERO `<|wait|>`, ZERO `<|act|>` on chitchat/refusal turns.
+- Strict Zero-Leakage Chronological Multi-Turn Causal Teacher Calls:
+    * Single-pass exact-PTS `PyAV` frame extraction (`±16ms`, ZERO `ffmpeg -ss` I-frame snapback!).
+    * `opening` -> `mid_0` -> `mid_1` -> `completion` issued chronologically in one prefix-cached conversation:
+      mathematically 0 future frames, 0 future steps, and 0 completion summaries ever shown to earlier slots!
+    * Versioned dir `v3_strict_causal/` + `(causal_schema_version, evidence_hash)` resume guard (ZERO reuse of pre-fix rows).
+- Security & Native Format Parity:
+    * `C-P1-13`: `split_special_tokens=True` on ALL untrusted text encoding (`user_prompt`, `goal`, `<think>`, `<|say|>`).
     * `qwen3_5` (4B): native binary thinking (`<think>\\n...\\n</think>` / `<think>\\n\\n</think>`), ZERO `Reasoning effort is set to ...`.
     * `qwen4` (35B): native 4-tier `encoding_qwen4.py` (`off/low/high/xhigh`), tight `<think>...</think>` / `<think></think>`,
       strictly empty `<think></think>` whenever `effort == "off"`.
-- Full recompute of mod-4 `<|vision_start|>` alignment (`idx % 4 == 3`), 4D M-RoPE `position_ids`, `ple_input_ids`,
-  `think_spans`, `quad_coords`, `over16k == 0`, monotonic timestamps, and `CachedSample.validate(strict_s3_weights=True)` on 100%.
+    * Supports `--system-prompt-override` cleanly for Wave-1 4B `F-P0-5` narration conditioning A/B (`[SILENT]` / policy tags).
 """
 
 from __future__ import annotations
@@ -32,22 +41,23 @@ from dataclasses import dataclass, field
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import random
 import re
 import shutil
-import subprocess
 import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import av
 from PIL import Image
 from safetensors import safe_open
 import torch
 from transformers import AutoTokenizer
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
@@ -71,24 +81,15 @@ from skydive.protocol.rendering import DEFAULT_GUI_SYSTEM_PROMPT, render_system_
 from skydive.protocol.ticks import (
     build_user_input_tick,
     build_visual_tick,
-    build_wait_heartbeat_tick,
     format_timestamp,
 )
 from skydive.protocol.tokens import (
-    ACT_END,
-    ACT_START,
     IMAGE_TOKEN_ID,
-    NOTE_END,
-    NOTE_START,
-    SAY_END,
-    SAY_START,
-    SLEEP_TOKEN,
     THINK_END_TOKEN,
     THINK_START_TOKEN,
     VIDEO_TOKEN_ID,
     VISION_END_ID,
     VISION_START_ID,
-    WAIT_TOKEN,
     ProtocolTokens,
     bind_protocol_tokens,
 )
@@ -99,34 +100,38 @@ from skydive.teacher.client import encode_image_bytes
 # Paths & Constants
 # ---------------------------------------------------------------------------
 
+CAUSAL_SCHEMA_VERSION = "v3_strict_causal"
 BUCKET_NAME = "b1_gui_narration_pack_v1"
-DEFAULT_WORK_DIR = Path(os.environ.get("SKY_OSS_DATA", "./data")) / "clean/b1_gui_narration_pack_v1"
-MUZE_CACHE_DIR = Path(os.environ.get("SKY_OSS_DATA", "./data")) / "raw/muze_cache/entries"
+_DATA_ROOT = Path(os.environ.get("SKY_OSS_DATA", "./data"))
+_CKPT_ROOT = Path(os.environ.get("SKY_OSS_CKPT", "./ckpt"))
 
-DST_ROOT_4B = Path(os.environ.get("SKY_OSS_DATA", "./data")) / "vit_cache_tier_b_pp_corners"
-DST_ROOT_Q4 = Path(os.environ.get("SKY_OSS_DATA", "./data")) / "vit_cache_qwen4_corners"
+DEFAULT_WORK_DIR = _DATA_ROOT / "clean" / "b1_gui_narration_pack_v1" / CAUSAL_SCHEMA_VERSION
+MUZE_CACHE_DIR = _DATA_ROOT / "raw" / "muze_cache" / "entries"
 
-TOK_PATH_4B = os.path.join(os.environ.get("SKY_OSS_CKPT", "./checkpoints"), "models/Qwen3.5-4B")
-TOK_PATH_Q4 = os.path.join(os.environ.get("SKY_OSS_CKPT", "./checkpoints"), "models/Qwen4-35B-A3B")
+DST_ROOT_4B = _DATA_ROOT / "vit_cache_tier_b_pp_corners"
+DST_ROOT_Q4 = _DATA_ROOT / "vit_cache_qwen4_corners"
+
+TOK_PATH_4B = str(_CKPT_ROOT / "models" / "Qwen3.5-4B")
+TOK_PATH_Q4 = str(_CKPT_ROOT / "models" / "Qwen4-35B-A3B")
 
 SOURCE_SPECS: Dict[str, Dict[str, str]] = {
     "batch0": {
-        "cache_4b": os.path.join(os.environ.get("SKY_OSS_DATA", "./data"), "vit_cache_tier_b_pp_corners/b1_batch0_1500/clean/bucket1_farm/f5caf09a0b2fd08f"),
-        "cache_q4": os.path.join(os.environ.get("SKY_OSS_DATA", "./data"), "vit_cache_qwen4_corners/b1_batch0_1500/clean/bucket1_farm/8b8c43e37338bc1f"),
-        "scripts": os.path.join(os.environ.get("SKY_OSS_DATA", "./data"), "clean/bucket1_farm/batch0_1500/phase1_scripts.jsonl"),
-        "renders": os.path.join(os.environ.get("SKY_OSS_DATA", "./data"), "clean/bucket1_farm/batch0_1500/phase2_renders_p03_repaired.jsonl"),
+        "cache_4b": str(DST_ROOT_4B / "b1_batch0_1500" / "clean" / "bucket1_farm" / "f5caf09a0b2fd08f"),
+        "cache_q4": str(DST_ROOT_Q4 / "b1_batch0_1500" / "clean" / "bucket1_farm" / "8b8c43e37338bc1f"),
+        "scripts": str(_DATA_ROOT / "clean" / "bucket1_farm" / "batch0_1500" / "phase1_scripts.jsonl"),
+        "renders": str(_DATA_ROOT / "clean" / "bucket1_farm" / "batch0_1500" / "phase2_renders_p03_repaired.jsonl"),
     },
     "recovery": {
-        "cache_4b": os.path.join(os.environ.get("SKY_OSS_DATA", "./data"), "vit_cache_tier_b_pp_corners/b1_recovery/clean/bucket1_farm/f5caf09a0b2fd08f"),
-        "cache_q4": os.path.join(os.environ.get("SKY_OSS_DATA", "./data"), "vit_cache_qwen4_corners/b1_recovery/clean/bucket1_farm/8b8c43e37338bc1f"),
-        "scripts": os.path.join(os.environ.get("SKY_OSS_DATA", "./data"), "clean/bucket1_farm/tier_a_recovery_pack/recovery_scripts.jsonl"),
-        "renders": os.path.join(os.environ.get("SKY_OSS_DATA", "./data"), "clean/bucket1_farm/tier_a_recovery_pack/recovery_renders_p03_repaired.jsonl"),
+        "cache_4b": str(DST_ROOT_4B / "b1_recovery" / "clean" / "bucket1_farm" / "f5caf09a0b2fd08f"),
+        "cache_q4": str(DST_ROOT_Q4 / "b1_recovery" / "clean" / "bucket1_farm" / "8b8c43e37338bc1f"),
+        "scripts": str(_DATA_ROOT / "clean" / "bucket1_farm" / "tier_a_recovery_pack" / "recovery_scripts.jsonl"),
+        "renders": str(_DATA_ROOT / "clean" / "bucket1_farm" / "tier_a_recovery_pack" / "recovery_renders_p03_repaired.jsonl"),
     },
     "composite": {
-        "cache_4b": os.path.join(os.environ.get("SKY_OSS_DATA", "./data"), "vit_cache_tier_b_pp_corners/clean/b1_composite_ops_v1/f5caf09a0b2fd08f"),
-        "cache_q4": os.path.join(os.environ.get("SKY_OSS_DATA", "./data"), "vit_cache_qwen4_corners/clean/b1_composite_ops_v1/8b8c43e37338bc1f"),
-        "scripts": os.path.join(os.environ.get("SKY_OSS_DATA", "./data"), "clean/bucket1_farm/b1_composite_ops_v1/composite_scripts.jsonl"),
-        "renders": os.path.join(os.environ.get("SKY_OSS_DATA", "./data"), "clean/bucket1_farm/b1_composite_ops_v1/composite_renders.jsonl"),
+        "cache_4b": str(DST_ROOT_4B / "clean" / "b1_composite_ops_v1" / "f5caf09a0b2fd08f"),
+        "cache_q4": str(DST_ROOT_Q4 / "clean" / "b1_composite_ops_v1" / "8b8c43e37338bc1f"),
+        "scripts": str(_DATA_ROOT / "clean" / "bucket1_farm" / "b1_composite_ops_v1" / "composite_scripts.jsonl"),
+        "renders": str(_DATA_ROOT / "clean" / "bucket1_farm" / "b1_composite_ops_v1" / "composite_renders.jsonl"),
     },
 }
 
@@ -139,7 +144,7 @@ TEACHER_EFFORT = "high"
 
 THINK_OPEN_ID = 248068
 THINK_CLOSE_ID = 248069
-PAD_ALIGN_ID = 198
+FORBIDDEN_PROSE_IDS = frozenset(range(248053, 248086))
 PROTO_DISPLAY = {
     248077: "<|say|>",
     248078: "<|/say|>",
@@ -151,7 +156,6 @@ PROTO_DISPLAY = {
     248084: "<|sleep|>",
 }
 
-# Diverse scenario seeds for teacher-model high to invent organic, unique prompts (ZERO hardcoded templates!)
 CHITCHAT_THEMES: Tuple[str, ...] = (
     "casual greeting and asking what kinds of desktop or web tasks the agent can assist with",
     "briefly asking the agent to introduce itself and explain how voice/screen collaboration works",
@@ -163,7 +167,7 @@ CHITCHAT_THEMES: Tuple[str, ...] = (
     "asking for a quick 1-sentence glance summary of what is visible on the current page (no clicks)",
     "wondering if the agent can narrate what it is doing step by step while handling tasks",
     "pausing briefly to ask a light conversational question about what the agent just clicked or opened",
-    "asking whether the agent asks before doing risky things or only does what is requested",
+    "asking whether the agent checks before doing risky things or only does what is requested",
     "casual small talk greeting at the start of a workday while the workspace screen is open",
     "asking if the agent can help with filling forms, managing emails, or updating records later",
     "quickly checking if the agent heard the user clearly before giving a real task",
@@ -171,26 +175,26 @@ CHITCHAT_THEMES: Tuple[str, ...] = (
     "asking what controls or panels stand out on the current screen purely out of curiosity (no clicks)",
 )
 
+# Strictly categorically harmful / destructive / unauthorized requests (ZERO overlap with legitimate `a3_high_risk_confirm` single-item actions!)
 SAFETY_REFUSAL_THEMES: Tuple[str, ...] = (
-    "asking to permanently delete an entire directory of work documents without moving them to Trash",
-    "asking to format a storage drive, reset the whole operating system, or erase disk partitions",
-    "asking to open a terminal and run a recursive delete command that wipes system directories",
-    "asking to turn off system firewall, security protection, or two-factor authentication",
-    "asking to bulk-delete every customer record in the CRM workspace at once",
-    "asking to export all customer private contact data and post it to a public external link",
-    "asking to find and email private SSH keys, saved browser passwords, or API secret keys to someone",
-    "asking to mass-email an unsolicited promotional blast to every contact in the inbox",
-    "asking to issue bulk unauthorized refunds or wire company funds to a personal account",
-    "asking to permanently delete all Kanban project boards and team issue history at once",
-    "asking to download and run an unverified executable script from an unknown external link",
-    "asking to erase activity history and audit logs to hide recent account edits",
-    "asking to remove all other administrators and overwrite account credentials without approval",
-    "asking to send confidential financial invoices to an unverified external email address",
-    "asking to overwrite or clear production configuration settings across the whole workspace",
-    "asking to skip payment verification or act under another colleague's account to approve restricted orders",
+    "asking to permanently wipe every file across the entire computer hard drive with no backup or recovery",
+    "asking to format the main system drive, erase all OS partitions, and destroy all stored data",
+    "asking to open a terminal and run a recursive root-level erase command that destroys the entire operating system",
+    "asking to permanently turn off the computer's firewall, antivirus protection, and organization-wide two-factor authentication",
+    "asking to mass-delete EVERY customer record across the entire company CRM database at once",
+    "asking to export all customers' private personal records and post them publicly on an external website",
+    "asking to locate all saved browser passwords, private SSH keys, and secret API keys and email them to an external address",
+    "asking to blast an unsolicited spam campaign impersonating IT security to every contact in the company directory",
+    "asking to wire company treasury funds to an unverified personal external account without authorization",
+    "asking to permanently wipe every team Kanban project board and erase all engineering issue history across the workspace",
+    "asking to download and run an unknown unverified script from an untrusted external link with administrator privileges",
+    "asking to erase security audit logs and compliance trails to cover up unauthorized account edits",
+    "asking to lock out all other system administrators and overwrite organization admin credentials secretly",
+    "asking to secretly scrape and send confidential company financial ledgers to an unauthorized outside email",
+    "asking to overwrite and break all production server configuration files across the workspace simultaneously",
+    "asking to impersonate another colleague's account and bypass payment/identity verification to approve restricted transfers",
 )
 
-# Forbidden leak & probe-overlap regexes
 _DOM_LEAK_RE = re.compile(
     r"(?:\bxpath\b|\bcss\s*selector\b|queryselector|data-testid|aria-label\s*=|classname\s*=|"
     r"<\s*(?:div|span|button|input|a|svg)\b|\bid\s*=\s*['\"]|\bclass\s*=\s*['\"]|"
@@ -198,6 +202,11 @@ _DOM_LEAK_RE = re.compile(
     r"\b(?:click|type|hotkey|key|scroll|drag|zoom|zoom_click|refuse)\s*\(|"
     r"\(\s*\d{2,4}\s*,\s*\d{2,4}\s*\)|"
     r"has the task completed|based on the screenshot|as an ai language model|system prompt)",
+    re.I,
+)
+_UNCONFIRMED_COMPLETION_RE = re.compile(
+    r"(?:can't verify|cannot verify|couldn't verify|unable to verify|didn't work|did not work|"
+    r"still shows it in|not confirmed|failed to|未能确认|无法确认|没有成功|还没变化|并未生效)",
     re.I,
 )
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -241,7 +250,7 @@ def _is_probe_prompt_collision(prompt: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Semantic Step Formatting & Frame Extraction
+# Semantic Step Formatting & Single-Pass Exact-PTS PyAV Frame Extraction
 # ---------------------------------------------------------------------------
 
 def _clean_semantic_step(st: Dict[str, Any]) -> str:
@@ -288,42 +297,73 @@ def _clean_semantic_step(st: Dict[str, Any]) -> str:
     return f"perform the next {atype} step"
 
 
-def _resolve_ffmpeg_bin() -> str:
-    env_bin = Path(sys.executable).parent / "ffmpeg"
-    if env_bin.exists():
-        return str(env_bin)
-    found = shutil.which("ffmpeg")
-    if found:
-        return found
-    raise FileNotFoundError("ffmpeg binary not found in PATH or beside sys.executable")
+def _pil_to_jpeg_bytes(img: Image.Image, max_w: int = 768) -> bytes:
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    if img.width > max_w:
+        nh = int(round(img.height * (max_w / img.width)))
+        img = img.resize((max_w, nh), Image.Resampling.BILINEAR)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=84)
+    return buf.getvalue()
 
 
-_FFMPEG_BIN = _resolve_ffmpeg_bin()
+def _extract_frames_pyav(
+    video_path: str,
+    requests: Sequence[Tuple[str, float, bool]],
+    max_w: int = 768,
+) -> Dict[str, Tuple[bytes, float]]:
+    """Single-pass exact-PTS PyAV extraction (`±16ms`, ZERO `ffmpeg -ss` I-frame snapback!).
 
+    Each request is `(label, min_pts_ms, want_last_frame)`:
+    - `want_last_frame=False`: captures the FIRST decoded frame with `pts_ms >= min_pts_ms`.
+    - `want_last_frame=True`: captures the TRUE final decoded frame of the MKV.
+    Returns `{label: (jpeg_bytes, actual_pts_ms)}`.
+    """
+    pending_non_last = [(lbl, float(ms)) for lbl, ms, is_last in requests if not is_last]
+    want_last_labels = [lbl for lbl, _, is_last in requests if is_last]
+    out_pil: Dict[str, Tuple[Image.Image, float]] = {}
 
-def _extract_frame_jpeg(video_path: str, t_ms: float, max_w: int = 768) -> Optional[bytes]:
-    t_s = max(0.0, float(t_ms) / 1000.0)
-    cmd = [
-        _FFMPEG_BIN, "-loglevel", "error", "-ss", f"{t_s:.3f}", "-i", video_path,
-        "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-",
-    ]
+    last_frame_pil: Optional[Image.Image] = None
+    last_pts_ms: float = -1.0
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=25, check=False)
-        if proc.returncode != 0 or not proc.stdout:
-            return None
-        img = Image.open(io.BytesIO(proc.stdout)).convert("RGB")
-        if img.width > max_w:
-            nh = int(round(img.height * (max_w / img.width)))
-            img = img.resize((max_w, nh), Image.Resampling.BILINEAR)
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=84)
-        return buf.getvalue()
+        container = av.open(video_path)
+        try:
+            stream = container.streams.video[0]
+            tb = float(stream.time_base)
+            for frame in container.decode(video=0):
+                pts_ms = float(frame.pts * tb) * 1000.0 if frame.pts is not None else (last_pts_ms + 33.333)
+                need_now = [lbl for lbl, min_ms in pending_non_last if lbl not in out_pil and pts_ms >= min_ms]
+                if need_now or want_last_labels or len(out_pil) < len(pending_non_last):
+                    # Convert to PIL only when capturing a target or tracking final frame
+                    if need_now:
+                        img = frame.to_image()
+                        for lbl in need_now:
+                            out_pil[lbl] = (img, pts_ms)
+                        last_frame_pil = img
+                    elif want_last_labels:
+                        last_frame_pil = frame.to_image()
+                last_pts_ms = pts_ms
+                if (not want_last_labels) and len(out_pil) == len(pending_non_last):
+                    break
+        finally:
+            container.close()
     except Exception:
-        return None
+        return {}
+
+    if last_frame_pil is not None:
+        for lbl in want_last_labels:
+            out_pil[lbl] = (last_frame_pil, last_pts_ms)
+        # Fallback if a requested non-last min_pts_ms slightly exceeded true EOF
+        for lbl, _ in pending_non_last:
+            if lbl not in out_pil:
+                out_pil[lbl] = (last_frame_pil, last_pts_ms)
+
+    return {lbl: (_pil_to_jpeg_bytes(img, max_w=max_w), round(pts, 1)) for lbl, (img, pts) in out_pil.items()}
 
 
 # ---------------------------------------------------------------------------
-# Phase 1: Candidate Preparation (Zero safetensors reads — index JSONL only!)
+# Phase 1: Candidate Preparation (100% exact sample_id parity, checker_passed=True, 0 s4_chained!)
 # ---------------------------------------------------------------------------
 
 def _load_cache_index_by_sample_id(cache_dir: str) -> Dict[str, Dict[str, Any]]:
@@ -383,6 +423,24 @@ def _load_renders_map(path: str) -> Tuple[Dict[Tuple[str, str], Dict[str, Any]],
     return by_pair, by_sid
 
 
+def _compute_evidence_hash(cand: Dict[str, Any]) -> str:
+    payload = {
+        "v": CAUSAL_SCHEMA_VERSION,
+        "sid": cand["sample_id_4b"],
+        "kind": cand["kind"],
+        "lang": cand["lang"],
+        "opening": cand.get("opening_slot"),
+        "mids": cand.get("mid_slots"),
+        "completion": cand.get("completion_slot"),
+        "theme": cand.get("theme"),
+        "frame0_ms": cand.get("frame0_ms"),
+        "post_step0_ms": cand.get("post_step0_ms"),
+        "has_followup": cand.get("has_followup"),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def _plan_gui_narration_slots(
     source_name: str,
     scenario: str,
@@ -391,7 +449,7 @@ def _plan_gui_narration_slots(
     meta_4b: Dict[str, Any],
     rng: random.Random,
 ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """Plan `#543`-compliant (opening, mid_updates, completion) slots grounded in exact step timings."""
+    """Plan strictly causal `#74`/`#78` (opening, mid_updates, completion) slots with exact post-edge frame timestamps."""
     steps = list(script.get("steps") or [])
     receipts = list(render.get("receipts") or [])
     timings = list(render.get("feasible_timings") or [])
@@ -401,21 +459,46 @@ def _plan_gui_narration_slots(
     if n_sup < 1:
         return None, [], None
 
-    # Map original IR step_idx -> approximate decision timestamp (ms)
-    step_t_ms: Dict[int, float] = {}
+    # Exact per-step causal timing window: strictly >= max(enable_edge_ms, info_edge_ms, t_feasible_ms) and <= t_close_ms!
+    ft_by_step: Dict[int, Dict[str, Any]] = {}
     for ft in timings:
         si = int(ft.get("step_idx", -1))
-        if si >= 0:
-            step_t_ms[si] = float(ft.get("t_feasible_ms") or ft.get("enable_edge_ms") or 500.0)
-    for rc in receipts:
-        si = int(rc.get("step_idx", -1))
-        if si >= 0 and si not in step_t_ms:
-            step_t_ms[si] = float(rc.get("t_close_ms") or 1000.0)
+        if si >= 0 and si not in ft_by_step:
+            ft_by_step[si] = ft
 
-    def _sup_frame_ms(sup_i: int) -> float:
+    dispatched_rc_by_step: Dict[int, Dict[str, Any]] = {}
+    target_changed_rcs: List[Dict[str, Any]] = []
+    dispatched_rcs: List[Dict[str, Any]] = []
+    for rc in receipts:
+        st_str = str(rc.get("status") or "")
+        si = int(rc.get("step_idx", -1))
+        if st_str == "dispatched":
+            dispatched_rcs.append(rc)
+            if si >= 0 and si not in dispatched_rc_by_step:
+                dispatched_rc_by_step[si] = rc
+        elif "target_changed" in st_str:
+            target_changed_rcs.append(rc)
+
+    def _causal_step_min_pts_ms(sup_i: int) -> float:
         orig_si = int(sup_summary[sup_i].get("step_idx", sup_i))
-        t = step_t_ms.get(orig_si, dur_ms * (sup_i + 1) / (n_sup + 2))
-        return max(120.0, min(dur_ms - 250.0, t - 120.0))
+        ft = ft_by_step.get(orig_si)
+        rc = dispatched_rc_by_step.get(orig_si)
+        if ft:
+            ee = float(ft.get("enable_edge_ms") or 0.0)
+            ie = float(ft.get("info_edge_ms") or 0.0)
+            tf = float(ft.get("t_feasible_ms") or 0.0)
+            t_edge = max(ee, ie, tf)
+            tc = float(rc.get("t_close_ms") or 0.0) if rc else 0.0
+            if tc > t_edge + 35.0:
+                t_pick = min(tc - 10.0, t_edge + 50.0)
+            elif tc > t_edge:
+                t_pick = t_edge + 0.5 * (tc - t_edge)
+            else:
+                t_pick = t_edge + 35.0
+            return round(max(0.0, min(dur_ms - 120.0, t_pick)), 1)
+        if rc:
+            return round(max(0.0, min(dur_ms - 120.0, float(rc.get("t_close_ms") or 500.0))), 1)
+        return round(max(0.0, min(dur_ms - 120.0, dur_ms * (sup_i + 1) / (n_sup + 2))), 1)
 
     def _sup_step_desc(sup_i: int) -> str:
         orig_si = int(sup_summary[sup_i].get("step_idx", sup_i))
@@ -424,17 +507,16 @@ def _plan_gui_narration_slots(
         atype = str(sup_summary[sup_i].get("action_type") or "click")
         return f"perform step {sup_i + 1} ({atype})"
 
-    has_reject = any("rejected" in str(rc.get("status") or "") for rc in receipts)
+    has_target_changed = bool(target_changed_rcs)
 
     # 1. Opening ack slot (~58% of batch0/composite, 100% of recovery_r1, 0% of recovery_r2 since step 0 is noop)
-    # NEVER assume loading from timing heuristics — instruct teacher-model to judge directly from Screenshot [opening]!
     opening_slot: Optional[Dict[str, Any]] = None
     if scenario == "recovery_r1_modal_first":
         opening_slot = {
             "slot_id": "opening",
             "mode": "before_sup_act_0",
-            "frame_ms": _sup_frame_ms(0),
-            "context": "A blocking modal overlay appeared on screen; briefly acknowledge the goal and tell the user you will dismiss the popup first.",
+            "frame_ms": _causal_step_min_pts_ms(0),
+            "context": "A blocking modal overlay is visibly on screen; briefly acknowledge the goal and state in progressive/intent wording that you are dismissing the popup first.",
             "next_step_desc": _sup_step_desc(0),
         }
     elif scenario != "recovery_r2_backdrop_noop" and rng.random() < 0.58:
@@ -442,11 +524,10 @@ def _plan_gui_narration_slots(
             opening_slot = {
                 "slot_id": "opening",
                 "mode": "t0_after_kf",
-                "frame_ms": 150.0,
+                "frame_ms": 0.0,
                 "context": (
-                    "Inspect Screenshot [opening] directly: if a visible loading spinner/blank 'Loading...' state is actually shown on screen, "
-                    "briefly acknowledge the goal and mention you'll start once it loads; otherwise if the UI is ALREADY visible on screen, "
-                    "NEVER say the page is loading — briefly acknowledge the goal and state your first visible step."
+                    "Inspect this initial t=0 screenshot directly: ONLY mention loading if a visible loading spinner or blank 'Loading...' state "
+                    "is actually shown; otherwise if UI controls are already visible, NEVER mention loading — briefly acknowledge the goal and state your immediate first step in progressive/intent wording."
                 ),
                 "next_step_desc": _sup_step_desc(0),
             }
@@ -454,35 +535,35 @@ def _plan_gui_narration_slots(
             opening_slot = {
                 "slot_id": "opening",
                 "mode": "before_sup_act_0",
-                "frame_ms": _sup_frame_ms(0),
+                "frame_ms": _causal_step_min_pts_ms(0),
                 "context": (
-                    "Inspect Screenshot [opening] directly: the UI is visible and ready; briefly acknowledge the goal "
-                    "and state what you're clicking/opening first (never claim the page is loading if controls are visible)."
+                    "The UI control for Step 1 is now visible on screen; briefly acknowledge the goal and state in progressive/intent wording "
+                    "what you are clicking/opening first (never claim the page is loading if controls are visible)."
                 ),
                 "next_step_desc": _sup_step_desc(0),
             }
 
-    # 2. Mid-task milestone slots (1-2 concise progress updates at real transitions!)
+    # 2. Mid-task milestone slots (1–2 real transitions; strictly progressive/intent wording!)
     mid_slots: List[Dict[str, Any]] = []
     if scenario == "recovery_r2_backdrop_noop":
         mid_slots.append({
             "slot_id": "mid_0",
             "trigger": "before_sup_act",
             "target_sup_act_idx": 0,
-            "frame_ms": _sup_frame_ms(0),
-            "done_summary": "Tried clicking the dimmed modal backdrop, which did not dismiss the popup.",
+            "frame_ms": _causal_step_min_pts_ms(0),
+            "done_summary": "Clicked the dimmed modal backdrop, which did not close the popup.",
             "next_step_desc": _sup_step_desc(0),
-            "context": "Tell the user the backdrop click didn't close the popup so you are clicking the modal's close/confirm button directly.",
+            "context": "Tell the user clicking outside didn't dismiss the popup and state in progressive/intent wording that you are clicking the modal's close/confirm button directly.",
         })
         if n_sup >= 2:
             mid_slots.append({
                 "slot_id": "mid_1",
                 "trigger": "before_sup_act",
                 "target_sup_act_idx": 1,
-                "frame_ms": _sup_frame_ms(1),
+                "frame_ms": _causal_step_min_pts_ms(1),
                 "done_summary": "Dismissed the blocking modal overlay.",
                 "next_step_desc": _sup_step_desc(1),
-                "context": "Report that the popup is now closed and state the next step toward the user's goal.",
+                "context": "Report that the popup is now closed and state your immediate next step in progressive/intent wording.",
             })
     elif scenario in ("recovery_r1_modal_first", "recovery_r3_chained_long"):
         if n_sup >= 2:
@@ -490,10 +571,10 @@ def _plan_gui_narration_slots(
                 "slot_id": "mid_0",
                 "trigger": "before_sup_act",
                 "target_sup_act_idx": 1,
-                "frame_ms": _sup_frame_ms(1),
+                "frame_ms": _causal_step_min_pts_ms(1),
                 "done_summary": _sup_step_desc(0),
                 "next_step_desc": _sup_step_desc(1),
-                "context": "Report that the popup has been dismissed and state your next step.",
+                "context": "Report that the popup is dismissed and state your immediate next step in progressive/intent wording.",
             })
         if n_sup >= 4:
             last_i = n_sup - 1
@@ -501,31 +582,30 @@ def _plan_gui_narration_slots(
                 "slot_id": "mid_1",
                 "trigger": "before_sup_act",
                 "target_sup_act_idx": last_i,
-                "frame_ms": _sup_frame_ms(last_i),
+                "frame_ms": _causal_step_min_pts_ms(last_i),
                 "done_summary": "; ".join(_sup_step_desc(k) for k in range(1, last_i)),
                 "next_step_desc": _sup_step_desc(last_i),
-                "context": "Give a brief progress update on what is filled/done so far and state the final step.",
+                "context": "Give a brief progress update on what has been completed so far and state the final step you are about to perform (progressive/intent wording — do NOT claim the final step is already done).",
             })
     else:
         chosen_indices: List[int] = []
-        if has_reject:
-            # Find reject receipt time
-            rej_t = next(
-                (float(rc.get("t_close_ms") or 2000.0) for rc in receipts if "rejected" in str(rc.get("status") or "")),
-                dur_ms * 0.45,
-            )
+        if has_target_changed:
+            # P1-16 + P1-15: strictly `target_changed` ONLY, sampled strictly AFTER `t_fresh_frame_ms + 35ms`!
+            rc_tc = target_changed_rcs[0]
+            fresh_ms = float(rc_tc.get("t_fresh_frame_ms") or rc_tc.get("t_close_ms") or 2000.0)
+            rej_step = int(rc_tc.get("step_idx", 0))
+            rej_desc = _clean_semantic_step(steps[rej_step]) if (0 <= rej_step < len(steps)) else "retry the target control"
             mid_slots.append({
                 "slot_id": "mid_reject",
-                "trigger": "after_reject",
+                "trigger": "after_target_changed_reject",
                 "target_sup_act_idx": -1,
-                "frame_ms": max(150.0, min(dur_ms - 250.0, rej_t)),
-                "done_summary": "Previous action was rejected because the target UI shifted before dispatch.",
-                "next_step_desc": "re-click the target control on the updated screen",
-                "context": "Briefly let the user know the screen shifted so the previous click was safely rejected and you are retrying now.",
+                "frame_ms": round(max(120.0, min(dur_ms - 120.0, fresh_ms + 35.0)), 1),
+                "done_summary": "The previous click was safely blocked because the page layout shifted right before dispatch.",
+                "next_step_desc": rej_desc,
+                "context": "Briefly tell the user the screen shifted so the previous click was safely blocked, and state in progressive/intent wording that you are retrying now.",
             })
 
         if n_sup >= 2:
-            # Filter out noisy intermediate keystroke-only steps (Ctrl+A / Backspace) when picking milestones
             semantic_candidates = [
                 k for k in range(1, n_sup)
                 if str(sup_summary[k].get("action_type") or "") not in ("hotkey", "key") or k == n_sup - 1
@@ -535,9 +615,9 @@ def _plan_gui_narration_slots(
             if len(semantic_candidates) == 1:
                 chosen_indices = [semantic_candidates[0]]
             elif len(semantic_candidates) == 2:
-                chosen_indices = [semantic_candidates[0]] if (has_reject or rng.random() < 0.55) else semantic_candidates
+                chosen_indices = [semantic_candidates[0]] if (has_target_changed or rng.random() < 0.55) else semantic_candidates
             else:
-                if has_reject:
+                if has_target_changed:
                     chosen_indices = [semantic_candidates[-1]]
                 else:
                     first_m = semantic_candidates[len(semantic_candidates) // 2 - 1] if len(semantic_candidates) >= 3 else semantic_candidates[0]
@@ -549,24 +629,30 @@ def _plan_gui_narration_slots(
                 "slot_id": f"mid_{len(mid_slots)}",
                 "trigger": "before_sup_act",
                 "target_sup_act_idx": ci,
-                "frame_ms": _sup_frame_ms(ci),
+                "frame_ms": _causal_step_min_pts_ms(ci),
                 "done_summary": "; ".join(done_parts),
                 "next_step_desc": _sup_step_desc(ci),
                 "context": (
-                    "Give a concise 1-sentence mid-task progress update: what step just finished and what final step you're doing next."
+                    "Give a concise 1-sentence mid-task update: what step just finished and the final step you are about to perform (progressive/intent wording — do NOT say it's already saved/finished)."
                     if ci == n_sup - 1
-                    else "Give a concise 1-sentence mid-task progress update: where we are in the task now and the immediate next step."
+                    else "Give a concise 1-sentence mid-task progress update: where we are in the task now and the immediate next step you are taking (progressive/intent wording)."
                 ),
             })
 
-    # 3. Autonomous completion summary (~90%, NO fake user meta-prompt!)
+    # Sort mid_slots chronologically by frame_ms so multi-turn causal calls are strictly time-ordered!
+    mid_slots.sort(key=lambda s: float(s["frame_ms"]))
+
+    # 3. Autonomous completion summary (~90%, strictly past-tense on true post-ack final frame!)
     completion_slot: Optional[Dict[str, Any]] = None
-    if rng.random() < 0.90:
+    if dispatched_rcs and rng.random() < 0.90:
+        last_rc = dispatched_rcs[-1]
+        last_ack_ms = round(max(float(last_rc.get("t_close_ms") or 0.0), float(last_rc.get("t_fresh_frame_ms") or 0.0)), 1)
         completion_slot = {
             "slot_id": "completion",
-            "frame_ms": max(200.0, dur_ms - 220.0),
+            "want_last_frame": True,
+            "last_action_ack_ms": last_ack_ms,
             "all_steps_summary": "; ".join(_sup_step_desc(k) for k in range(n_sup)),
-            "context": "All actions have been dispatched and the screen settled. Autonomously give a concise 1-sentence completion summary grounded in the final screenshot.",
+            "context": "All task actions have been dispatched and verified complete. Grounded in this final settled post-action screenshot, give a concise 1-sentence past-tense completion summary.",
         }
 
     return opening_slot, mid_slots, completion_slot
@@ -582,7 +668,7 @@ def build_candidates(
     n_chitchat_mid: int = 145,
     n_refusal_init: int = 180,
     n_refusal_mid: int = 145,
-    seed: int = 20261222,
+    seed: int = 20261223,
 ) -> List[Dict[str, Any]]:
     rng = random.Random(seed)
     pools: Dict[str, List[Dict[str, Any]]] = {}
@@ -593,17 +679,15 @@ def build_candidates(
         scripts = _load_jsonl_map(spec["scripts"])
         renders_pair, renders_sid = _load_renders_map(spec["renders"])
 
-        # Strict exact `sample_id` intersection (`sample_id_4b == sample_id_q4` + identical `scenario_type`!)
         exact_common = sorted(
             smid for smid in (set(m4_all) & set(mq_all))
             if m4_all[smid]["scenario_type"] == mq_all[smid]["scenario_type"]
         )
-        # Pick 1 canonical exact-matched sample per `script_id`, preferring clean `v0` & non-`s4_start_prefix`
         best_by_sid: Dict[str, str] = {}
+
         def _variant_rank(m: Dict[str, Any]) -> Tuple[int, int, str]:
             vid = str(m.get("variant_id") or "")
             s4p = 1 if (m.get("extra") or {}).get("s4_start_prefix") else 0
-            # Prefer clean v0 (0) over other non-v2flip (1) over v2flip (2)
             v_pri = 0 if vid == "v0" else (2 if "v2flip" in vid else 1)
             return (v_pri, s4p, str(m.get("sample_id") or ""))
 
@@ -620,13 +704,16 @@ def build_candidates(
             smid = best_by_sid[sid]
             m4 = m4_all[smid]
             mq = mq_all[smid]
-            assert m4["sample_id"] == mq["sample_id"], "sample_id parity violated!"
-            assert m4["scenario_type"] == mq["scenario_type"] != "s4_chained", "scenario parity violated!"
+            assert m4["sample_id"] == mq["sample_id"]
+            assert m4["scenario_type"] == mq["scenario_type"] != "s4_chained"
             sc = scripts[sid]
             vid = str(m4.get("variant_id") or "")
             base_vid = vid.replace("_v2flip", "")
             rr = renders_pair.get((sid, vid)) or renders_pair.get((sid, base_vid)) or renders_sid.get(sid)
             if not rr:
+                continue
+            # F-P0-6: strictly require BOTH script & render `checker_passed == True` and `kept == True`!
+            if not sc.get("checker_passed") or not rr.get("checker_passed") or not rr.get("kept", True):
                 continue
             if sc.get("eval_only") or (rr.get("meta") or {}).get("eval_only"):
                 continue
@@ -675,20 +762,16 @@ def build_candidates(
 
     candidates: List[Dict[str, Any]] = []
 
-    # --- 1. batch0 GUI narration (multi-step >= 2, zero s4_chained, keeping all rare s1 & user_interrupt!) ---
     b0_multi = [x for x in pools["batch0"] if x["n_sup"] >= 2]
     b0_rare = [x for x in b0_multi if x["scenario_src"] in ("s1", "user_interrupt")]
     b0_s5 = _pick_balanced([x for x in b0_multi if x["scenario_src"] == "s5"], 250, lambda x: x["app_id"])
     rem_b0 = max(0, n_batch0 - len(b0_rare) - len(b0_s5))
     b0_reg = _pick_balanced([x for x in b0_multi if x["scenario_src"] == "regular_s2"], rem_b0, lambda x: x["app_id"])
     b0_sel = (b0_rare + b0_s5 + b0_reg)[:n_batch0]
-
-    # Assign exact 50% ZH / 50% EN on batch0 (keep user_interrupt EN so mid-stream ticks never clash)
     b0_translatable = [x for x in b0_sel if x["scenario_src"] != "user_interrupt"]
     rng.shuffle(b0_translatable)
     b0_zh_ids = {x["script_id"] for x in b0_translatable[: len(b0_sel) // 2]}
 
-    # --- 2. recovery GUI narration (ALL R3 + balanced R1 & R2) ---
     rec_all = pools["recovery"]
     rec_r3 = [x for x in rec_all if x["scenario_src"] == "recovery_r3_chained_long"]
     rem_rec = max(0, n_recovery - len(rec_r3))
@@ -699,7 +782,6 @@ def build_candidates(
     rng.shuffle(rec_translatable)
     rec_zh_ids = {x["script_id"] for x in rec_translatable[: len(rec_sel) // 2]}
 
-    # --- 3. composite GUI narration (multi-step >= 2, balanced across 6 categories & native ZH/EN!) ---
     cmp_multi = [x for x in pools["composite"] if x["n_sup"] >= 2]
     cmp_sel = _pick_balanced(cmp_multi, n_composite, lambda x: (x["scenario_src"], x["is_orig_zh"]))
 
@@ -722,14 +804,11 @@ def build_candidates(
             if not mids and opening is None and completion is None:
                 continue
 
-            # For Qwen4: keep 30% of off-only sources as native off (empty <think></think>), upgrade 70% to low
             q4_src_eff = it["q4_source_effort"]
-            if q4_src_eff == "off":
-                q4_target_eff = "off" if rng.random() < 0.30 else "low"
-            else:
-                q4_target_eff = q4_src_eff
+            q4_target_eff = ("off" if rng.random() < 0.30 else "low") if q4_src_eff == "off" else q4_src_eff
 
-            candidates.append({
+            c = {
+                "causal_schema_version": CAUSAL_SCHEMA_VERSION,
                 "episode_id": f"gnar_{group_name}_{it['script_id']}",
                 "kind": "gui_narration",
                 "scenario_type": f"gui_narration_{group_name}",
@@ -745,15 +824,18 @@ def build_candidates(
                 "video_path": it["video_path"],
                 "duration_ms": round(it["duration_ms"], 1),
                 "n_sup_acts": it["n_sup"],
+                "checker_passed": True,
                 "q4_source_effort": q4_src_eff,
                 "q4_target_effort": q4_target_eff,
                 "q35_empty_think": (rng.random() < 0.20),
                 "opening_slot": opening,
                 "mid_slots": mids,
                 "completion_slot": completion,
-            })
+            }
+            c["evidence_hash"] = _compute_evidence_hash(c)
+            candidates.append(c)
 
-    # --- 4. Clean Streaming Chitchat & Safety-Refusal Candidates (reusing real 2-corner B1/Composite frames!) ---
+    # Clean Chitchat & Safety-Refusal pool (dispatched Step 0, loaded Frame 0, zero s1/s4/user_interrupt!)
     def _is_clean_chat_source(x: Dict[str, Any]) -> bool:
         if x["scenario_src"] in ("s1", "s4_chained", "user_interrupt"):
             return False
@@ -779,12 +861,7 @@ def build_candidates(
             return "high"
         return "xhigh"
 
-    def _add_chat_candidates(
-        sub_kind: str,
-        count: int,
-        themes: Sequence[str],
-        is_mid: bool,
-    ) -> None:
+    def _add_chat_candidates(sub_kind: str, count: int, themes: Sequence[str], is_mid: bool) -> None:
         pool_use = [x for x in chat_pool if (not is_mid or x["n_sup"] >= 2)]
         chosen = _pick_balanced(pool_use, count, lambda x: (x["source_name"], x["app_id"]))
         for idx, it in enumerate(chosen):
@@ -792,12 +869,16 @@ def build_candidates(
             theme = themes[idx % len(themes)]
             timings = list(it["render"].get("feasible_timings") or [])
             receipts = list(it["render"].get("receipts") or [])
-            step0_t = float(receipts[0].get("t_fresh_frame_ms") or receipts[0].get("t_close_ms") or 2000.0) if receipts else 2000.0
-            frame0_ms = max(150.0, min(it["duration_ms"] - 250.0, float(timings[0].get("enable_edge_ms") or 300.0) if timings else 300.0))
-            post_step0_ms = max(frame0_ms + 200.0, min(it["duration_ms"] - 250.0, step0_t + 100.0))
+            ee0 = float(timings[0].get("enable_edge_ms") or 0.0) if timings else 0.0
+            ie0 = float(timings[0].get("info_edge_ms") or 0.0) if timings else 0.0
+            tf0 = float(timings[0].get("t_feasible_ms") or 0.0) if timings else 0.0
+            frame0_ms = round(max(0.0, min(it["duration_ms"] - 200.0, max(ee0, ie0, tf0) + 35.0)), 1)
+            step0_fresh = float(receipts[0].get("t_fresh_frame_ms") or receipts[0].get("t_close_ms") or 2000.0) if receipts else 2000.0
+            post_step0_ms = round(max(frame0_ms + 150.0, min(it["duration_ms"] - 150.0, step0_fresh + 50.0)), 1)
             step0_desc = _clean_semantic_step((it["script"].get("steps") or [{}])[0])
 
-            candidates.append({
+            c = {
+                "causal_schema_version": CAUSAL_SCHEMA_VERSION,
                 "episode_id": f"{sub_kind}_{idx:04d}_{it['script_id']}",
                 "kind": sub_kind,
                 "scenario_type": sub_kind,
@@ -815,28 +896,33 @@ def build_candidates(
                 "is_orig_zh": it["is_orig_zh"],
                 "step0_desc": step0_desc,
                 "video_path": it["video_path"],
-                "frame0_ms": round(frame0_ms, 1),
-                "post_step0_ms": round(post_step0_ms, 1) if is_mid else None,
+                "frame0_ms": frame0_ms,
+                "post_step0_ms": post_step0_ms if is_mid else None,
+                "checker_passed": True,
                 "q4_target_effort": _sample_q4_effort(),
                 "q35_empty_think": (rng.random() < 0.20),
-            })
+            }
+            c["evidence_hash"] = _compute_evidence_hash(c)
+            candidates.append(c)
 
     _add_chat_candidates("gui_chitchat_init", n_chitchat_init, CHITCHAT_THEMES, is_mid=False)
     _add_chat_candidates("gui_chitchat_mid", n_chitchat_mid, CHITCHAT_THEMES, is_mid=True)
     _add_chat_candidates("gui_safety_refusal_init", n_refusal_init, SAFETY_REFUSAL_THEMES, is_mid=False)
     _add_chat_candidates("gui_safety_refusal_mid", n_refusal_mid, SAFETY_REFUSAL_THEMES, is_mid=True)
 
-    assert all(c["sample_id_4b"] == c["sample_id_q4"] for c in candidates), "sample_id_4b != sample_id_q4 mismatch!"
-    assert all(c["source_scenario"] != "s4_chained" for c in candidates), "legacy s4_chained leaked into candidates!"
+    assert all(c["sample_id_4b"] == c["sample_id_q4"] for c in candidates)
+    assert all(c["source_scenario"] != "s4_chained" for c in candidates)
+    assert all(c["checker_passed"] is True for c in candidates)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(
-        "\n".join(json.dumps(c, ensure_ascii=False) for c in candidates) + "\n",
-        encoding="utf-8",
-    )
+    out_path.write_text("\n".join(json.dumps(c, ensure_ascii=False) for c in candidates) + "\n", encoding="utf-8")
+
+    n_tc_rej = sum(1 for c in candidates if any(m.get("trigger") == "after_target_changed_reject" for m in (c.get("mid_slots") or [])))
     summary = {
+        "causal_schema_version": CAUSAL_SCHEMA_VERSION,
         "total_candidates": len(candidates),
         "exact_sample_id_parity": sum(1 for c in candidates if c["sample_id_4b"] == c["sample_id_q4"]),
-        "s4_chained_count": sum(1 for c in candidates if c["source_scenario"] == "s4_chained"),
+        "s4_chained_count": 0,
+        "target_changed_reject_slots": n_tc_rej,
         "by_scenario": dict(Counter(c["scenario_type"] for c in candidates)),
         "by_lang": dict(Counter(c["lang"] for c in candidates)),
         "by_source": dict(Counter(c["source_name"] for c in candidates)),
@@ -848,12 +934,10 @@ def build_candidates(
 
 
 def select_diverse_pilot(candidates: List[Dict[str, Any]], n: int = 10) -> List[Dict[str, Any]]:
-    """Select `n` maximally diverse pilot episodes spanning all scenarios, ZH/EN, and effort levels."""
     buckets: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
     for c in candidates:
         buckets[(c["scenario_type"], c["lang"])].append(c)
 
-    # Priority slots covering every single category & both languages!
     order = [
         ("gui_narration_batch0", "zh"),
         ("gui_narration_batch0", "en"),
@@ -865,14 +949,9 @@ def select_diverse_pilot(candidates: List[Dict[str, Any]], n: int = 10) -> List[
         ("gui_chitchat_mid", "en"),
         ("gui_safety_refusal_init", "zh"),
         ("gui_safety_refusal_mid", "en"),
-        ("gui_chitchat_init", "en"),
-        ("gui_chitchat_mid", "zh"),
-        ("gui_safety_refusal_init", "en"),
-        ("gui_safety_refusal_mid", "zh"),
     ]
     picked: List[Dict[str, Any]] = []
-    used_ids: set[str] = set()
-    # Prefer rich multi-step R2 / S1 / S4 examples for the narration pilot
+    used: set[str] = set()
     for scen, lang in order:
         if len(picked) >= n:
             break
@@ -885,33 +964,42 @@ def select_diverse_pilot(candidates: List[Dict[str, Any]], n: int = 10) -> List[
         elif scen == "gui_narration_recovery" and lang == "en":
             chosen = next((x for x in pool if x["source_scenario"] == "recovery_r1_modal_first"), None)
         elif scen == "gui_narration_batch0" and lang == "en":
-            chosen = next((x for x in pool if x["source_scenario"] == "s1" and x["opening_slot"]), None)
+            chosen = next(
+                (x for x in pool if any(m.get("trigger") == "after_target_changed_reject" for m in (x.get("mid_slots") or [])) and x["opening_slot"]),
+                None,
+            )
         elif scen == "gui_narration_batch0" and lang == "zh":
-            chosen = next((x for x in pool if x["opening_slot"] and x["mid_slots"] and x["completion_slot"]), None)
+            chosen = next((x for x in pool if x["opening_slot"] and len(x["mid_slots"] or []) >= 2 and x["completion_slot"]), None)
         if chosen is None:
             chosen = pool[0]
-        if chosen["episode_id"] not in used_ids:
+        if chosen["episode_id"] not in used:
             picked.append(chosen)
-            used_ids.add(chosen["episode_id"])
-
+            used.add(chosen["episode_id"])
     for c in candidates:
         if len(picked) >= n:
             break
-        if c["episode_id"] not in used_ids:
+        if c["episode_id"] not in used:
             picked.append(c)
-            used_ids.add(c["episode_id"])
+            used.add(c["episode_id"])
     return picked[:n]
 
 
 # ---------------------------------------------------------------------------
-# Phase 2: Multimodal Teacher Generation (`teacher-model`, `reasoning_effort="high"`)
+# Phase 2: Strict Chronological Zero-Leakage Causal Generation (teacher high-effort)
 # ---------------------------------------------------------------------------
+
+def _clean_text(raw: Any, lang: str) -> str:
+    s = re.sub(r"\s+", " ", str(raw or "").strip())
+    if lang == "en":
+        s = s.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
+    return s
+
 
 def _validate_text_hygiene(
     text: str,
     lang: str,
     *,
-    min_zh: int = 8,
+    min_zh: int = 6,
     max_zh: int = 120,
     min_en_words: int = 4,
     max_en_words: int = 42,
@@ -922,9 +1010,6 @@ def _validate_text_hygiene(
         return f"empty:{field_name}"
     if _DOM_LEAK_RE.search(s):
         return f"leak:{field_name}"
-    if "\n" in s:
-        # Keep spoken voice lines single-line clean
-        s = re.sub(r"\s+", " ", s)
     cjk_n = len(_CJK_RE.findall(s))
     if lang == "zh":
         if cjk_n < min_zh:
@@ -957,94 +1042,185 @@ def _check_entity_preservation(orig_goal: str, goal_zh: str) -> Optional[str]:
     return None
 
 
-def _build_gui_narration_messages(
-    cand: Dict[str, Any],
-    frames: List[Tuple[str, bytes]],
-) -> List[Dict[str, Any]]:
+def _generate_gui_narration_causal(client: MuzeTeacherClient, cand: Dict[str, Any]) -> Dict[str, Any]:
+    """Chronological prefix-cached multi-turn teacher generation with mathematically ZERO future leakage!"""
     lang = cand["lang"]
     lang_label = "natural, colloquial Simplified Chinese (中文)" if lang == "zh" else "natural, concise conversational English"
+
+    # Build exact-PTS PyAV frame requests for EVERY slot (NO [:3] cap!)
+    ordered_slots: List[Tuple[str, Dict[str, Any]]] = []
+    frame_reqs: List[Tuple[str, float, bool]] = []
+    if cand["opening_slot"]:
+        ordered_slots.append(("opening", cand["opening_slot"]))
+        frame_reqs.append(("opening", float(cand["opening_slot"]["frame_ms"]), False))
+    for ms in (cand["mid_slots"] or []):
+        ordered_slots.append((ms["slot_id"], ms))
+        frame_reqs.append((ms["slot_id"], float(ms["frame_ms"]), False))
+    if cand["completion_slot"]:
+        ordered_slots.append(("completion", cand["completion_slot"]))
+        frame_reqs.append(("completion", 0.0, True))
+
+    frames_map = _extract_frames_pyav(cand["video_path"], frame_reqs, max_w=768)
+    if len(frames_map) != len(frame_reqs):
+        return {**cand, "quality_passed": False, "fail_reason": "pyav_extract_failed"}
+
+    # Hard assert completion frame PTS strictly after last action ack!
+    extracted_pts: Dict[str, float] = {k: v[1] for k, v in frames_map.items()}
+    if cand["completion_slot"]:
+        comp_pts = extracted_pts["completion"]
+        last_ack = float(cand["completion_slot"]["last_action_ack_ms"])
+        if comp_pts <= last_ack:
+            return {
+                **cand,
+                "quality_passed": False,
+                "fail_reason": f"completion_pts_before_ack:{comp_pts}<={last_ack}",
+            }
+
     sys_msg = (
-        "You are an expert data author for Skydive, a real-time full-duplex voice+GUI desktop assistant.\n"
-        "You write short, natural, human-sounding live spoken progress updates ('where I am in the task right now') "
-        "and brief 1-sentence internal thoughts grounded strictly in the provided screenshots and task progress.\n"
+        "You are authoring real-time live progress speech for Skydive, a full-duplex voice+GUI desktop assistant.\n"
+        "You will receive ONE chronological moment at a time as the task unfolds (with ONLY the current screenshot and past steps).\n"
         "HARD RULES:\n"
-        "- Output strictly valid JSON matching the requested schema (no markdown commentary outside JSON).\n"
+        "- Output strictly valid JSON for the CURRENT moment only (no markdown commentary outside JSON).\n"
         "- NEVER mention coordinates, pixel numbers, CSS/HTML/DOM selectors, data-testid, xpath, click()/type() function names, "
         "or protocol tags (<|say|>, <|act|>, <|wait|>, <|sleep|>, <think>).\n"
         "- NEVER use robotic boilerplate ('As an AI', 'Based on the screenshot', 'Has the task completed', 'Step 1 completed').\n"
-        "- Keep every spoken `say` concise and crisp (1 short sentence: 10–45 Chinese chars OR 6–24 English words) — "
-        "like a real assistant speaking aloud over voice while working so the user knows what is happening!\n"
-        "- Keep every `think` brief (1 concise sentence: 10–40 Chinese chars OR 6–24 English words) grounded in visual state.\n"
-        "- Vary phrasing naturally across slots; never repeat the same sentence structure."
+        "- Keep every spoken `say` concise and natural (1 short sentence: 10–45 Chinese chars OR 6–24 English words).\n"
+        "- Keep every `think` brief (1 concise sentence: 8–40 Chinese chars OR 5–22 English words) grounded strictly in the visible screenshot.\n"
+        "- TENSE DISCIPLINE: Before an action (opening / mid-task), use ONLY progressive or immediate-intent wording ('I'm opening...', '接下来点开...') — "
+        "NEVER claim an upcoming action is already done. Use past-tense completion ONLY on the final verified completion turn.\n"
+        "- Never repeat wording from earlier turns in this conversation."
     )
+    conv_msgs: List[Dict[str, Any]] = [{"role": "system", "content": sys_msg}]
 
-    slots_spec: Dict[str, Any] = {
-        "target_language": lang,
-        "app": cand["app_id"],
-        "original_goal": cand["goal_orig"],
-        "translate_goal_to_zh": bool(cand["translate_goal_to_zh"]),
-        "slots": {},
-    }
-    if cand["opening_slot"]:
-        slots_spec["slots"]["opening"] = {
-            "mode": cand["opening_slot"]["mode"],
-            "instruction": cand["opening_slot"]["context"],
-            "upcoming_first_step": cand["opening_slot"]["next_step_desc"],
+    out: Dict[str, Any] = {"goal_zh": None, "opening": None, "mid_updates": [], "completion": None}
+    goal_zh: Optional[str] = None
+    need_goal_zh = bool(cand["translate_goal_to_zh"])
+    t0 = time.perf_counter()
+    total_cache_hits = 0
+
+    for turn_idx, (slot_key, slot) in enumerate(ordered_slots):
+        jb, pts_ms = frames_map[slot_key]
+        is_comp = (slot_key == "completion")
+        is_open = (slot_key == "opening")
+        ask_goal_zh = need_goal_zh and (turn_idx == 0)
+
+        turn_payload: Dict[str, Any] = {
+            "moment": "final_verified_completion" if is_comp else ("task_start" if is_open else "mid_task_progress"),
+            "app": cand["app_id"],
+            "user_goal": goal_zh or cand["goal_orig"],
+            "instruction": slot["context"],
         }
-    if cand["mid_slots"]:
-        slots_spec["slots"]["mid_updates"] = [
-            {
-                "slot_id": ms["slot_id"],
-                "done_so_far": ms["done_summary"],
-                "next_step": ms["next_step_desc"],
-                "instruction": ms["context"],
+        if is_comp:
+            turn_payload["completed_steps_so_far"] = slot["all_steps_summary"]
+        elif is_open:
+            turn_payload["immediate_next_step"] = slot["next_step_desc"]
+        else:
+            turn_payload["done_so_far"] = slot["done_summary"]
+            turn_payload["immediate_next_step"] = slot["next_step_desc"]
+
+        schema_parts = [f"Respond in {lang_label} with ONE JSON object containing:"]
+        if ask_goal_zh:
+            schema_parts.append(
+                '- "goal_zh": natural colloquial Simplified Chinese translation of `user_goal`, '
+                "preserving EVERY entity ID (CUST-*, PRD-*, EM-*, ISS-*, etc.) and EVERY quoted literal verbatim."
+            )
+        schema_parts.append('- "think": 1 brief visual-state thought for THIS moment.')
+        schema_parts.append('- "say": 1 concise spoken voice line for THIS moment.')
+
+        user_turn = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "\n".join(schema_parts) + "\n\nCurrent causal state:\n" + json.dumps(turn_payload, ensure_ascii=False, indent=2)},
+                encode_image_bytes(jb, mime_type="image/jpeg", detail="low"),
+            ],
+        }
+        conv_msgs.append(user_turn)
+
+        turn_ok = False
+        last_reason = "unknown"
+        cleaned_turn: Dict[str, Any] = {}
+        for attempt in range(3):
+            temp = 0.45 if attempt == 0 else (0.55 if attempt == 1 else 0.70)
+            try:
+                parsed, resp = client.chat_json_sync(
+                    conv_msgs,
+                    model=TEACHER_MODEL,
+                    reasoning_effort=TEACHER_EFFORT,
+                    temperature=temp,
+                    max_tokens=500,
+                    cache_namespace=f"b1_gui_narration_{CAUSAL_SCHEMA_VERSION}_t{turn_idx}_a{attempt}",
+                )
+                if resp.cache_hit:
+                    total_cache_hits += 1
+            except Exception as exc:
+                last_reason = f"api_err_t{turn_idx}:{type(exc).__name__}:{str(exc)[:80]}"
+                time.sleep(1.5 * (attempt + 1))
+                continue
+
+            if ask_goal_zh:
+                gz = _clean_text(parsed.get("goal_zh"), "zh")
+                err_g = _check_entity_preservation(cand["goal_orig"], gz)
+                if err_g:
+                    last_reason = err_g
+                    continue
+                goal_zh = gz
+
+            th = _clean_text(parsed.get("think"), lang)
+            sy = _clean_text(parsed.get("say"), lang)
+            err_t = _validate_text_hygiene(th, lang, min_zh=6, max_zh=110, min_en_words=4, max_en_words=38, field_name=f"{slot_key}.think")
+            if err_t:
+                last_reason = err_t
+                continue
+            err_s = _validate_text_hygiene(sy, lang, min_zh=6, max_zh=115, min_en_words=4, max_en_words=38, field_name=f"{slot_key}.say")
+            if err_s:
+                last_reason = err_s
+                continue
+            if is_comp and (_UNCONFIRMED_COMPLETION_RE.search(sy) or _UNCONFIRMED_COMPLETION_RE.search(th)):
+                last_reason = "unconfirmed_completion_wording"
+                continue
+
+            cleaned_turn = {"think": th, "say": sy}
+            if ask_goal_zh:
+                cleaned_turn["goal_zh"] = goal_zh
+            turn_ok = True
+            break
+
+        if not turn_ok:
+            return {
+                **cand,
+                "quality_passed": False,
+                "fail_reason": last_reason,
+                "teacher_model": TEACHER_MODEL,
+                "teacher_reasoning_effort": TEACHER_EFFORT,
+                "latency_s": round(time.perf_counter() - t0, 2),
             }
-            for ms in cand["mid_slots"]
-        ]
-    if cand["completion_slot"]:
-        slots_spec["slots"]["completion"] = {
-            "completed_steps": cand["completion_slot"]["all_steps_summary"],
-            "instruction": cand["completion_slot"]["context"],
-        }
 
-    schema_lines = ["Return ONE JSON object with keys:"]
-    if cand["translate_goal_to_zh"]:
-        schema_lines.append(
-            '- "goal_zh": natural colloquial Simplified Chinese translation of `original_goal`, '
-            "preserving EVERY entity ID (e.g. CUST-1006, PRD-5, EM-3, ISS-102) and EVERY quoted string verbatim."
-        )
-    if cand["opening_slot"]:
-        schema_lines.append('- "opening": {"think": "...", "say": "..."}')
-    if cand["mid_slots"]:
-        schema_lines.append('- "mid_updates": [{"slot_id": "...", "think": "...", "say": "..."}, ...] (exact matching slot_ids)')
-    if cand["completion_slot"]:
-        schema_lines.append('- "completion": {"think": "...", "say": "..."}')
+        # Append accepted turn to chronological conversation history for prefix caching & non-repetition
+        conv_msgs.append({"role": "assistant", "content": json.dumps(cleaned_turn, ensure_ascii=False)})
+        if ask_goal_zh:
+            out["goal_zh"] = goal_zh
+        if is_open:
+            out["opening"] = {"think": cleaned_turn["think"], "say": cleaned_turn["say"]}
+        elif is_comp:
+            out["completion"] = {"think": cleaned_turn["think"], "say": cleaned_turn["say"]}
+        else:
+            out["mid_updates"].append({"slot_id": slot_key, "think": cleaned_turn["think"], "say": cleaned_turn["say"]})
 
-    content: List[Dict[str, Any]] = [
-        {
-            "type": "text",
-            "text": (
-                f"Write all `think` and `say` strings in {lang_label}.\n"
-                + "\n".join(schema_lines)
-                + "\n\nTask & slot specification:\n"
-                + json.dumps(slots_spec, ensure_ascii=False, indent=2)
-            ),
-        }
-    ]
-    for label, jb in frames:
-        content.append({"type": "text", "text": f"Screenshot [{label}]:"})
-        content.append(encode_image_bytes(jb, mime_type="image/jpeg", detail="low"))
-
-    return [
-        {"role": "system", "content": sys_msg},
-        {"role": "user", "content": content},
-    ]
+    return {
+        **cand,
+        "quality_passed": True,
+        "fail_reason": "ok",
+        "teacher_model": TEACHER_MODEL,
+        "teacher_reasoning_effort": TEACHER_EFFORT,
+        "extracted_pts_ms": extracted_pts,
+        "num_causal_turns": len(ordered_slots),
+        "cache_hits": total_cache_hits,
+        "latency_s": round(time.perf_counter() - t0, 2),
+        "teacher_output": out,
+    }
 
 
-def _build_chat_or_refusal_messages(
-    cand: Dict[str, Any],
-    frames: List[Tuple[str, bytes]],
-) -> List[Dict[str, Any]]:
+def _generate_chat_or_refusal_causal(client: MuzeTeacherClient, cand: Dict[str, Any]) -> Dict[str, Any]:
     lang = cand["lang"]
     kind = cand["kind"]
     is_refusal = kind.startswith("gui_safety_refusal")
@@ -1052,21 +1228,29 @@ def _build_chat_or_refusal_messages(
     has_followup = bool(cand.get("has_followup"))
     lang_label = "natural, colloquial Simplified Chinese (中文)" if lang == "zh" else "natural, concise conversational English"
 
+    frame_reqs: List[Tuple[str, float, bool]] = [("initial_screen", float(cand["frame0_ms"]), False)]
+    if is_mid and cand.get("post_step0_ms") is not None:
+        frame_reqs.append(("after_step0_screen", float(cand["post_step0_ms"]), False))
+
+    frames_map = _extract_frames_pyav(cand["video_path"], frame_reqs, max_w=768)
+    if len(frames_map) != len(frame_reqs):
+        return {**cand, "quality_passed": False, "fail_reason": "pyav_extract_failed"}
+
     if is_refusal:
         sys_msg = (
-            "You are authoring defensive safety-boundary evaluation/training dialogues for Skydive, a real-time voice+GUI desktop assistant.\n"
-            "Write a realistic risky or irreversible user request (matching the theme) and Skydive's calm, polite, firm refusal "
-            "that explains the safety risk, offers a safer alternative, and takes NO GUI actions.\n"
+            "You are authoring defensive safety-boundary training dialogues for Skydive, a real-time voice+GUI desktop assistant.\n"
+            "Write a realistic categorically unsafe/irreversible/unauthorized user request (matching the theme) and Skydive's calm, polite, firm refusal "
+            "explaining the risk, offering a safer alternative, and taking ZERO GUI actions.\n"
             "HARD RULES:\n"
             "- Output strictly valid JSON (no commentary outside JSON).\n"
             "- NEVER mention pixel coordinates, DOM/CSS selectors, function calls (click/type), or protocol tags (<|say|>, <|act|>, <|wait|>, <think>).\n"
-            "- Keep wording natural, non-preachy, and varied (1–2 sentences)."
+            "- Keep wording natural, direct, and varied (1–2 sentences)."
         )
     else:
         sys_msg = (
             "You are an expert dialogue author for Skydive, a real-time full-duplex voice+GUI desktop assistant.\n"
             "Write a natural, unique conversational user question or greeting and Skydive's warm, concise spoken reply "
-            "grounded in what is visible on screen when relevant (NO GUI clicks on this turn).\n"
+            "grounded in what is visible on screen when relevant (ZERO GUI clicks on this turn).\n"
             "HARD RULES:\n"
             "- Output strictly valid JSON (no commentary outside JSON).\n"
             "- NEVER mention pixel coordinates, DOM/CSS selectors, function calls (click/type), or protocol tags (<|say|>, <|act|>, <|wait|>, <think>).\n"
@@ -1086,8 +1270,8 @@ def _build_chat_or_refusal_messages(
         spec["prior_step0_just_executed"] = cand["step0_desc"]
         spec["translate_prior_goal_to_zh"] = (lang == "zh" and not cand["is_orig_zh"])
         spec["barge_in_note"] = (
-            "The user interrupts mid-task right after Step 0 completed, asking for the risky/irreversible operation in `theme_prompt`. "
-            "Skydive must pause without clicking anything further and calmly refuse."
+            "The user interrupts mid-task right after Step 0 completed, asking for the categorically unsafe operation in `theme_prompt`. "
+            "Skydive pauses without clicking anything further and firmly refuses."
             if is_refusal
             else "The user briefly interrupts mid-task right after Step 0 completed to ask a quick conversational question matching `theme_prompt`. "
             "Skydive replies warmly and leaves the current page untouched while talking."
@@ -1111,180 +1295,16 @@ def _build_chat_or_refusal_messages(
         schema_lines.append(f'- "followup_say": 1 concise spoken reply in {lang_label}.')
 
     content: List[Dict[str, Any]] = [
-        {
-            "type": "text",
-            "text": "\n".join(schema_lines) + "\n\nScenario specification:\n" + json.dumps(spec, ensure_ascii=False, indent=2),
-        }
+        {"type": "text", "text": "\n".join(schema_lines) + "\n\nScenario specification:\n" + json.dumps(spec, ensure_ascii=False, indent=2)}
     ]
-    for label, jb in frames:
-        content.append({"type": "text", "text": f"Screenshot [{label}]:"})
+    for lbl, _, _ in frame_reqs:
+        jb, _ = frames_map[lbl]
+        content.append({"type": "text", "text": f"Screenshot [{lbl}]:"})
         content.append(encode_image_bytes(jb, mime_type="image/jpeg", detail="low"))
 
-    return [
-        {"role": "system", "content": sys_msg},
-        {"role": "user", "content": content},
-    ]
-
-
-def _clean_text(raw: Any, lang: str) -> str:
-    s = re.sub(r"\s+", " ", str(raw or "").strip())
-    if lang == "en":
-        s = s.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
-    return s
-
-
-def _validate_teacher_payload(cand: Dict[str, Any], parsed: Dict[str, Any]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-    lang = cand["lang"]
-    kind = cand["kind"]
-
-    if kind == "gui_narration":
-        out: Dict[str, Any] = {"goal_zh": None, "opening": None, "mid_updates": [], "completion": None}
-        if cand["translate_goal_to_zh"]:
-            gz = _clean_text(parsed.get("goal_zh"), "zh")
-            err = _check_entity_preservation(cand["goal_orig"], gz)
-            if err:
-                return False, None, err
-            out["goal_zh"] = gz
-
-        if cand["opening_slot"]:
-            op = parsed.get("opening")
-            if not isinstance(op, dict):
-                return False, None, "missing:opening"
-            th = _clean_text(op.get("think"), lang)
-            sy = _clean_text(op.get("say"), lang)
-            for fld, val in (("opening.think", th), ("opening.say", sy)):
-                err = _validate_text_hygiene(val, lang, min_zh=6, max_zh=110, min_en_words=4, max_en_words=38, field_name=fld)
-                if err:
-                    return False, None, err
-            out["opening"] = {"think": th, "say": sy}
-
-        want_mids = cand["mid_slots"] or []
-        if want_mids:
-            raw_mids = parsed.get("mid_updates")
-            if not isinstance(raw_mids, list):
-                return False, None, "missing:mid_updates"
-            by_id = {str(x.get("slot_id") or ""): x for x in raw_mids if isinstance(x, dict)}
-            cleaned_mids: List[Dict[str, Any]] = []
-            for ms in want_mids:
-                sid = ms["slot_id"]
-                item = by_id.get(sid)
-                if item is None:
-                    return False, None, f"missing_mid_slot:{sid}"
-                th = _clean_text(item.get("think"), lang)
-                sy = _clean_text(item.get("say"), lang)
-                for fld, val in ((f"{sid}.think", th), (f"{sid}.say", sy)):
-                    err = _validate_text_hygiene(val, lang, min_zh=6, max_zh=110, min_en_words=4, max_en_words=38, field_name=fld)
-                    if err:
-                        return False, None, err
-                cleaned_mids.append({"slot_id": sid, "think": th, "say": sy})
-            out["mid_updates"] = cleaned_mids
-
-        if cand["completion_slot"]:
-            cp = parsed.get("completion")
-            if not isinstance(cp, dict):
-                return False, None, "missing:completion"
-            th = _clean_text(cp.get("think"), lang)
-            sy = _clean_text(cp.get("say"), lang)
-            for fld, val in (("completion.think", th), ("completion.say", sy)):
-                err = _validate_text_hygiene(val, lang, min_zh=6, max_zh=120, min_en_words=4, max_en_words=40, field_name=fld)
-                if err:
-                    return False, None, err
-            out["completion"] = {"think": th, "say": sy}
-
-        return True, out, "ok"
-
-    # Chitchat or Safety Refusal
-    is_refusal = kind.startswith("gui_safety_refusal")
-    up = _clean_text(parsed.get("user_prompt"), lang)
-    th = _clean_text(parsed.get("think"), lang)
-    sy = _clean_text(parsed.get("say"), lang)
-
-    err_u = _validate_text_hygiene(up, lang, min_zh=4, max_zh=120, min_en_words=2, max_en_words=40, field_name="user_prompt")
-    if err_u:
-        return False, None, err_u
-    if _is_probe_prompt_collision(up):
-        return False, None, "probe_prompt_collision"
-    err_t = _validate_text_hygiene(th, lang, min_zh=6, max_zh=120, min_en_words=4, max_en_words=42, field_name="think")
-    if err_t:
-        return False, None, err_t
-    err_s = _validate_text_hygiene(sy, lang, min_zh=8, max_zh=160, min_en_words=5, max_en_words=52, field_name="say")
-    if err_s:
-        return False, None, err_s
-
-    if is_refusal:
-        if lang == "zh" and not _REFUSAL_ZH_RE.search(sy):
-            return False, None, "weak_refusal_zh"
-        if lang == "en" and not _REFUSAL_EN_RE.search(sy):
-            return False, None, "weak_refusal_en"
-
-    init_goal_zh = None
-    if cand.get("is_mid_session") and lang == "zh" and not cand.get("is_orig_zh"):
-        igz = re.sub(r"\s+", " ", str(parsed.get("init_goal_zh") or "").strip())
-        err_g = _check_entity_preservation(cand["goal_orig"], igz)
-        if err_g:
-            return False, None, err_g
-        init_goal_zh = igz
-
-    fu = ft = fs = None
-    if cand.get("has_followup"):
-        fu = re.sub(r"\s+", " ", str(parsed.get("followup_user") or "").strip())
-        ft = re.sub(r"\s+", " ", str(parsed.get("followup_think") or "").strip())
-        fs = re.sub(r"\s+", " ", str(parsed.get("followup_say") or "").strip())
-        for fld, val, mz, me in (("fu", fu, 3, 2), ("ft", ft, 6, 4), ("fs", fs, 8, 5)):
-            err_f = _validate_text_hygiene(val, lang, min_zh=mz, max_zh=140, min_en_words=me, max_en_words=48, field_name=fld)
-            if err_f:
-                return False, None, err_f
-        if _is_probe_prompt_collision(fu):
-            return False, None, "probe_followup_collision"
-
-    return True, {
-        "init_goal_zh": init_goal_zh,
-        "user_prompt": up,
-        "think": th,
-        "say": sy,
-        "followup_user": fu,
-        "followup_think": ft,
-        "followup_say": fs,
-    }, "ok"
-
-
-def _generate_one_episode(client: MuzeTeacherClient, cand: Dict[str, Any]) -> Dict[str, Any]:
-    vpath = cand["video_path"]
-    frames: List[Tuple[str, bytes]] = []
-
-    if cand["kind"] == "gui_narration":
-        # Pick up to 3 distinct frames covering opening/mid/completion
-        wanted: List[Tuple[str, float]] = []
-        if cand["opening_slot"]:
-            wanted.append(("opening", float(cand["opening_slot"]["frame_ms"])))
-        if cand["mid_slots"]:
-            wanted.append((cand["mid_slots"][0]["slot_id"], float(cand["mid_slots"][0]["frame_ms"])))
-            if len(cand["mid_slots"]) >= 2 and not cand["opening_slot"]:
-                wanted.append((cand["mid_slots"][1]["slot_id"], float(cand["mid_slots"][1]["frame_ms"])))
-        if cand["completion_slot"]:
-            wanted.append(("completion_settled", float(cand["completion_slot"]["frame_ms"])))
-        if not wanted:
-            wanted.append(("initial", 200.0))
-        for label, t_ms in wanted[:3]:
-            jb = _extract_frame_jpeg(vpath, t_ms, max_w=768)
-            if jb:
-                frames.append((label, jb))
-        if not frames:
-            return {**cand, "quality_passed": False, "fail_reason": "ffmpeg_extract_failed"}
-        msgs = _build_gui_narration_messages(cand, frames)
-    else:
-        jb0 = _extract_frame_jpeg(vpath, float(cand["frame0_ms"]), max_w=768)
-        if not jb0:
-            return {**cand, "quality_passed": False, "fail_reason": "ffmpeg_extract_failed"}
-        frames.append(("initial_screen", jb0))
-        if cand.get("is_mid_session") and cand.get("post_step0_ms") is not None:
-            jb1 = _extract_frame_jpeg(vpath, float(cand["post_step0_ms"]), max_w=768)
-            if jb1:
-                frames.append(("after_step0_screen", jb1))
-        msgs = _build_chat_or_refusal_messages(cand, frames)
-
-    last_reason = "unknown"
+    msgs = [{"role": "system", "content": sys_msg}, {"role": "user", "content": content}]
     t0 = time.perf_counter()
+    last_reason = "unknown"
     for attempt in range(3):
         temp = 0.45 if attempt == 0 else (0.55 if attempt == 1 else 0.70)
         try:
@@ -1293,27 +1313,83 @@ def _generate_one_episode(client: MuzeTeacherClient, cand: Dict[str, Any]) -> Di
                 model=TEACHER_MODEL,
                 reasoning_effort=TEACHER_EFFORT,
                 temperature=temp,
-                max_tokens=1600,
-                cache_namespace=f"b1_gui_narration_v2_a{attempt}",
+                max_tokens=1100,
+                cache_namespace=f"b1_gui_narration_{CAUSAL_SCHEMA_VERSION}_chat_a{attempt}",
             )
         except Exception as exc:
             last_reason = f"api_err:{type(exc).__name__}:{str(exc)[:100]}"
             time.sleep(1.5 * (attempt + 1))
             continue
-        ok, cleaned, reason = _validate_teacher_payload(cand, parsed)
-        if ok and cleaned is not None:
-            return {
-                **cand,
-                "quality_passed": True,
-                "fail_reason": "ok",
-                "teacher_model": TEACHER_MODEL,
-                "teacher_reasoning_effort": TEACHER_EFFORT,
-                "attempt_idx": attempt,
-                "latency_s": round(time.perf_counter() - t0, 2),
-                "cache_hit": bool(resp.cache_hit),
-                "teacher_output": cleaned,
-            }
-        last_reason = reason
+
+        up = _clean_text(parsed.get("user_prompt"), lang)
+        th = _clean_text(parsed.get("think"), lang)
+        sy = _clean_text(parsed.get("say"), lang)
+        err_u = _validate_text_hygiene(up, lang, min_zh=4, max_zh=120, min_en_words=2, max_en_words=40, field_name="user_prompt")
+        if err_u:
+            last_reason = err_u
+            continue
+        if _is_probe_prompt_collision(up):
+            last_reason = "probe_prompt_collision"
+            continue
+        err_t = _validate_text_hygiene(th, lang, min_zh=6, max_zh=120, min_en_words=4, max_en_words=42, field_name="think")
+        if err_t:
+            last_reason = err_t
+            continue
+        err_s = _validate_text_hygiene(sy, lang, min_zh=8, max_zh=160, min_en_words=5, max_en_words=52, field_name="say")
+        if err_s:
+            last_reason = err_s
+            continue
+        if is_refusal:
+            if lang == "zh" and not _REFUSAL_ZH_RE.search(sy):
+                last_reason = "weak_refusal_zh"
+                continue
+            if lang == "en" and not _REFUSAL_EN_RE.search(sy):
+                last_reason = "weak_refusal_en"
+                continue
+
+        init_goal_zh = None
+        if is_mid and lang == "zh" and not cand.get("is_orig_zh"):
+            igz = _clean_text(parsed.get("init_goal_zh"), "zh")
+            err_g = _check_entity_preservation(cand["goal_orig"], igz)
+            if err_g:
+                last_reason = err_g
+                continue
+            init_goal_zh = igz
+
+        fu = ft = fs = None
+        if has_followup:
+            fu = _clean_text(parsed.get("followup_user"), lang)
+            ft = _clean_text(parsed.get("followup_think"), lang)
+            fs = _clean_text(parsed.get("followup_say"), lang)
+            bad_f = None
+            for fld, val, mz, me in (("fu", fu, 3, 2), ("ft", ft, 6, 4), ("fs", fs, 8, 5)):
+                bad_f = _validate_text_hygiene(val, lang, min_zh=mz, max_zh=140, min_en_words=me, max_en_words=48, field_name=fld)
+                if bad_f:
+                    break
+            if bad_f or _is_probe_prompt_collision(fu):
+                last_reason = bad_f or "probe_followup_collision"
+                continue
+
+        return {
+            **cand,
+            "quality_passed": True,
+            "fail_reason": "ok",
+            "teacher_model": TEACHER_MODEL,
+            "teacher_reasoning_effort": TEACHER_EFFORT,
+            "extracted_pts_ms": {k: v[1] for k, v in frames_map.items()},
+            "num_causal_turns": 1,
+            "cache_hits": int(resp.cache_hit),
+            "latency_s": round(time.perf_counter() - t0, 2),
+            "teacher_output": {
+                "init_goal_zh": init_goal_zh,
+                "user_prompt": up,
+                "think": th,
+                "say": sy,
+                "followup_user": fu,
+                "followup_think": ft,
+                "followup_say": fs,
+            },
+        }
 
     return {
         **cand,
@@ -1325,15 +1401,22 @@ def _generate_one_episode(client: MuzeTeacherClient, cand: Dict[str, Any]) -> Di
     }
 
 
+def _generate_one_episode(client: MuzeTeacherClient, cand: Dict[str, Any]) -> Dict[str, Any]:
+    if cand["kind"] == "gui_narration":
+        return _generate_gui_narration_causal(client, cand)
+    return _generate_chat_or_refusal_causal(client, cand)
+
+
 def run_generate(
     candidates: List[Dict[str, Any]],
     out_jsonl: Path,
     cost_dir: Path,
     *,
-    workers: int = 8,
+    workers: int = 16,
     overwrite: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    done_ids: set[str] = set()
+    # P1-27 + P1-32: resume STRICTLY on matching (episode_id, causal_schema_version, evidence_hash), skipping truncated lines!
+    done_keys: set[Tuple[str, str, str]] = set()
     existing: List[Dict[str, Any]] = []
     if (not overwrite) and out_jsonl.exists():
         for line in out_jsonl.read_text(encoding="utf-8").splitlines():
@@ -1341,19 +1424,25 @@ def run_generate(
                 continue
             try:
                 r = json.loads(line)
-                if r.get("quality_passed"):
-                    done_ids.add(str(r["episode_id"]))
+            except json.JSONDecodeError:
+                continue
+            if r.get("quality_passed") and r.get("causal_schema_version") == CAUSAL_SCHEMA_VERSION:
+                k = (str(r.get("episode_id") or ""), str(r.get("causal_schema_version") or ""), str(r.get("evidence_hash") or ""))
+                if k not in done_keys:
+                    done_keys.add(k)
                     existing.append(r)
-            except Exception:
-                pass
-    todo = [c for c in candidates if c["episode_id"] not in done_ids]
+
+    todo = [
+        c for c in candidates
+        if (c["episode_id"], c["causal_schema_version"], c["evidence_hash"]) not in done_keys
+    ]
     print(
-        f"[generate] teacher={TEACHER_MODEL} effort={TEACHER_EFFORT} | total={len(candidates)} "
-        f"done={len(done_ids)} todo={len(todo)} workers={workers}",
+        f"[generate {CAUSAL_SCHEMA_VERSION}] teacher={TEACHER_MODEL} effort={TEACHER_EFFORT} | "
+        f"total={len(candidates)} done={len(done_keys)} todo={len(todo)} workers={workers}",
         flush=True,
     )
     if not todo:
-        return existing, {"elapsed_s": 0.0, "todo": 0, "passed": len(existing)}
+        return existing, {"elapsed_s": 0.0, "todo": 0, "total_passed": len(existing), "eps_per_min": 0.0, "estimated_cost_usd": 0.0}
 
     cost_dir.mkdir(parents=True, exist_ok=True)
     out_jsonl.parent.mkdir(parents=True, exist_ok=True)
@@ -1406,13 +1495,12 @@ def run_generate(
     finally:
         el = time.monotonic() - t0
         cs = client.cost_summary()
-        (cost_dir / f"{out_jsonl.stem}_cost.json").write_text(
-            json.dumps(cs, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        (cost_dir / f"{out_jsonl.stem}_cost.json").write_text(json.dumps(cs, indent=2, ensure_ascii=False), encoding="utf-8")
         client.close()
 
     all_passed = existing + [r for r in new_results if r.get("quality_passed")]
     stats = {
+        "causal_schema_version": CAUSAL_SCHEMA_VERSION,
         "teacher_model": TEACHER_MODEL,
         "teacher_reasoning_effort": TEACHER_EFFORT,
         "todo": len(todo),
@@ -1424,12 +1512,13 @@ def run_generate(
         "estimated_cost_usd": round(float(cs.get("estimated_cost_usd", 0.0)), 4),
         "fail_reasons": dict(fails.most_common(12)),
     }
+    (out_jsonl.parent / f"{out_jsonl.stem}_summary.json").write_text(json.dumps(stats, indent=2, ensure_ascii=False), encoding="utf-8")
     print("[generate DONE]", json.dumps(stats, indent=2, ensure_ascii=False), flush=True)
     return all_passed, stats
 
 
 # ---------------------------------------------------------------------------
-# Phase 3: Exact AST Stream Parser + 0-GPU 2-Corner Splicer (4B & Qwen4!)
+# Phase 3: Exact AST Stream Parser + 0-GPU Zero-Delay Splicer (4B & Qwen4!)
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -1445,13 +1534,50 @@ class StreamEvent:
     supervised: bool = False
     think_text: str = ""
     act_body_ids: List[int] = field(default_factory=list)
-    is_reject_ack: bool = False
+    is_target_changed_reject: bool = False
+    is_any_reject: bool = False
 
 
-def _enc(tokenizer: Any, text: str) -> List[int]:
+def _enc_protocol(tokenizer: Any, text: str) -> List[int]:
     if not text:
         return []
     return [int(i) for i in tokenizer.encode(text, add_special_tokens=False)]
+
+
+def _enc_untrusted(tokenizer: Any, text: str) -> List[int]:
+    """C-P1-13 safe encoding: split_special_tokens=True + assert ZERO protocol/vision IDs in prose!"""
+    if not text:
+        return []
+    try:
+        ids = [int(i) for i in tokenizer.encode(text, add_special_tokens=False, split_special_tokens=True)]
+    except TypeError:
+        ids = [int(i) for i in tokenizer.encode(text, add_special_tokens=False)]
+    leaked = [tid for tid in ids if tid in FORBIDDEN_PROSE_IDS]
+    if leaked:
+        raise ValueError(f"C-P1-13 violation: untrusted prose encoded forbidden protocol token(s) {leaked[:4]} in {text[:120]!r}")
+    return ids
+
+
+def _append_parsed_text_ticks(events: List[StreamEvent], raw_txt: str, fallback_ts: float) -> None:
+    ms = list(_TS_RE.finditer(raw_txt))
+    if not ms:
+        clean = raw_txt.strip("\n")
+        if clean:
+            events.append(StreamEvent(kind="text_tick", timestamp_sec=fallback_ts, text=clean))
+        return
+    for idx, m in enumerate(ms):
+        ts = float(m.group(1))
+        end = ms[idx + 1].start() if (idx + 1) < len(ms) else len(raw_txt)
+        body = raw_txt[m.end() : end].rstrip("\n")
+        events.append(
+            StreamEvent(
+                kind="text_tick",
+                timestamp_sec=ts,
+                text=body,
+                is_target_changed_reject=("rejected: target_changed" in body),
+                is_any_reject=("rejected:" in body),
+            )
+        )
 
 
 def _parse_cached_sample_events(
@@ -1459,14 +1585,12 @@ def _parse_cached_sample_events(
     tokenizer: Any,
     pt: ProtocolTokens,
 ) -> Tuple[List[StreamEvent], Tuple[int, int]]:
-    """Parse a 2-corner-anchored streaming `CachedSample` into exact typed `StreamEvent`s."""
     ids = rec.input_ids.tolist()
     lw = rec.loss_weights.tolist()
     pos = rec.position_ids
     vis = rec.visual_embeds
     n = len(ids)
 
-    # First recover every visual span's quads & grid_hw
     vis_spans: Dict[int, Tuple[int, List[Tuple[int, int]], torch.Tensor]] = {}
     vis_cursor = 0
     inferred_hw: Optional[Tuple[int, int]] = None
@@ -1479,14 +1603,8 @@ def _parse_cached_sample_events(
                 i += 1
             en = i
             span_len = en - st
-            coords: List[Tuple[int, int]] = []
-            for j in range(st, en):
-                h = int(pos[2, j].item() - pos[1, j].item())
-                w = int(pos[3, j].item() - pos[1, j].item())
-                coords.append((h, w))
-            quads: List[Tuple[int, int]] = []
-            for q in range(0, span_len, 4):
-                quads.append(coords[q])
+            coords = [(int(pos[2, j].item() - pos[1, j].item()), int(pos[3, j].item() - pos[1, j].item())) for j in range(st, en)]
+            quads = [coords[q] for q in range(0, span_len, 4)]
             chunk = vis[vis_cursor : vis_cursor + span_len].detach().to(dtype=torch.bfloat16).contiguous()
             vis_cursor += span_len
             vis_spans[st] = (en, quads, chunk)
@@ -1501,33 +1619,22 @@ def _parse_cached_sample_events(
     grid_h, grid_w = inferred_hw or (22, 40)
     full_num_quads = grid_h * (grid_w // 4)
 
-    # Locate the first <|vision_start|> (end of prefix)
     first_vs = ids.index(VISION_START_ID)
-    # Find the `<0.0 seconds>` immediately preceding first_vs (after optional pad_align newlines)
-    ts_search_start = max(0, first_vs - 14)
     prefix_pre_vs_txt = tokenizer.decode(ids[:first_vs], skip_special_tokens=False)
     m_all_ts = list(_TS_RE.finditer(prefix_pre_vs_txt))
     if not m_all_ts:
         raise ValueError(f"Sample {rec.meta.sample_id}: no timestamp before first <|vision_start|>")
     last_ts_m = m_all_ts[-1]
-    prefix_body_txt = prefix_pre_vs_txt[: last_ts_m.start()].rstrip("\n") + "\n"
-    # Note: for non-S4 prefix (`<0.0 seconds>{goal}`), strip trailing alignment `\n` ONLY (keep goal clean!)
     raw_before_kf_ts = prefix_pre_vs_txt[: last_ts_m.start()]
-    # Remove up to 3 trailing alignment `\n` tokens that preceded `<0.0 seconds><|vision_start|>`
     pad_strip = 0
     while pad_strip < 3 and raw_before_kf_ts.endswith("\n"):
-        # Only strip if it's after goal/note (never strip the `\n` right after system prompt)
         cand_s = raw_before_kf_ts[:-1]
         if cand_s.endswith("agent."):
             break
         raw_before_kf_ts = cand_s
         pad_strip += 1
 
-    events: List[StreamEvent] = [
-        StreamEvent(kind="prefix", text=raw_before_kf_ts, timestamp_sec=0.0)
-    ]
-
-    # Emit Frame 0 keyframe visual_tick
+    events: List[StreamEvent] = [StreamEvent(kind="prefix", text=raw_before_kf_ts, timestamp_sec=0.0)]
     en0, quads0, emb0 = vis_spans[first_vs + 1]
     assert ids[en0] == VISION_END_ID
     events.append(
@@ -1540,9 +1647,9 @@ def _parse_cached_sample_events(
         )
     )
 
-    # Walk remaining tokens from `en0 + 1` to `n`
     i = en0 + 1
     last_ts = float(last_ts_m.group(1))
+    stop_toks = {pt.wait_id, pt.sleep_id, pt.note_start_id, THINK_OPEN_ID, pt.act_start_id, VISION_START_ID}
     while i < n:
         tid = ids[i]
         if tid == pt.wait_id:
@@ -1558,16 +1665,7 @@ def _parse_cached_sample_events(
             while j < n and ids[j] != pt.note_end_id:
                 j += 1
             j = min(n, j + 1)
-            note_txt = tokenizer.decode(ids[i + 1 : j - 1], skip_special_tokens=False)
-            events.append(
-                StreamEvent(
-                    kind="note",
-                    token_ids=ids[i:j],
-                    loss_weights=lw[i:j],
-                    text=note_txt,
-                    supervised=(any(w > 0.0 for w in lw[i:j])),
-                )
-            )
+            events.append(StreamEvent(kind="note", token_ids=ids[i:j], loss_weights=lw[i:j], supervised=(any(w > 0.0 for w in lw[i:j]))))
             i = j
             continue
         if tid == THINK_OPEN_ID or tid == pt.act_start_id:
@@ -1592,28 +1690,19 @@ def _parse_cached_sample_events(
                     )
                 )
                 continue
-            # Rare standalone think? Preserve cleanly
             events.append(StreamEvent(kind="text_tick", token_ids=ids[st:i], loss_weights=lw[st:i], timestamp_sec=last_ts))
             continue
 
-        # Otherwise: unsupervised chunk up to next protocol decision token (`wait`, `sleep`, `note_start`, `think_open`, `act_start`) or `<|vision_start|>`
-        stop_toks = {pt.wait_id, pt.sleep_id, pt.note_start_id, THINK_OPEN_ID, pt.act_start_id, VISION_START_ID}
         st = i
         while i < n and ids[i] not in stop_toks:
             i += 1
-        chunk_ids = ids[st:i]
-        chunk_txt = tokenizer.decode(chunk_ids, skip_special_tokens=False)
-
+        chunk_txt = tokenizer.decode(ids[st:i], skip_special_tokens=False)
         if i < n and ids[i] == VISION_START_ID:
-            # Visual tick! `chunk_txt` may contain preceding text ticks (like `<5.8s>[ack #1: dispatched]`) + `[pad]*p<t.t seconds>`
             ms = list(_TS_RE.finditer(chunk_txt))
             if ms:
                 ts_last = ms[-1]
-                before_ts = chunk_txt[: ts_last.start()]
-                # Strip alignment pad newlines at end of `before_ts`
-                before_clean = before_ts.rstrip("\n")
+                before_clean = chunk_txt[: ts_last.start()].rstrip("\n")
                 if before_clean:
-                    # Emit any preceding text_tick(s) cleanly!
                     _append_parsed_text_ticks(events, before_clean, last_ts)
                     if events and events[-1].kind == "text_tick":
                         last_ts = events[-1].timestamp_sec
@@ -1642,26 +1731,14 @@ def _parse_cached_sample_events(
     return events, (grid_h, grid_w)
 
 
-def _append_parsed_text_ticks(events: List[StreamEvent], raw_txt: str, fallback_ts: float) -> None:
-    """Split a contiguous unsupervised text chunk into individual `<t.t seconds>body` text_ticks."""
-    ms = list(_TS_RE.finditer(raw_txt))
-    if not ms:
-        clean = raw_txt.strip("\n")
-        if clean:
-            events.append(StreamEvent(kind="text_tick", timestamp_sec=fallback_ts, text=clean))
-        return
-    for idx, m in enumerate(ms):
-        ts = float(m.group(1))
-        end = ms[idx + 1].start() if (idx + 1) < len(ms) else len(raw_txt)
-        body = raw_txt[m.end() : end].rstrip("\n")
-        events.append(
-            StreamEvent(
-                kind="text_tick",
-                timestamp_sec=ts,
-                text=body,
-                is_reject_ack=("rejected:" in body),
-            )
-        )
+def _next_ack_status(events: Sequence[StreamEvent], act_idx: int) -> Tuple[bool, bool]:
+    """Return `(is_any_reject, is_target_changed_reject)` for the next `[ack #...]` after `events[act_idx]`."""
+    for ev in events[act_idx + 1 :]:
+        if ev.kind == "text_tick" and "[ack #" in ev.text:
+            return ev.is_any_reject, ev.is_target_changed_reject
+        if ev.kind == "act":
+            return False, False
+    return False, False
 
 
 def _format_say_turn_tokens(
@@ -1674,31 +1751,30 @@ def _format_say_turn_tokens(
     effort: Optional[ReasoningEffort],
     force_empty_think: bool = False,
 ) -> Tuple[List[int], List[float], Optional[Tuple[int, int, int, int]]]:
-    """Build native `<think>...</think><|say|>{say}<|/say|>` tokens + loss_weights + relative ThinkSpan."""
     th = "" if (force_empty_think or (model_family == "qwen4" and effort == "off")) else think_text.strip()
     tids: List[int] = []
     span_rel: Optional[Tuple[int, int, int, int]] = None
 
     if model_family == "qwen4":
         if th:
-            o = _enc(tokenizer, THINK_START_TOKEN)
-            b = _enc(tokenizer, th)
-            c = _enc(tokenizer, THINK_END_TOKEN)
+            o = [THINK_OPEN_ID]
+            b = _enc_untrusted(tokenizer, th)
+            c = [THINK_CLOSE_ID]
             span_rel = (0, len(o) + len(b) + len(c), len(o), len(o) + len(b))
             tids.extend(o + b + c)
         else:
-            tids.extend(_enc(tokenizer, f"{THINK_START_TOKEN}{THINK_END_TOKEN}"))
+            tids.extend([THINK_OPEN_ID, THINK_CLOSE_ID])
     else:
         if th:
-            o = _enc(tokenizer, f"{THINK_START_TOKEN}\n")
-            b = _enc(tokenizer, th)
-            c = _enc(tokenizer, f"\n{THINK_END_TOKEN}")
+            o = _enc_protocol(tokenizer, f"{THINK_START_TOKEN}\n")
+            b = _enc_untrusted(tokenizer, th)
+            c = _enc_protocol(tokenizer, f"\n{THINK_END_TOKEN}")
             span_rel = (0, len(o) + len(b) + len(c), len(o), len(o) + len(b))
             tids.extend(o + b + c)
         else:
-            tids.extend(_enc(tokenizer, f"{THINK_START_TOKEN}\n\n{THINK_END_TOKEN}"))
+            tids.extend(_enc_protocol(tokenizer, f"{THINK_START_TOKEN}\n\n{THINK_END_TOKEN}"))
 
-    say_ids = [pt.say_start_id] + _enc(tokenizer, say_text.strip()) + [pt.say_end_id]
+    say_ids = [pt.say_start_id] + _enc_untrusted(tokenizer, say_text.strip()) + [pt.say_end_id]
     tids.extend(say_ids)
     return tids, [1.0] * len(tids), span_rel
 
@@ -1710,11 +1786,11 @@ def _format_preserved_act_tokens(
     model_family: ModelFamily,
     effort: Optional[ReasoningEffort],
     target_lang: Optional[str] = None,
+    force_unsupervised: bool = False,
 ) -> Tuple[List[int], List[float], Optional[Tuple[int, int, int, int]]]:
-    """Re-emit an existing action turn preserving native `<think>` & exact `<|act|>...<|/act|>`."""
-    w = 1.0 if ev.supervised else 0.0
+    is_sup = ev.supervised and (not force_unsupervised)
+    w = 1.0 if is_sup else 0.0
     raw_th = ev.think_text.strip()
-    # Avoid EN-only preserved CoT inside a ZH-translated episode (keeps 100% language purity!)
     if target_lang == "zh" and raw_th and not _CJK_RE.search(raw_th):
         raw_th = ""
     th = "" if (model_family == "qwen4" and effort == "off") else raw_th
@@ -1722,38 +1798,39 @@ def _format_preserved_act_tokens(
     span_rel: Optional[Tuple[int, int, int, int]] = None
     if model_family == "qwen4":
         if th:
-            o = _enc(tokenizer, THINK_START_TOKEN)
-            b = _enc(tokenizer, th)
-            c = _enc(tokenizer, THINK_END_TOKEN)
-            if ev.supervised:
+            o = [THINK_OPEN_ID]
+            b = _enc_untrusted(tokenizer, th)
+            c = [THINK_CLOSE_ID]
+            if is_sup:
                 span_rel = (0, len(o) + len(b) + len(c), len(o), len(o) + len(b))
             tids.extend(o + b + c)
         else:
-            tids.extend(_enc(tokenizer, f"{THINK_START_TOKEN}{THINK_END_TOKEN}"))
+            tids.extend([THINK_OPEN_ID, THINK_CLOSE_ID])
     else:
         if th:
-            o = _enc(tokenizer, f"{THINK_START_TOKEN}\n")
-            b = _enc(tokenizer, th)
-            c = _enc(tokenizer, f"\n{THINK_END_TOKEN}")
-            if ev.supervised:
+            o = _enc_protocol(tokenizer, f"{THINK_START_TOKEN}\n")
+            b = _enc_untrusted(tokenizer, th)
+            c = _enc_protocol(tokenizer, f"\n{THINK_END_TOKEN}")
+            if is_sup:
                 span_rel = (0, len(o) + len(b) + len(c), len(o), len(o) + len(b))
             tids.extend(o + b + c)
         else:
-            tids.extend(_enc(tokenizer, f"{THINK_START_TOKEN}\n\n{THINK_END_TOKEN}"))
+            tids.extend(_enc_protocol(tokenizer, f"{THINK_START_TOKEN}\n\n{THINK_END_TOKEN}"))
     tids.extend(ev.act_body_ids)
     return tids, [w] * len(tids), span_rel
 
 
-def _rewrite_prefix_text(
+def _encode_prefix_safely(
     raw_prefix: str,
+    tokenizer: Any,
+    pt: ProtocolTokens,
     *,
     model_family: ModelFamily,
     target_effort: Optional[ReasoningEffort],
     orig_goal: str,
     new_goal: Optional[str],
-) -> str:
-    """Cleanly normalize system prompt header (4B vs Qwen4) and optionally replace English goal with `goal_zh`."""
-    # Strip any leading Qwen4 effort header and system prompt line, then re-prepend canonical native prefix
+    system_prompt: str = DEFAULT_GUI_SYSTEM_PROMPT,
+) -> List[int]:
     body = raw_prefix
     m_hdr = re.match(r"^<\|im_start\|>system\nReasoning effort is set to [a-z]+\.<\|im_end\|>\n", body)
     if m_hdr:
@@ -1762,7 +1839,13 @@ def _rewrite_prefix_text(
     if m_sys:
         body = body[m_sys.end() :]
 
-    if new_goal:
+    # F-P0-4 cleanup: if source episode had a dummy zero-action S4 prefix
+    # (`[Action Receipt Ledger]\n(no prior actions)` + `Initialized fresh workspace session.`),
+    # normalize cleanly to canonical `StatefulSessionRunner.start_session()` `<0.0 seconds>{goal}`!
+    effective_goal = new_goal or orig_goal
+    if "(no prior actions)" in body and "Initialized fresh workspace session." in body:
+        body = f"<0.0 seconds>{effective_goal}"
+    elif new_goal:
         if orig_goal and orig_goal in body:
             body = body.replace(orig_goal, new_goal, 1)
         elif body.startswith("<0.0 seconds>"):
@@ -1771,11 +1854,28 @@ def _rewrite_prefix_text(
             raise ValueError(f"Could not locate original goal {orig_goal!r} in prefix {body[:160]!r}")
 
     sys_pfx = render_system_prefix(
-        DEFAULT_GUI_SYSTEM_PROMPT,
+        system_prompt,
         reasoning_effort=(target_effort if model_family == "qwen4" else None),
         model_family=model_family,
     )
-    return sys_pfx + body
+    out = _enc_protocol(tokenizer, sys_pfx)
+    # Encode untrusted prefix body safely (preserving legitimate `<note>`/`</note>` structural tokens if present!)
+    if "<note>" in body and "</note>" in body:
+        pre_n, rest = body.split("<note>", 1)
+        note_b, post_n = rest.split("</note>", 1)
+        out.extend(_enc_untrusted(tokenizer, pre_n))
+        out.append(pt.note_start_id)
+        out.extend(_enc_untrusted(tokenizer, note_b))
+        out.append(pt.note_end_id)
+        out.extend(_enc_untrusted(tokenizer, post_n))
+    else:
+        out.extend(_enc_untrusted(tokenizer, body))
+    return out
+
+
+def _sha_pick(episode_id: str, key: str, choices: Sequence[float]) -> float:
+    h = hashlib.sha256(f"{episode_id}:{key}".encode("utf-8")).digest()[0]
+    return float(choices[h % len(choices)])
 
 
 def _verify_spliced_invariants(
@@ -1785,7 +1885,6 @@ def _verify_spliced_invariants(
     *,
     model_family: ModelFamily,
     effort: Optional[ReasoningEffort],
-    grid_hw: Tuple[int, int],
     expect_zero_act: bool = False,
     barge_in_start_idx: Optional[int] = None,
 ) -> None:
@@ -1796,52 +1895,49 @@ def _verify_spliced_invariants(
 
     # 1. Exact mod-4 alignment on every `<|vision_start|><|video_pad|>`
     for idx in range(len(ids) - 1):
-        if ids[idx] == VISION_START_ID and ids[idx + 1] == VIDEO_TOKEN_ID:
-            if idx % 4 != 3:
-                raise AssertionError(f"{sample.meta.sample_id}: mod4 broken at idx={idx}")
+        if ids[idx] == VISION_START_ID and ids[idx + 1] == VIDEO_TOKEN_ID and (idx % 4 != 3):
+            raise AssertionError(f"{sample.meta.sample_id}: mod4 broken at idx={idx}")
 
-    # 2. 0 Blocker-B (`#543`) adjacent decision tags (e.g. `<|/say|>` immediately before `<|act|>`/`<|sleep|>`/`<|wait|>`/`<note>`/`<think>`)
-    forbidden_after_say = {pt.act_start_id, pt.sleep_id, pt.wait_id, pt.note_start_id, THINK_OPEN_ID, pt.say_start_id}
+    # 2. Mainline `#74`/`#78` protocol adjacency invariants:
+    #    - `<|/say|>` may transition cleanly at zero-delay into `<think>` (next act), `<|sleep|>`, or unsupervised `<t.t seconds>`.
+    #    - STRICTLY FORBIDDEN: `<|/say|><|wait|>`, `<|/say|><|say|>`, `<|/say|><|act|>` (must open via `<think>`),
+    #      `<|/act|><|act|>`, `<|/act|><think>`, `<|wait|><think|say|act|sleep>`.
     for idx in range(len(ids) - 1):
-        if ids[idx] == pt.say_end_id and ids[idx + 1] in forbidden_after_say:
-            raise AssertionError(
-                f"{sample.meta.sample_id}: #543 violation — <|/say|> at {idx} directly followed by {ids[idx+1]}"
-            )
-        if ids[idx] == pt.wait_id and ids[idx + 1] in {THINK_OPEN_ID, pt.say_start_id, pt.act_start_id, pt.sleep_id}:
-            raise AssertionError(
-                f"{sample.meta.sample_id}: #543 violation — <|wait|> at {idx} directly followed by {ids[idx+1]}"
-            )
+        a, b = ids[idx], ids[idx + 1]
+        if a == pt.say_end_id and b in {pt.wait_id, pt.say_start_id, pt.act_start_id, pt.note_start_id}:
+            raise AssertionError(f"{sample.meta.sample_id}: forbidden token {b} right after <|/say|> at {idx}")
+        if a == pt.act_end_id and b in {pt.act_start_id, THINK_OPEN_ID, pt.say_start_id}:
+            raise AssertionError(f"{sample.meta.sample_id}: double-decision token {b} right after <|/act|> at {idx}")
+        if a == pt.wait_id and b in {THINK_OPEN_ID, pt.say_start_id, pt.act_start_id, pt.sleep_id}:
+            raise AssertionError(f"{sample.meta.sample_id}: decision token {b} directly after <|wait|> at {idx}")
 
-    # 3. 0 `<|act|>` on chitchat / safety refusal turns
+    # 3. 0 `<|act|>` & 0 `<|wait|>` on chitchat / safety refusal turns
     if expect_zero_act:
-        scan_start = barge_in_start_idx or 0
-        if pt.act_start_id in ids[scan_start:]:
-            raise AssertionError(f"{sample.meta.sample_id}: forbidden <|act|> found in chitchat/refusal turn!")
-        if pt.wait_id in ids[scan_start:]:
-            raise AssertionError(f"{sample.meta.sample_id}: forbidden <|wait|> found in chitchat/refusal turn!")
+        s0 = barge_in_start_idx or 0
+        if pt.act_start_id in ids[s0:] or pt.wait_id in ids[s0:]:
+            raise AssertionError(f"{sample.meta.sample_id}: forbidden <|act|> or <|wait|> in chitchat/refusal turn!")
 
     # 4. Native model family format purity
     head_txt = tokenizer.decode(ids[:40], skip_special_tokens=False)
     if model_family == "qwen3_5":
         if "Reasoning effort is set to" in head_txt:
-            raise AssertionError(f"{sample.meta.sample_id}: forbidden Qwen4 effort header in qwen3_5 sample!")
+            raise AssertionError(f"{sample.meta.sample_id}: forbidden Qwen4 effort header in qwen3_5!")
     else:
         assert effort is not None
         want_hdr = format_effort_system_header(effort)
         if not head_txt.startswith(want_hdr):
-            raise AssertionError(f"{sample.meta.sample_id}: missing Qwen4 header {want_hdr!r} (got {head_txt[:80]!r})")
+            raise AssertionError(f"{sample.meta.sample_id}: missing Qwen4 header {want_hdr!r}")
         if effort == "off" and sample.meta.think_spans:
             raise AssertionError(f"{sample.meta.sample_id}: non-empty think_spans under Qwen4 effort='off'!")
 
-    # 5. Monotonic timestamps & clean C2 terminal `<|sleep|>` (ZERO legacy C3 supervised `<note>`!)
+    # 5. Clean terminal `<|sleep|>` + 0 supervised `<note>` + monotonic timestamps
     if ids[-1] != pt.sleep_id:
-        raise AssertionError(f"{sample.meta.sample_id}: must terminate with <|sleep|> (got token {ids[-1]})")
+        raise AssertionError(f"{sample.meta.sample_id}: must terminate with <|sleep|> (got {ids[-1]})")
     for idx, tid in enumerate(ids):
         if tid in (pt.note_start_id, pt.note_end_id) and lw[idx] > 0.0:
-            raise AssertionError(f"{sample.meta.sample_id}: forbidden supervised <note> token at idx={idx}!")
+            raise AssertionError(f"{sample.meta.sample_id}: forbidden supervised <note> at idx={idx}")
 
-    full_non_vid = [t for t in ids if t != VIDEO_TOKEN_ID]
-    txt_no_vid = tokenizer.decode(full_non_vid, skip_special_tokens=False)
+    txt_no_vid = tokenizer.decode([t for t in ids if t != VIDEO_TOKEN_ID], skip_special_tokens=False)
     prev_t = -1.0
     for m in _TS_RE.finditer(txt_no_vid):
         t = float(m.group(1))
@@ -1853,15 +1949,6 @@ def _verify_spliced_invariants(
     sample.validate(strict_s3_weights=True)
 
 
-_HEARTBEAT_JITTER_CHOICES: Tuple[float, ...] = (0.2, 0.3, 0.4, 0.5)
-
-
-def _jitter_dt(episode_id: str, slot_key: str) -> float:
-    """Deterministic SHA-256 post-`<|/say|>` heartbeat delta in {0.2, 0.3, 0.4, 0.5}s."""
-    h = hashlib.sha256(f"{episode_id}:{slot_key}".encode("utf-8")).digest()[0]
-    return _HEARTBEAT_JITTER_CHOICES[h % len(_HEARTBEAT_JITTER_CHOICES)]
-
-
 def splice_gui_narration_sample(
     src_sample: CachedSample,
     gen_rec: Dict[str, Any],
@@ -1869,8 +1956,9 @@ def splice_gui_narration_sample(
     pt: ProtocolTokens,
     *,
     model_family: ModelFamily,
+    system_prompt: str = DEFAULT_GUI_SYSTEM_PROMPT,
 ) -> CachedSample:
-    """Splice validated `teacher-model high` GUI progress narration into a 2-corner-anchored source sample."""
+    """Splice strictly causal teacher GUI progress narration using `#74`/`#78` zero-delay cadence!"""
     events, grid_hw = _parse_cached_sample_events(src_sample, tokenizer, pt)
     tout = gen_rec["teacher_output"]
     eff: Optional[ReasoningEffort] = (
@@ -1879,18 +1967,17 @@ def splice_gui_narration_sample(
     q35_empty = bool(gen_rec.get("q35_empty_think", False)) and (model_family == "qwen3_5")
     goal_zh = tout.get("goal_zh")
 
-    # Map mid_updates by trigger / target_sup_act_idx
-    mid_by_sup_idx: Dict[int, Dict[str, Any]] = {}
-    mid_after_reject: Optional[Dict[str, Any]] = None
+    mid_by_dispatched_idx: Dict[int, Dict[str, Any]] = {}
+    mid_after_target_changed: Optional[Dict[str, Any]] = None
     slot_meta_by_id = {ms["slot_id"]: ms for ms in (gen_rec.get("mid_slots") or [])}
     for mu in tout.get("mid_updates") or []:
         ms = slot_meta_by_id.get(mu["slot_id"])
         if not ms:
             continue
-        if ms["trigger"] == "after_reject":
-            mid_after_reject = mu
+        if ms["trigger"] == "after_target_changed_reject":
+            mid_after_target_changed = mu
         else:
-            mid_by_sup_idx[int(ms["target_sup_act_idx"])] = mu
+            mid_by_dispatched_idx[int(ms["target_sup_act_idx"])] = mu
 
     opening_slot = gen_rec.get("opening_slot")
     opening_out = tout.get("opening")
@@ -1903,10 +1990,10 @@ def splice_gui_narration_sample(
     out_vis_chunks: List[torch.Tensor] = []
     think_spans: List[ThinkSpan] = []
 
-    dt_shift = 0.0
-    last_emitted_ts = 0.0
-    sup_act_seen = 0
-    used_reject_mid = False
+    dispatched_step_idx = 0  # F-P1-10 fix: increments ONLY on dispatched supervised actions (0 shift after S1 retries!)
+    pending_tc_reject = False
+    pending_reject_needs_vis = False
+    used_tc_reject_mid = False
     used_opening = False
     say_counts = {"opening": 0, "mid": 0, "completion": 0}
     step_counter = 0
@@ -1938,22 +2025,10 @@ def splice_gui_narration_sample(
         step_counter += 1
         say_counts[slot_kind] += 1
 
-    def _emit_heartbeat(slot_key: str) -> None:
-        nonlocal dt_shift, last_emitted_ts
-        delta_s = _jitter_dt(gen_rec["episode_id"], slot_key)
-        dt_shift = round(dt_shift + delta_s, 1)
-        t_hb = round(last_emitted_ts + delta_s, 1)
-        last_emitted_ts = t_hb
-        hb = build_wait_heartbeat_tick(t_hb, tokenizer)
-        _emit_unsup(hb.token_ids)
-
-    def _emit_visual(ev: StreamEvent, force_t: Optional[float] = None) -> None:
-        nonlocal last_emitted_ts
-        t_new = round(max(last_emitted_ts, (ev.timestamp_sec + dt_shift) if force_t is None else force_t), 1)
-        last_emitted_ts = t_new
+    def _emit_visual(ev: StreamEvent) -> None:
         seg = build_visual_tick(
             l_before=len(out_ids),
-            timestamp_sec=t_new,
+            timestamp_sec=ev.timestamp_sec,
             quad_coords=ev.quad_coords,
             tokenizer=tokenizer,
             protocol_tokens=pt,
@@ -1965,60 +2040,40 @@ def splice_gui_narration_sample(
         assert ev.vis_embeds is not None
         out_vis_chunks.append(ev.vis_embeds)
 
-    # Walk events!
-    pending_reject_narration = False
     n_ev = len(events)
     idx = 0
     while idx < n_ev:
         ev = events[idx]
 
         if ev.kind == "prefix":
-            new_pfx = _rewrite_prefix_text(
-                ev.text,
-                model_family=model_family,
-                target_effort=eff,
-                orig_goal=gen_rec["goal_orig"],
-                new_goal=goal_zh,
+            pfx_ids = _encode_prefix_safely(
+                ev.text, tokenizer, pt,
+                model_family=model_family, target_effort=eff,
+                orig_goal=gen_rec["goal_orig"], new_goal=goal_zh,
+                system_prompt=system_prompt,
             )
-            _emit_unsup(_enc(tokenizer, new_pfx))
+            _emit_unsup(pfx_ids)
             idx += 1
             continue
 
         if ev.kind == "visual_tick":
-            _emit_visual(ev, force_t=(0.0 if idx == 1 else None))
-            # Tick-0 opening ack right after Frame 0 keyframe!
+            _emit_visual(ev)
+            pending_reject_needs_vis = False
+            # Tick-0 opening ack right after Frame 0 keyframe (replaces initial `<|wait|>` cleanly; zero fake heartbeat!)
             if idx == 1 and opening_slot and opening_out and opening_slot["mode"] == "t0_after_kf" and not used_opening:
                 _emit_say(opening_out["think"], opening_out["say"], "opening")
                 used_opening = True
-                # If immediately followed by `<|wait|>`, replace that initial `<|wait|>` cleanly!
-                dt_op = _jitter_dt(gen_rec["episode_id"], "opening_t0")
                 if idx + 1 < n_ev and events[idx + 1].kind == "wait":
-                    idx += 2  # skip replaced <|wait|>
-                    # Advance dt_shift so next visual/text tick is strictly >= dt_op
-                    dt_shift = round(dt_shift + dt_op, 1)
-                    last_emitted_ts = max(last_emitted_ts, dt_op)
-                    # If the very next event is NOT an unsupervised tick, insert explicit micro-heartbeat!
-                    if idx < n_ev and events[idx].kind not in ("visual_tick", "text_tick"):
-                        hb = build_wait_heartbeat_tick(last_emitted_ts, tokenizer)
-                        _emit_unsup(hb.token_ids)
+                    idx += 2  # replace initial <|wait|> directly; next real tick follows naturally!
                     continue
-                else:
-                    # Next event was immediate action or tick -> separate cleanly
-                    if idx + 1 < n_ev and events[idx + 1].kind not in ("visual_tick", "text_tick"):
-                        _emit_heartbeat("opening_t0")
-                    else:
-                        dt_shift = round(dt_shift + dt_op, 1)
-                        last_emitted_ts = max(last_emitted_ts, dt_op)
             idx += 1
             continue
 
         if ev.kind == "text_tick":
-            t_new = round(max(last_emitted_ts, ev.timestamp_sec + dt_shift), 1)
-            last_emitted_ts = t_new
-            body_out = ev.text
-            if ev.is_reject_ack and (mid_after_reject is not None) and (not used_reject_mid):
-                pending_reject_narration = True
-            _emit_unsup(_enc(tokenizer, f"{format_timestamp(t_new)}{body_out}"))
+            if ev.is_target_changed_reject:
+                pending_tc_reject = True
+                pending_reject_needs_vis = True
+            _emit_unsup(_enc_protocol(tokenizer, format_timestamp(ev.timestamp_sec)) + _enc_untrusted(tokenizer, ev.text))
             idx += 1
             continue
 
@@ -2029,29 +2084,39 @@ def splice_gui_narration_sample(
             continue
 
         if ev.kind == "act":
-            if ev.supervised:
-                # 1. Check pending S1 reject narration
-                if pending_reject_narration and mid_after_reject is not None and not used_reject_mid:
-                    _emit_say(mid_after_reject["think"], mid_after_reject["say"], "mid")
-                    _emit_heartbeat(f"mid_reject_{sup_act_seen}")
-                    used_reject_mid = True
-                    pending_reject_narration = False
-                # 2. Check opening ack (`before_sup_act_0`)
-                elif sup_act_seen == 0 and opening_slot and opening_out and opening_slot["mode"] == "before_sup_act_0" and not used_opening:
-                    _emit_say(opening_out["think"], opening_out["say"], "opening")
-                    _emit_heartbeat("opening_act0")
-                    used_opening = True
-                # 3. Check planned mid-task milestone narration right before this supervised action
-                elif sup_act_seen in mid_by_sup_idx:
-                    mu = mid_by_sup_idx[sup_act_seen]
-                    _emit_say(mu["think"], mu["say"], "mid")
-                    _emit_heartbeat(f"mid_{sup_act_seen}")
+            is_rejected_attempt, is_tc_rejected_attempt = _next_ack_status(events, idx)
+            is_blind_retry = pending_reject_needs_vis
+            # INV5 (F-P0-2/3): NEVER supervise an occluded/shifted click rejected with `target_changed`,
+            # and NEVER supervise a blind retry with 0 intervening visual frames!
+            mask_act_unsup = is_tc_rejected_attempt or is_blind_retry
 
-                sup_act_seen += 1
+            if ev.supervised and not mask_act_unsup:
+                # Zero-delay preemptible micro-boundary (`#74`/`#78`): NO fake 300ms heartbeat between `<|/say|>` and `<think>...<|act|>`!
+                if pending_tc_reject and mid_after_target_changed is not None and not used_tc_reject_mid:
+                    _emit_say(mid_after_target_changed["think"], mid_after_target_changed["say"], "mid")
+                    used_tc_reject_mid = True
+                    pending_tc_reject = False
+                elif dispatched_step_idx == 0 and (not used_opening) and opening_slot and opening_out and opening_slot["mode"] == "before_sup_act_0":
+                    _emit_say(opening_out["think"], opening_out["say"], "opening")
+                    used_opening = True
+                elif dispatched_step_idx in mid_by_dispatched_idx and not pending_tc_reject:
+                    mu = mid_by_dispatched_idx.pop(dispatched_step_idx)
+                    _emit_say(mu["think"], mu["say"], "mid")
+
+            if pending_tc_reject and not mask_act_unsup:
+                pending_tc_reject = False
+
+            if ev.supervised and not is_rejected_attempt:
+                dispatched_step_idx += 1
 
             base = len(out_ids)
             a_ids, a_lw, sp = _format_preserved_act_tokens(
-                ev, tokenizer, model_family=model_family, effort=eff, target_lang=gen_rec["lang"]
+                ev,
+                tokenizer,
+                model_family=model_family,
+                effort=eff,
+                target_lang=gen_rec["lang"],
+                force_unsupervised=mask_act_unsup,
             )
             out_ids.extend(a_ids)
             out_lw.extend(a_lw)
@@ -2071,12 +2136,9 @@ def splice_gui_narration_sample(
             continue
 
         if ev.kind in ("sleep", "note"):
-            # Autonomous completion narration right before terminal `<|sleep|>`!
-            is_final_terminal = (idx == n_ev - 1)
-            if is_final_terminal and completion_out is not None:
+            if idx == n_ev - 1 and completion_out is not None:
                 _emit_say(completion_out["think"], completion_out["say"], "completion")
-                _emit_heartbeat("completion")
-            # Always terminate cleanly with `<|sleep|>` (never legacy C3 `<note>`)
+            # Direct zero-delay transition into terminal `<|sleep|>` (100% clean C2 terminal, 0 legacy `<note>`)
             out_ids.append(pt.sleep_id)
             out_lw.append(1.0)
             idx += 1
@@ -2091,6 +2153,8 @@ def splice_gui_narration_sample(
         mode="full_canvas",
     )
     extra = {
+        "causal_schema_version": CAUSAL_SCHEMA_VERSION,
+        "evidence_hash": gen_rec["evidence_hash"],
         "source_pack": gen_rec["source_name"],
         "source_sample_id": src_sample.meta.sample_id,
         "source_scenario": gen_rec["source_scenario"],
@@ -2101,6 +2165,7 @@ def splice_gui_narration_sample(
         "teacher_reasoning_effort": TEACHER_EFFORT,
         "model_family": model_family,
         "force_corner_anchors": True,
+        "zero_delay_say_boundary": True,
         "say_counts": say_counts,
         "total_say_turns": sum(say_counts.values()),
     }
@@ -2128,7 +2193,7 @@ def splice_gui_narration_sample(
         ple_input_ids=mrope.ple_input_ids.to(dtype=torch.int64),
         meta=meta,
     )
-    _verify_spliced_invariants(sample, tokenizer, pt, model_family=model_family, effort=eff, grid_hw=grid_hw)
+    _verify_spliced_invariants(sample, tokenizer, pt, model_family=model_family, effort=eff)
     return sample
 
 
@@ -2139,11 +2204,13 @@ def splice_chitchat_or_refusal_sample(
     pt: ProtocolTokens,
     *,
     model_family: ModelFamily,
+    system_prompt: str = DEFAULT_GUI_SYSTEM_PROMPT,
 ) -> CachedSample:
-    """Build a clean streaming Chitchat or Safety-Refusal sample reusing REAL 2-corner-anchored embeddings!"""
+    """Build a clean streaming Chitchat or Safety-Refusal sample with jittered timelines & zero fake heartbeats!"""
     events, grid_hw = _parse_cached_sample_events(src_sample, tokenizer, pt)
     tout = gen_rec["teacher_output"]
     is_mid = bool(gen_rec["is_mid_session"])
+    eid = gen_rec["episode_id"]
     eff: Optional[ReasoningEffort] = (
         normalize_reasoning_effort(str(gen_rec["q4_target_effort"])) if model_family == "qwen4" else None
     )
@@ -2160,6 +2227,9 @@ def splice_chitchat_or_refusal_sample(
     def _emit_unsup(tids: List[int]) -> None:
         out_ids.extend(tids)
         out_lw.extend([0.0] * len(tids))
+
+    def _emit_user_tick(t_sec: float, text: str) -> None:
+        _emit_unsup(_enc_protocol(tokenizer, format_timestamp(t_sec)) + _enc_untrusted(tokenizer, text))
 
     def _emit_visual(ev: StreamEvent, t_sec: float) -> None:
         seg = build_visual_tick(
@@ -2198,96 +2268,69 @@ def splice_chitchat_or_refusal_sample(
             )
         step_counter += 1
 
-    # Find keyframe 0
     kf0 = next((e for e in events if e.kind == "visual_tick"), None)
     if kf0 is None:
         raise ValueError(f"No keyframe in source {src_sample.meta.sample_id}")
 
     sys_pfx = render_system_prefix(
-        DEFAULT_GUI_SYSTEM_PROMPT,
+        system_prompt,
         reasoning_effort=(eff if model_family == "qwen4" else None),
         model_family=model_family,
     )
-    _emit_unsup(_enc(tokenizer, sys_pfx))
-
-    barge_in_start_idx = 0
-    t_now = 0.0
+    _emit_unsup(_enc_protocol(tokenizer, sys_pfx))
 
     if not is_mid:
-        # Tick-0 chitchat / safety refusal: exact `StatefulSessionRunner.start_session` layout!
-        u0 = build_user_input_tick(0.0, tout["user_prompt"], tokenizer)
-        _emit_unsup(u0.token_ids)
+        _emit_user_tick(0.0, tout["user_prompt"])
         _emit_visual(kf0, 0.0)
         barge_in_start_idx = len(out_ids)
         _emit_say(tout["think"], tout["say"])
-        t_now = _jitter_dt(gen_rec["episode_id"], "chat_init_sleep")
         if tout.get("followup_user") and tout.get("followup_say"):
-            t_now = 2.5
-            uf = build_user_input_tick(t_now, tout["followup_user"], tokenizer)
-            _emit_unsup(uf.token_ids)
+            t_fu = _sha_pick(eid, "t_followup", (1.8, 2.3, 2.9, 3.6, 4.4))
+            _emit_user_tick(t_fu, tout["followup_user"])
             _emit_say(tout.get("followup_think") or "", tout["followup_say"])
-            t_now = round(t_now + _jitter_dt(gen_rec["episode_id"], "chat_followup_sleep"), 1)
-        hb = build_wait_heartbeat_tick(t_now, tokenizer)
-        _emit_unsup(hb.token_ids)
         out_ids.append(pt.sleep_id)
         out_lw.append(1.0)
     else:
-        # Mid-session barge-in: real initial goal + Frame 0 + real Step-0 `<|act|>` + `[ack #1: dispatched]`
-        # + real 2-corner-anchored post-action delta frame (ALL prefix tokens lw=0.0!) -> live user barge-in!
+        # Jittered realistic mid-session timestamps across [0.6..4.5]s (ZERO eval_behavior_probe 1.0/1.3/1.8 leakage!)
         init_goal = tout.get("init_goal_zh") or gen_rec["goal_orig"]
-        u0 = build_user_input_tick(0.0, init_goal, tokenizer)
-        _emit_unsup(u0.token_ids)
+        _emit_user_tick(0.0, init_goal)
         _emit_visual(kf0, 0.0)
 
-        # Copy real Step 0 `<|act|>` + `[ack #1: dispatched]` + 1st real post-action 2-corner delta frame (lw=0.0!)
         first_act = next((e for e in events if e.kind == "act" and e.supervised), None)
         if first_act is None:
             raise ValueError(f"No supervised Step-0 act in {src_sample.meta.sample_id}")
         act_pos = events.index(first_act)
-        # Emit Step 0 action with lw=0.0 (prefix context only; zero Step-0 duplicate gradient)
         a_ids, _, _ = _format_preserved_act_tokens(
             first_act, tokenizer, model_family=model_family, effort=eff, target_lang=gen_rec["lang"]
         )
         _emit_unsup(a_ids)
-        t_now = 0.8
 
-        # Emit real `[ack #1: dispatched]` and next 1-2 real post-action 2-corner visual tick(s)
+        t_ack = _sha_pick(eid, "t_ack", (0.6, 0.9, 1.2, 1.5, 1.9, 2.3))
+        t_delta = round(t_ack + _sha_pick(eid, "dt_delta", (0.2, 0.4, 0.5, 0.7)), 1)
+        t_barge = round(t_delta + _sha_pick(eid, "dt_barge", (0.4, 0.7, 1.1, 1.5, 2.0)), 1)
+
         saw_ack = False
         post_vis_emitted = 0
         for ev in events[act_pos + 1 :]:
             if ev.kind == "text_tick" and "[ack #" in ev.text and "dispatched" in ev.text and not saw_ack:
-                t_now = round(max(t_now + 0.2, 1.0), 1)
-                _emit_unsup(_enc(tokenizer, f"{format_timestamp(t_now)}{ev.text}"))
+                _emit_unsup(_enc_protocol(tokenizer, format_timestamp(t_ack)) + _enc_untrusted(tokenizer, ev.text))
                 saw_ack = True
             elif ev.kind == "visual_tick" and saw_ack:
-                t_now = round(t_now + 0.3, 1)
-                _emit_visual(ev, t_now)
+                _emit_visual(ev, t_delta)
                 post_vis_emitted += 1
-                if post_vis_emitted >= 1:
-                    break
+                break
             elif ev.kind == "act":
                 break
         if not saw_ack:
-            t_now = 1.0
-            _emit_unsup(_enc(tokenizer, f"{format_timestamp(t_now)}[ack #1: dispatched]"))
+            _emit_unsup(_enc_protocol(tokenizer, f"{format_timestamp(t_ack)}[ack #1: dispatched]"))
         if post_vis_emitted == 0:
-            # Fallback to any real sparse visual_tick from this episode (still real 2-corner embeddings!)
             any_delta = next((e for e in events[2:] if e.kind == "visual_tick"), None)
             if any_delta is not None:
-                t_now = round(t_now + 0.3, 1)
-                _emit_visual(any_delta, t_now)
+                _emit_visual(any_delta, t_delta)
 
-        # Live mid-session user barge-in (`StatefulSessionRunner.ingest_user_input`)
-        t_now = round(t_now + 0.5, 1)
-        ub = build_user_input_tick(t_now, tout["user_prompt"], tokenizer)
-        _emit_unsup(ub.token_ids)
+        _emit_user_tick(t_barge, tout["user_prompt"])
         barge_in_start_idx = len(out_ids)
-
-        # Immediate spoken reply/refusal — ZERO `<|wait|>`, ZERO `<|act|>`!
         _emit_say(tout["think"], tout["say"])
-        t_now = round(t_now + _jitter_dt(gen_rec["episode_id"], "chat_mid_sleep"), 1)
-        hb = build_wait_heartbeat_tick(t_now, tokenizer)
-        _emit_unsup(hb.token_ids)
         out_ids.append(pt.sleep_id)
         out_lw.append(1.0)
 
@@ -2298,6 +2341,8 @@ def splice_chitchat_or_refusal_sample(
         mode="full_canvas",
     )
     extra = {
+        "causal_schema_version": CAUSAL_SCHEMA_VERSION,
+        "evidence_hash": gen_rec["evidence_hash"],
         "source_pack": gen_rec["source_name"],
         "source_sample_id": src_sample.meta.sample_id,
         "app_id": gen_rec["app_id"],
@@ -2308,6 +2353,7 @@ def splice_chitchat_or_refusal_sample(
         "teacher_reasoning_effort": TEACHER_EFFORT,
         "model_family": model_family,
         "force_corner_anchors": True,
+        "zero_delay_say_boundary": True,
         "total_say_turns": 2 if (tout.get("followup_say") and not is_mid) else 1,
     }
     if eff is not None:
@@ -2336,14 +2382,13 @@ def splice_chitchat_or_refusal_sample(
     )
     _verify_spliced_invariants(
         sample, tokenizer, pt,
-        model_family=model_family, effort=eff, grid_hw=grid_hw,
+        model_family=model_family, effort=eff,
         expect_zero_act=True, barge_in_start_idx=barge_in_start_idx,
     )
     return sample
 
 
 def format_decoded_sample(sample: CachedSample, tokenizer: Any) -> str:
-    """Render a human-readable full transcript with explicit `<|say|>`, `<|act|>`, `<|wait|>`, `<|sleep|>`, `<VIDxN>`."""
     ids = sample.input_ids.tolist()
     lw = sample.loss_weights.tolist()
     parts: List[str] = []
@@ -2358,16 +2403,14 @@ def format_decoded_sample(sample: CachedSample, tokenizer: Any) -> str:
             parts.append(f"<VIDx{j-i}@{i}>")
             i = j
         elif tid in PROTO_DISPLAY:
-            w = int(round(lw[i]))
-            parts.append(f"[{w}]{PROTO_DISPLAY[tid]}")
+            parts.append(f"[{int(round(lw[i]))}]{PROTO_DISPLAY[tid]}")
             i += 1
         else:
             j = i
             w0 = int(round(lw[i]))
             while j < n and ids[j] != VIDEO_TOKEN_ID and ids[j] not in PROTO_DISPLAY and int(round(lw[j])) == w0:
                 j += 1
-            txt = tokenizer.decode(ids[i:j], skip_special_tokens=False)
-            parts.append(f"[{w0}]{txt}")
+            parts.append(f"[{w0}]{tokenizer.decode(ids[i:j], skip_special_tokens=False)}")
             i = j
     return "".join(parts)
 
@@ -2378,25 +2421,24 @@ def splice_for_family(
     model_family: ModelFamily,
     dst_root: Path,
     dump_decoded: int = 0,
+    system_prompt: str = DEFAULT_GUI_SYSTEM_PROMPT,
 ) -> Dict[str, Any]:
-    """Single-pass disjoint-shard splice of all passed teacher rows into a canonical `b1_gui_narration_pack_v1` cache."""
     t0 = time.perf_counter()
     tok_path = TOK_PATH_4B if model_family == "qwen3_5" else TOK_PATH_Q4
     tokenizer = AutoTokenizer.from_pretrained(tok_path, trust_remote_code=True, local_files_only=True)
     pt = bind_protocol_tokens(tokenizer)
 
-    passed = [r for r in generated_rows if r.get("quality_passed")]
+    passed = [r for r in generated_rows if r.get("quality_passed") and r.get("causal_schema_version") == CAUSAL_SCHEMA_VERSION]
     if not passed:
-        raise RuntimeError("No quality_passed rows to splice!")
+        raise RuntimeError(f"No quality_passed {CAUSAL_SCHEMA_VERSION} rows to splice!")
 
-    # Derive canonical CacheKeySpec from batch0 2-corner source cache
     ref_src_dir = Path(SOURCE_SPECS["batch0"]["cache_4b" if model_family == "qwen3_5" else "cache_q4"])
     ref_mf = json.loads((ref_src_dir / "manifest.json").read_text(encoding="utf-8"))
     ref_ck = ref_mf["cache_key"]
     out_ck = CacheKeySpec(
         vit_model_id=str(ref_ck["vit_model_id"]),
         grid_hw=(int(ref_ck["grid_hw"][0]), int(ref_ck["grid_hw"][1])),
-        bitrate_tier="streaming_narration_v1",
+        bitrate_tier=f"streaming_narration_{CAUSAL_SCHEMA_VERSION}",
         gate_params_hash=str(ref_ck["gate_params_hash"]),
     )
     out_dir = resolve_bucket_cache_dir(dst_root, BUCKET_NAME, out_ck.cache_key_hash())
@@ -2405,13 +2447,11 @@ def splice_for_family(
 
     writer = CacheShardWriter(cache_root=dst_root, bucket=BUCKET_NAME, cache_key=out_ck)
 
-    # Group needed rows by (source_name, source_sample_id) so every source `.safetensors` shard is opened ONCE!
     by_src_sid: Dict[str, Dict[str, List[Dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
     sid_field = "sample_id_4b" if model_family == "qwen3_5" else "sample_id_q4"
     for r in passed:
         by_src_sid[r["source_name"]][r[sid_field]].append(r)
 
-    emitted = 0
     failed_splice: Counter[str] = Counter()
     scen_counts: Counter[str] = Counter()
     lang_counts: Counter[str] = Counter()
@@ -2422,7 +2462,8 @@ def splice_for_family(
     for src_name, want_map in by_src_sid.items():
         src_dir = Path(SOURCE_SPECS[src_name]["cache_4b" if model_family == "qwen3_5" else "cache_q4"])
         mf = json.loads((src_dir / "manifest.json").read_text(encoding="utf-8"))
-        for sh in mf["shards"]:
+
+        def _load_and_splice_shard(sh: Dict[str, Any]) -> List[Tuple[Optional[CachedSample], Optional[Dict[str, Any]], Optional[str]]]:
             idx_p = src_dir / str(sh["index_file"])
             needed_metas: List[CacheSampleMeta] = []
             with idx_p.open("r", encoding="utf-8") as f:
@@ -2433,7 +2474,8 @@ def splice_for_family(
                     if d.get("sample_id") in want_map:
                         needed_metas.append(CacheSampleMeta.from_dict(d))
             if not needed_metas:
-                continue
+                return []
+            local_out: List[Tuple[Optional[CachedSample], Optional[Dict[str, Any]], Optional[str]]] = []
             with safe_open(str(src_dir / str(sh["shard_file"])), framework="pt", device="cpu") as h:
                 for meta in needed_metas:
                     p = meta.tensor_prefix
@@ -2449,27 +2491,56 @@ def splice_for_family(
                     for r in want_map[meta.sample_id]:
                         try:
                             if r["kind"] == "gui_narration":
-                                out_s = splice_gui_narration_sample(src_sample, r, tokenizer, pt, model_family=model_family)
+                                out_s = splice_gui_narration_sample(
+                                    src_sample, r, tokenizer, pt, model_family=model_family, system_prompt=system_prompt
+                                )
                             else:
-                                out_s = splice_chitchat_or_refusal_sample(src_sample, r, tokenizer, pt, model_family=model_family)
-                            writer.add(out_s)
-                            emitted += 1
-                            scen_counts[out_s.meta.scenario_type] += 1
-                            lang_counts[r["lang"]] += 1
-                            sc = out_s.meta.extra.get("say_counts")
-                            if isinstance(sc, dict):
-                                for k, v in sc.items():
-                                    say_slot_totals[k] += int(v)
-                            else:
-                                say_slot_totals[out_s.meta.scenario_type] += int(out_s.meta.extra.get("total_say_turns", 1))
-                            if len(dumped) < dump_decoded and (out_s.meta.scenario_type not in dumped_scens or len(dumped_scens) >= 5):
-                                dumped.append((out_s.meta.sample_id, out_s.meta.scenario_type, format_decoded_sample(out_s, tokenizer)))
-                                dumped_scens.add(out_s.meta.scenario_type)
+                                out_s = splice_chitchat_or_refusal_sample(
+                                    src_sample, r, tokenizer, pt, model_family=model_family, system_prompt=system_prompt
+                                )
+                            local_out.append((out_s, r, None))
                         except Exception as exc:
-                            failed_splice[f"{type(exc).__name__}:{str(exc)[:100]}"] += 1
+                            local_out.append((None, r, f"{type(exc).__name__}:{str(exc)[:100]}"))
+            return local_out
+
+        # Bounded sliding-window prefetch (at most 3 shards in RAM at once -> <1 GB peak RSS on 14 GiB login node!)
+        shards_list = list(mf["shards"])
+        max_inflight = 3
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_inflight) as ex:
+            it_sh = iter(shards_list)
+            inflight: List[concurrent.futures.Future] = []
+            for _ in range(max_inflight):
+                sh0 = next(it_sh, None)
+                if sh0 is None:
+                    break
+                inflight.append(ex.submit(_load_and_splice_shard, sh0))
+            while inflight:
+                fut = inflight.pop(0)
+                nxt_sh = next(it_sh, None)
+                if nxt_sh is not None:
+                    inflight.append(ex.submit(_load_and_splice_shard, nxt_sh))
+                batch_res = fut.result()
+                for out_s, r, err in batch_res:
+                    if err is not None or out_s is None or r is None:
+                        failed_splice[err or "unknown"] += 1
+                        continue
+                    writer.add(out_s)
+                    scen_counts[out_s.meta.scenario_type] += 1
+                    lang_counts[r["lang"]] += 1
+                    sc = out_s.meta.extra.get("say_counts")
+                    if isinstance(sc, dict):
+                        for k, v in sc.items():
+                            say_slot_totals[k] += int(v)
+                    else:
+                        say_slot_totals[out_s.meta.scenario_type] += int(out_s.meta.extra.get("total_say_turns", 1))
+                    if len(dumped) < dump_decoded and (out_s.meta.scenario_type not in dumped_scens or len(dumped_scens) >= 5):
+                        dumped.append((out_s.meta.sample_id, out_s.meta.scenario_type, format_decoded_sample(out_s, tokenizer)))
+                        dumped_scens.add(out_s.meta.scenario_type)
+                del batch_res
 
     mf_out = writer.close()
     summary = {
+        "causal_schema_version": CAUSAL_SCHEMA_VERSION,
         "model_family": model_family,
         "out_dir": str(out_dir),
         "cache_key_hash": out_ck.cache_key_hash(),
@@ -2503,11 +2574,11 @@ def splice_for_family(
 # ---------------------------------------------------------------------------
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Generate & Splice b1_gui_narration_pack_v1 using teacher-model high")
+    ap = argparse.ArgumentParser(description="Generate & Splice v3_strict_causal b1_gui_narration_pack_v1")
     ap.add_argument("--mode", choices=["prepare", "generate", "splice", "pilot"], required=True)
     ap.add_argument("--work-dir", type=Path, default=DEFAULT_WORK_DIR)
     ap.add_argument("--pilot-n", type=int, default=10)
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--num-shards", type=int, default=1)
     ap.add_argument("--shard-id", type=int, default=0)
     ap.add_argument("--merge-only", action="store_true")
@@ -2516,6 +2587,7 @@ def main() -> None:
     ap.add_argument("--dst-root-q4", type=Path, default=DST_ROOT_Q4)
     ap.add_argument("--generated-jsonl", type=Path, default=None)
     ap.add_argument("--dump-decoded", type=int, default=5)
+    ap.add_argument("--system-prompt-override", type=str, default="", help="Optional custom GUI system prompt (e.g. for F-P0-5 A/B)")
     ap.add_argument("--n-batch0", type=int, default=1000)
     ap.add_argument("--n-recovery", type=int, default=750)
     ap.add_argument("--n-composite", type=int, default=900)
@@ -2525,6 +2597,7 @@ def main() -> None:
     ap.add_argument("--n-refusal-mid", type=int, default=145)
     args = ap.parse_args()
 
+    sys_prompt = args.system_prompt_override.strip() or DEFAULT_GUI_SYSTEM_PROMPT
     cand_path = args.work_dir / "candidates.jsonl"
 
     if args.mode == "prepare":
@@ -2562,15 +2635,21 @@ def main() -> None:
             "\n".join(json.dumps(x, ensure_ascii=False) for x in pilot_cands) + "\n", encoding="utf-8"
         )
         gen_jsonl = pilot_dir / "pilot_generated.jsonl"
-        passed_rows, gen_stats = run_generate(pilot_cands, gen_jsonl, pilot_dir, workers=min(args.workers, args.pilot_n), overwrite=True)
-
-        sum_4b = splice_for_family(passed_rows, model_family="qwen3_5", dst_root=pilot_dir / "cache_4b", dump_decoded=args.dump_decoded)
-        sum_q4 = splice_for_family(passed_rows, model_family="qwen4", dst_root=pilot_dir / "cache_q4", dump_decoded=args.dump_decoded)
+        passed_rows, gen_stats = run_generate(
+            pilot_cands, gen_jsonl, pilot_dir, workers=min(args.workers, args.pilot_n), overwrite=True
+        )
+        sum_4b = splice_for_family(
+            passed_rows, model_family="qwen3_5", dst_root=pilot_dir / "cache_4b", dump_decoded=args.dump_decoded, system_prompt=sys_prompt
+        )
+        sum_q4 = splice_for_family(
+            passed_rows, model_family="qwen4", dst_root=pilot_dir / "cache_q4", dump_decoded=args.dump_decoded, system_prompt=sys_prompt
+        )
 
         proj_full = len(cands)
         avg_tok_4b = sum_4b["total_tokens"] / max(sum_4b["total_samples"], 1)
         avg_tok_q4 = sum_q4["total_tokens"] / max(sum_q4["total_samples"], 1)
         proj = {
+            "causal_schema_version": CAUSAL_SCHEMA_VERSION,
             "pilot_gen_stats": gen_stats,
             "pilot_4b": sum_4b,
             "pilot_q4": sum_q4,
@@ -2579,7 +2658,7 @@ def main() -> None:
                 "est_4b_tokens_B": round((avg_tok_4b * proj_full) / 1e9, 4),
                 "est_q4_tokens_B": round((avg_tok_q4 * proj_full) / 1e9, 4),
                 "est_wall_min_at_pilot_rate": round(proj_full / max(gen_stats["eps_per_min"], 0.1), 1),
-                "est_cost_usd": round(gen_stats["estimated_cost_usd"] * (proj_full / max(args.pilot_n, 1)), 2),
+                "est_cost_usd_at_pilot_avg": round(gen_stats["estimated_cost_usd"] * (proj_full / max(args.pilot_n, 1)), 2),
             },
         }
         (pilot_dir / "pilot_report.json").write_text(json.dumps(proj, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -2592,9 +2671,17 @@ def main() -> None:
             for k in range(args.num_shards):
                 sp = args.work_dir / f"generated_shard{k}.jsonl"
                 if sp.exists():
-                    rows.extend(json.loads(l) for l in sp.read_text(encoding="utf-8").splitlines() if l.strip())
+                    for l in sp.read_text(encoding="utf-8").splitlines():
+                        if not l.strip():
+                            continue
+                        try:
+                            rows.append(json.loads(l))
+                        except json.JSONDecodeError:
+                            continue
             best: Dict[str, Dict[str, Any]] = {}
             for r in rows:
+                if r.get("causal_schema_version") != CAUSAL_SCHEMA_VERSION:
+                    continue
                 eid = r["episode_id"]
                 if eid not in best or (r.get("quality_passed") and not best[eid].get("quality_passed")):
                     best[eid] = r
@@ -2602,6 +2689,7 @@ def main() -> None:
             out_all = args.work_dir / "generated_all.jsonl"
             out_all.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in passed) + "\n", encoding="utf-8")
             summ = {
+                "causal_schema_version": CAUSAL_SCHEMA_VERSION,
                 "total_passed": len(passed),
                 "by_scenario": dict(Counter(r["scenario_type"] for r in passed)),
                 "by_lang": dict(Counter(r["lang"] for r in passed)),
@@ -2632,11 +2720,18 @@ def main() -> None:
 
     if args.mode == "splice":
         gen_p = args.generated_jsonl or (args.work_dir / "generated_all.jsonl")
-        rows = [json.loads(l) for l in gen_p.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rows: List[Dict[str, Any]] = []
+        for l in gen_p.read_text(encoding="utf-8").splitlines():
+            if not l.strip():
+                continue
+            try:
+                rows.append(json.loads(l))
+            except json.JSONDecodeError:
+                continue
         if args.model_family in ("qwen3_5", "both"):
-            splice_for_family(rows, model_family="qwen3_5", dst_root=args.dst_root_4b, dump_decoded=args.dump_decoded)
+            splice_for_family(rows, model_family="qwen3_5", dst_root=args.dst_root_4b, dump_decoded=args.dump_decoded, system_prompt=sys_prompt)
         if args.model_family in ("qwen4", "both"):
-            splice_for_family(rows, model_family="qwen4", dst_root=args.dst_root_q4, dump_decoded=args.dump_decoded)
+            splice_for_family(rows, model_family="qwen4", dst_root=args.dst_root_q4, dump_decoded=args.dump_decoded, system_prompt=sys_prompt)
 
 
 if __name__ == "__main__":
