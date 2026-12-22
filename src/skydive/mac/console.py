@@ -503,37 +503,63 @@ class TaskScopedBackend(MacAgentBackend):
     pending still rejects): ``"off"`` never rejects for a changed target, ``"pixel"`` rejects only
     when the target's pixels really changed (the ViT-feature check alone also fires on global
     artefacts: a change far away can move a background cell next to the target), ``"strict"`` is
-    the model's own check. Only backends that expose the runner's guard can be relaxed."""
+    the model's own check. Only backends that expose the runner's guard can be relaxed.
+
+    In ``"off"`` / ``"pixel"`` mode the decision to click needs no ViT features, so the guard's
+    fresh-frame encode (~1-1.5 s on Apple GPUs) is deferred: :meth:`verify_action` returns
+    "dispatched" at once, the click goes out, and the real ``verify_action`` (encode + ack into
+    the model's context) runs on the next backend call -- normally ``report_action_result`` right
+    after the dispatch -- so the model's context gets the same ack, fresh frame and order as
+    before, just after the click instead of before it."""
 
     target_guard: str = "off"
 
     def __init__(self, inner: MacAgentBackend) -> None:
         self.wrapped_backend = inner
+        self._pending_guard: Optional[Tuple[ActionStep, int, Optional[Image.Image], Image.Image, float]] = None
+        self.deferred_guards = 0
 
     def _runner_guard(self) -> Any:
         sess = getattr(self.wrapped_backend, "_session", None)
         runner = getattr(sess, "_runner", None)
         guard = getattr(runner, "guard", None)
-        return guard if hasattr(guard, "tau_target_changed") else None
+        return guard if hasattr(guard, "tau_target_changed") and hasattr(guard, "next_ack_id") else None
 
-    def connect(self, goal: Optional[str], mode: str = "gui", screen_info: Optional[Dict[str, Any]] = None, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
-        return self.wrapped_backend.connect(goal, mode=mode, screen_info=screen_info, reasoning_effort=reasoning_effort)
-
-    def step_frame(self, image: Image.Image, timestamp_s: float, *, force_keyframe: bool = False, on_token: Optional[Callable[[str, str], None]] = None) -> BackendTurn:
-        return self.wrapped_backend.step_frame(image, timestamp_s, force_keyframe=force_keyframe, on_token=on_token)
-
-    def verify_action(self, action: ActionStep, action_seq: int, pre_image: Optional[Image.Image], fresh_image: Image.Image, timestamp_s: float, *, user_input_pending: bool = False) -> BackendGuardResult:
-        mode = self.target_guard if self.target_guard in TARGET_GUARD_MODES else "strict"
-        guard = self._runner_guard() if mode != "strict" else None
-        relax = guard is not None and (mode == "off" or not target_pixels_changed(action, pre_image, fresh_image))
-        if not relax:
-            return self.wrapped_backend.verify_action(action, action_seq, pre_image, fresh_image, timestamp_s, user_input_pending=user_input_pending)
+    def flush_guard(self) -> None:
+        """Run a deferred guard (encode the fresh frame, ingest the "dispatched" ack)."""
+        pending, self._pending_guard = self._pending_guard, None
+        if pending is None:
+            return
+        action, seq, pre, fresh, ts = pending
+        guard = self._runner_guard()
+        if guard is None:  # session gone (task ended): nothing left to ack into
+            return
         saved = guard.tau_target_changed
         guard.tau_target_changed = float("inf")
         try:
-            return self.wrapped_backend.verify_action(action, action_seq, pre_image, fresh_image, timestamp_s, user_input_pending=user_input_pending)
+            self.wrapped_backend.verify_action(action, seq, pre, fresh, ts, user_input_pending=False)
         finally:
             guard.tau_target_changed = saved
+
+    def connect(self, goal: Optional[str], mode: str = "gui", screen_info: Optional[Dict[str, Any]] = None, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
+        self._pending_guard = None  # a new session: the old ack has nowhere to go
+        return self.wrapped_backend.connect(goal, mode=mode, screen_info=screen_info, reasoning_effort=reasoning_effort)
+
+    def step_frame(self, image: Image.Image, timestamp_s: float, *, force_keyframe: bool = False, on_token: Optional[Callable[[str, str], None]] = None) -> BackendTurn:
+        self.flush_guard()
+        return self.wrapped_backend.step_frame(image, timestamp_s, force_keyframe=force_keyframe, on_token=on_token)
+
+    def verify_action(self, action: ActionStep, action_seq: int, pre_image: Optional[Image.Image], fresh_image: Image.Image, timestamp_s: float, *, user_input_pending: bool = False) -> BackendGuardResult:
+        self.flush_guard()
+        mode = self.target_guard if self.target_guard in TARGET_GUARD_MODES else "strict"
+        guard = self._runner_guard() if mode != "strict" else None
+        if guard is None or user_input_pending or (mode == "pixel" and target_pixels_changed(action, pre_image, fresh_image)):
+            # strict / no relaxable guard / user input (always rejects) / real pixel change: the
+            # model's own check decides, synchronously
+            return self.wrapped_backend.verify_action(action, action_seq, pre_image, fresh_image, timestamp_s, user_input_pending=user_input_pending)
+        self._pending_guard = (action, action_seq, pre_image, fresh_image, timestamp_s)
+        self.deferred_guards += 1
+        return BackendGuardResult(ack_id=int(guard.next_ack_id), status="dispatched", dispatched=True, max_target_cos_dist=0.0)
 
     def step_zoom(
         self,
@@ -544,25 +570,30 @@ class TaskScopedBackend(MacAgentBackend):
         ack_id: Optional[int] = None,
         on_token: Optional[Callable[[str, str], None]] = None,
     ) -> BackendTurn:
+        self.flush_guard()
         return self.wrapped_backend.step_zoom(bbox, crop_image, timestamp_s, ack_id=ack_id, on_token=on_token)
 
     def send_user_input(self, text: str, timestamp_s: float) -> None:
+        self.flush_guard()
         self.wrapped_backend.send_user_input(text, timestamp_s)
 
     def __getattr__(self, name: str) -> Any:
         # Anything not part of MacAgentBackend's explicit surface (backend-specific helpers added
         # later) goes to the wrapped backend instead of silently hitting a base-class stub.
-        if name == "wrapped_backend":
+        if name in ("wrapped_backend", "_pending_guard"):
             raise AttributeError(name)
         return getattr(self.wrapped_backend, name)
 
     def report_action_result(self, action_seq: int, timestamp_s: float, dispatched: bool, error: Optional[str] = None) -> None:
+        self.flush_guard()
         self.wrapped_backend.report_action_result(action_seq, timestamp_s, dispatched=dispatched, error=error)
 
     def compact(self) -> None:
+        self.flush_guard()
         self.wrapped_backend.compact()
 
     def close(self) -> None:
+        self.flush_guard()
         end_task_session(self.wrapped_backend)
 
 
