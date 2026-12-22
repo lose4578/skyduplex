@@ -541,7 +541,7 @@ class SettingsWindow:
         self.main = c["Flipped"].alloc().initWithFrame_(((0.0, 0.0), (W - SIDEBAR_W, H)))
         main.addSubview_(self.main)
 
-        self.title_label = self._label("", ((MARGIN, 16.0), (W - SIDEBAR_W - 2 * MARGIN, 22.0)), size=17.0, weight="bold")
+        self.title_label = self._label("", ((MARGIN, 16.0), (W - SIDEBAR_W - 2 * MARGIN, 22.0)), size=15.0, weight="semibold")
         self.main.addSubview_(self.title_label)
         sv = AppKit.NSScrollView.alloc().initWithFrame_(((0.0, HEADER_H), (W - SIDEBAR_W, H - HEADER_H - FOOTER_H)))
         sv.setDrawsBackground_(False)
@@ -553,7 +553,7 @@ class SettingsWindow:
         self.footer = c["Flipped"].alloc().initWithFrame_(((0.0, H - FOOTER_H), (W - SIDEBAR_W, FOOTER_H)))
         self.main.addSubview_(self.footer)
         self.window, self.root, self.side_view, self.main_fx = win, root, side, main
-        self.status = self._label("", size=11.5, color="secondaryLabelColor")
+        self.status = self._label("", size=11.0, color="secondaryLabelColor")
         self.refresh_health()
 
     def _layout(self) -> None:
@@ -594,7 +594,7 @@ class SettingsWindow:
             if n:
                 bw = max(18.0, 9.0 + 7.0 * len(str(n)))
                 badge = self._fill(((SIDEBAR_W - 20.0 - 8.0 - bw, 7.0), (bw, 16.0)), style="tint", radius=8.0, tint=self._color("systemRedColor"))
-                num = self._label(str(n), ((0.0, 0.5), (bw, 14.0)), size=10.5, weight="bold", color="whiteColor", align=AppKit.NSTextAlignmentCenter)
+                num = self._label(str(n), ((0.0, 0.5), (bw, 14.0)), size=10.0, weight="bold", color="whiteColor", align=AppKit.NSTextAlignmentCenter)
                 badge.addSubview_(num)
                 row.addSubview_(badge)
             title = self._label(s.title, ((36.0, 6.5), (SIDEBAR_W - 20.0 - 36.0 - 8.0 - bw - 4.0, 17.0)), size=13.0,
@@ -643,7 +643,7 @@ class SettingsWindow:
             summary.setContentTintColor_(self._color("systemGreenColor" if ok else "systemRedColor"))
         summary.setAttributedTitle_(AppKit.NSAttributedString.alloc().initWithString_attributes_(
             " " + tr(summary_text(self._health_items)),
-            {AppKit.NSFontAttributeName: AppKit.NSFont.systemFontOfSize_weight_(12.5, AppKit.NSFontWeightMedium),
+            {AppKit.NSFontAttributeName: AppKit.NSFont.systemFontOfSize_weight_(11.0, AppKit.NSFontWeightMedium),
              AppKit.NSForegroundColorAttributeName: self._color("labelColor" if ok else "systemRedColor")}))
         summary.setToolTip_(tr("Show the environment check") if ok else tr("Go to the first item that needs attention"))
         summary.sizeToFit()
@@ -698,7 +698,7 @@ class SettingsWindow:
         sv.reflectScrolledClipView_(sv.contentView())
 
     def _header(self, doc: Any, y: float, cw: float, title: str) -> float:
-        doc.addSubview_(self._label(title, ((MARGIN + 2.0, y), (cw, 16.0)), size=12.0, weight="semibold", color="secondaryLabelColor"))
+        doc.addSubview_(self._label(title, ((MARGIN + 2.0, y), (cw, 18.0)), size=11.0, weight="semibold", color="secondaryLabelColor"))
         return y + 22.0
 
     def _group(self, doc: Any, y: float, cw: float, title: str, keys: Tuple[str, ...]) -> float:
@@ -851,9 +851,9 @@ class SettingsWindow:
         name, parent = path_parts(val)
         if not val:
             chip.addSubview_(self._label("Not set — choose a file" if f.kind == "path" else "Not set — choose a folder",
-                                         ((30.0, 7.0), (cw - 2 * PAD - 40.0, 16.0)), size=12.0, color="tertiaryLabelColor"))
+                                         ((30.0, 7.0), (cw - 2 * PAD - 40.0, 16.0)), size=13.0, color="tertiaryLabelColor"))
         else:
-            n = self._label("", ((30.0, 7.0), (10.0, 16.0)), size=12.5, weight="medium")
+            n = self._label("", ((30.0, 7.0), (10.0, 16.0)), size=13.0)
             n.setStringValue_(name)
             n.sizeToFit()
             nw = min(float(n.frame().size.width) + 2.0, (cw - 2 * PAD) * 0.6)
@@ -884,13 +884,13 @@ class SettingsWindow:
             r = AppKit.NSButton.radioButtonWithTitle_target_action_(tr(title), self.target, "radio:")
             r.setTag_(idx * 10 + i)
             r.setState_(AppKit.NSControlStateValueOn if value == cur else AppKit.NSControlStateValueOff)
-            r.setFont_(AppKit.NSFont.systemFontOfSize_weight_(13.0, AppKit.NSFontWeightMedium if value == cur else AppKit.NSFontWeightRegular))
+            r.setFont_(AppKit.NSFont.systemFontOfSize_weight_(13.0, AppKit.NSFontWeightRegular))
             r.sizeToFit()
             rw = float(r.frame().size.width)
             r.setFrameOrigin_((PAD, y + 11.0))
             card.addSubview_(r)
             if tag:
-                t = self._label(tag, size=10.5, weight="semibold", color=tag_color)
+                t = self._label(tag, size=11.0, weight="medium", color=tag_color)
                 t.sizeToFit()
                 tw = float(t.frame().size.width) + 12.0
                 capsule = self._fill(((PAD + rw + 8.0, y + 12.0), (tw, 17.0)), style="tint", radius=8.5,
@@ -920,9 +920,9 @@ class SettingsWindow:
             btn = self._button("Fix…", "jump:", tag=[s.id for s in SECTIONS].index(target))
             bw = max(80.0, float(btn.frame().size.width) + 12.0)
         text_w = cw - 2 * PAD - 44.0 - (bw + 12.0 if btn is not None else 0.0)
-        t = self._label("", size=14.0, weight="semibold")
+        t = self._label("", size=13.0, weight="semibold")
         t.setStringValue_(title)
-        d = self._label("", size=11.5, color="secondaryLabelColor", wrap=True)
+        d = self._label("", size=11.0, color="secondaryLabelColor", wrap=True)
         d.setStringValue_(detail)
         dh = self._text_h(d, text_w)
         h = max(64.0, 18.0 + 2.0 + dh + 28.0)
@@ -980,7 +980,7 @@ class SettingsWindow:
             state = it.detail  # file size
         sl = None
         if state:
-            sl = self._label(state, size=12.0, color="secondaryLabelColor", align=2)
+            sl = self._label(state, size=11.0, color="secondaryLabelColor", align=2)
             sl.sizeToFit()
         right_w = (float(ctl.frame().size.width) if ctl is not None else 0.0) + (float(sl.frame().size.width) + 10.0 if sl is not None else 0.0)
         text_x = PAD + 24.0
