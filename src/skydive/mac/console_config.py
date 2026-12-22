@@ -27,7 +27,9 @@ class Field:
     label: str  # English label (translated at render time)
     choices: Tuple[Tuple[Any, str], ...] = ()
     hot: bool = False  # applied to a running console without restart
-    help: str = ""
+    help: str = ""  # placeholder / tooltip
+    section: str = "general"  # settings-window section (see console_settings.SECTIONS)
+    description: str = ""  # one-line explanation under the label in the settings window
 
 
 FIELDS: Tuple[Field, ...] = (
@@ -35,28 +37,39 @@ FIELDS: Tuple[Field, ...] = (
           (("auto", "Auto"), ("split", "Two windows (split)"), ("overlay", "Single screen (overlay)"))),
     Field("lang", "lang", "choice", "auto", "Language", (("auto", "Auto (system)"), ("zh", "中文"), ("en", "English")), hot=True),
     Field("backend", "backend", "choice", "llamacpp", "Backend",
-          (("llamacpp", "llama.cpp in-process (native, matches training; recommended)"), ("gguf", "llama-server — compat mode (input differs from training; not recommended)"), ("local", "PyTorch (local)"))),
-    Field("gguf", "gguf", "path", "", "GGUF model"),
-    Field("mmproj", "mmproj", "path", "", "mmproj"),
-    Field("llama_url", "llama_url", "text", "", "llama-server URL"),
-    Field("model", "model", "dir", "", "PyTorch model dir"),
-    Field("start_mode", "start_mode", "choice", "dry", "Start in", (("dry", "Dry-run"), ("execute", "Execute"))),
-    Field("allow_execute", "allow_execute", "bool", True, "Allow Execute", hot=True),
-    Field("max_ticks", "max_ticks", "int", 0, "Max ticks (0 = no limit)", hot=True),
-    Field("record", "record", "bool", True, "Record each task", hot=True),
-    Field("runs_dir", "runs_dir", "dir", "~/skyduplex-runs/console", "Runs dir", hot=True),
-    Field("console_display", "console_display", "display", None, "Console display"),
-    Field("dock_icon", "dock_icon", "bool", False, "Dock icon", help="Show a Dock icon while running"),
+          (("llamacpp", "llama.cpp in-process (native, matches training; recommended)"), ("gguf", "llama-server — compat mode (input differs from training; not recommended)"), ("local", "PyTorch (local)")),
+          section="model"),
+    Field("gguf", "gguf", "path", "", "GGUF model", section="model", description="Language model weights (.gguf)"),
+    Field("mmproj", "mmproj", "path", "", "mmproj", section="model", description="Vision projector (.gguf)"),
+    Field("llama_url", "llama_url", "text", "", "llama-server URL", section="model",
+          description="Address of a running llama-server; empty = use the GGUF files."),
+    Field("model", "model", "dir", "", "PyTorch model dir", section="model", description="Local folder or Hugging Face repo id"),
+    Field("start_mode", "start_mode", "choice", "dry", "Start in", (("dry", "Dry-run"), ("execute", "Execute")),
+          description="Dry-run shows what the agent would do without clicking or typing."),
+    Field("allow_execute", "allow_execute", "bool", True, "Allow Execute", hot=True,
+          description="Off keeps the console in Dry-run: nothing is sent to your Mac."),
+    Field("max_ticks", "max_ticks", "int", 0, "Max ticks (0 = no limit)", hot=True, section="safety",
+          description="A task stops after this many steps."),
+    Field("record", "record", "bool", True, "Record each task", hot=True, section="recording",
+          description="Saves screenshots and actions of every task for replay."),
+    Field("runs_dir", "runs_dir", "dir", "~/skyduplex-runs/console", "Runs dir", hot=True, section="recording"),
+    Field("console_display", "console_display", "display", None, "Console display",
+          description="Where the console window goes in the two-window layout."),
+    Field("dock_icon", "dock_icon", "bool", False, "Dock icon", help="Show a Dock icon while running", section="shortcuts",
+          description="Show a Dock icon while running"),
     Field("confirm_mode", "confirm_mode", "choice", "countdown", "Sensitive actions",
           (("off", "Off"), ("countdown", "Countdown"), ("each", "Confirm every action")), hot=True,
-          help="Execute only. Countdown: Enter / send / delete-like actions wait a few seconds (Esc or a click cancels; keyword heuristic)."),
-    Field("confirm_seconds", "confirm_seconds", "int", 3, "Countdown seconds", hot=True),
-    Field("hotkey_focus", "hotkey_focus", "text", "alt+space", "Focus input hotkey", hot=True, help="e.g. alt+space, ctrl+alt+k; empty = off"),
-    Field("hotkey_pause", "hotkey_pause", "text", "ctrl+alt+p", "Pause / resume hotkey", hot=True, help="empty = off"),
+          help="Execute only. Countdown: Enter / send / delete-like actions wait a few seconds (Esc or a click cancels; keyword heuristic).",
+          section="safety"),
+    Field("confirm_seconds", "confirm_seconds", "int", 3, "Countdown seconds", hot=True, section="safety"),
+    Field("hotkey_focus", "hotkey_focus", "text", "alt+space", "Focus input hotkey", hot=True, help="e.g. alt+space, ctrl+alt+k; empty = off",
+          section="shortcuts", description="Brings up the input bar from any app. Empty = off."),
+    Field("hotkey_pause", "hotkey_pause", "text", "ctrl+alt+p", "Pause / resume hotkey", hot=True, help="empty = off",
+          section="shortcuts", description="Pauses or resumes the running task. Empty = off."),
     Field("action_speed", "action_speed", "choice", "normal", "Action pace",
-          (("normal", "Normal"), ("slow", "Slow (pause before each action)")), hot=True),
-    Field("notify", "notify", "bool", True, "Notify when a task ends", hot=True),
-    Field("notify_sound", "notify_sound", "bool", True, "Play a sound when a task ends", hot=True),
+          (("normal", "Normal"), ("slow", "Slow (pause before each action)")), hot=True, section="safety"),
+    Field("notify", "notify", "bool", True, "Notify when a task ends", hot=True, section="shortcuts"),
+    Field("notify_sound", "notify_sound", "bool", True, "Play a sound when a task ends", hot=True, section="shortcuts"),
 )
 
 FIELD_BY_KEY: Dict[str, Field] = {f.key: f for f in FIELDS}
