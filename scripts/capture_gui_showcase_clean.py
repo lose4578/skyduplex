@@ -1531,6 +1531,8 @@ def main() -> None:
     )
     parser.add_argument("--model-family", default=None, choices=["qwen3_5", "qwen4"])
     parser.add_argument("--reasoning-effort", default=None, choices=["off", "low", "high", "xhigh"])
+    parser.add_argument("--device-map", default="cuda:0", help="cuda:0 (4B) or auto (multi-GPU Qwen4-35B-A3B)")
+    parser.add_argument("--max-memory-gib", type=int, default=None, help="Per-GPU GiB cap when --device-map=auto")
     parser.add_argument(
         "--force-corner-anchors",
         action=argparse.BooleanOptionalAction,
@@ -1552,7 +1554,12 @@ def main() -> None:
     local_out = args.work_dir / "out"
     local_out.mkdir(parents=True, exist_ok=True)
 
-    model, tokenizer, pt, vit = load_eval_model_and_vit(args.model_path, base_model_path=args.base_model)
+    model, tokenizer, pt, vit = load_eval_model_and_vit(
+        args.model_path,
+        base_model_path=args.base_model,
+        device=args.device_map,
+        max_memory_gib=args.max_memory_gib,
+    )
     use_corners = (
         bool(args.force_corner_anchors)
         if args.force_corner_anchors is not None
