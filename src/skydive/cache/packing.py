@@ -351,6 +351,33 @@ class PackedSequence:
     truncated_tokens: int = 0
 
 
+def _snap_visual_safe_len(input_ids: torch.Tensor, max_len: int) -> int:
+    """Snap `max_len` backward to avoid slicing mid-<|vision_start|>...<|vision_end|> or breaking mod-4 video quads."""
+    L = min(int(input_ids.shape[0]), int(max_len))
+    if L >= int(input_ids.shape[0]) or L <= 0:
+        return max(0, L)
+    prefix_ids = input_ids[:L]
+    vs_pos = torch.nonzero(prefix_ids == VISION_START_ID, as_tuple=False).flatten()
+    ve_pos = torch.nonzero(prefix_ids == VISION_END_ID, as_tuple=False).flatten()
+    if int(vs_pos.numel()) > int(ve_pos.numel()):
+        snap_l = int(vs_pos[int(ve_pos.numel())].item())
+        if snap_l > 0:
+            L = snap_l
+    while L > 0:
+        pref_chk = input_ids[:L]
+        n_vp_chk = int((pref_chk == VIDEO_TOKEN_ID).sum().item())
+        if n_vp_chk % 4 == 0:
+            break
+        vs_chk = torch.nonzero(pref_chk == VISION_START_ID, as_tuple=False).flatten()
+        if int(vs_chk.numel()) == 0:
+            break
+        snap_l = int(vs_chk[-1].item())
+        if snap_l <= 0 or snap_l >= L:
+            break
+        L = snap_l
+    return L
+
+
 def pack_samples(
     samples: Sequence[CachedSample],
     *,
@@ -415,26 +442,7 @@ def pack_samples(
             if L < L_orig:
                 # Snap L backward to avoid slicing mid-<|vision_start|>...<|video_pad|>/<|image_pad|>...<|vision_end|>!
                 # Guarantees balanced vision markers (n_vs == n_ve) and intact 1x4 video quad spans (n_vp % 4 == 0).
-                prefix_ids = sample.input_ids[:L]
-                vs_pos = torch.nonzero(prefix_ids == VISION_START_ID, as_tuple=False).flatten()
-                ve_pos = torch.nonzero(prefix_ids == VISION_END_ID, as_tuple=False).flatten()
-                if int(vs_pos.numel()) > int(ve_pos.numel()):
-                    snap_l = int(vs_pos[int(ve_pos.numel())].item())
-                    if snap_l > 0:
-                        L = snap_l
-                # Verify `<|video_pad|>` count is quad-aligned (mod 4 == 0); if any malformed span remains, snap before its opener.
-                while L > 0:
-                    pref_chk = sample.input_ids[:L]
-                    n_vp_chk = int((pref_chk == VIDEO_TOKEN_ID).sum().item())
-                    if n_vp_chk % 4 == 0:
-                        break
-                    vs_chk = torch.nonzero(pref_chk == VISION_START_ID, as_tuple=False).flatten()
-                    if int(vs_chk.numel()) == 0:
-                        break
-                    snap_l = int(vs_chk[-1].item())
-                    if snap_l <= 0 or snap_l >= L:
-                        break
-                    L = snap_l
+                L = _snap_visual_safe_len(sample.input_ids, L)
                 truncated_samples += 1
                 truncated_tokens += L_orig - L
                 # P0-N2 guard: NEVER silently drop supervised <|say|> (which turns a B2R positive
@@ -1227,6 +1235,113 @@ class PackedCacheDataset(Dataset[PackedSequence]):
     def __len__(self) -> int:
         return len(self.bins)
 
+    def _apply_sample_loss_scales(
+        self,
+        input_ids: torch.Tensor,
+        loss_weights: torch.Tensor,
+        meta: CacheSampleMeta,
+    ) -> torch.Tensor:
+        """Apply sample-level bucket/scenario & per-token wait/say-open scales to non-S3 supervised tokens."""
+        scale, is_scen = self._resolve_loss_scale(meta)
+        need_b2r_tok_scale = meta.bucket == "bucket2_onestreamer" and (
+            self.b2r_wait_weight_scale != 1.0 or self.b2r_say_open_weight_scale != 1.0
+        )
+        need_gui_tok_scale = meta.bucket != "bucket2_onestreamer" and (
+            self.gui_wait_weight_scale != 1.0 or self.gui_say_open_weight_scale != 1.0
+        )
+        if not (scale != 1.0 or need_b2r_tok_scale or need_gui_tok_scale):
+            return loss_weights
+        lw = loss_weights.clone()
+        # Build explicit S3 fork mask from metadata (NEVER rely on a fragile `lw > 0.5` heuristic!)
+        s3_mask = torch.zeros(lw.shape[0], dtype=torch.bool)
+        for fi in meta.s3_fork_token_indices:
+            if 0 <= int(fi) < lw.shape[0]:
+                s3_mask[int(fi)] = True
+        non_s3_sup = (lw > 0.0) & (~s3_mask)
+
+        # 1. Apply sample-level scenario or bucket scale to supervised non-S3 tokens
+        if scale != 1.0 and (is_scen or not meta.is_s3_fork):
+            lw = torch.where(non_s3_sup, lw * float(scale), lw)
+
+        # 2. Apply per-token wait / say-open scales strictly to supervised non-S3 tokens
+        if need_b2r_tok_scale:
+            if self.b2r_wait_weight_scale != 1.0 and self.wait_token_id is not None:
+                w_mask = (input_ids == self.wait_token_id) & non_s3_sup
+                lw = torch.where(w_mask, lw * self.b2r_wait_weight_scale, lw)
+            if self.b2r_say_open_weight_scale != 1.0 and self.say_start_token_id is not None:
+                s_mask = (input_ids == self.say_start_token_id) & non_s3_sup
+                lw = torch.where(s_mask, lw * self.b2r_say_open_weight_scale, lw)
+        if need_gui_tok_scale:
+            if self.gui_wait_weight_scale != 1.0 and self.wait_token_id is not None:
+                gw_mask = (input_ids == self.wait_token_id) & non_s3_sup
+                lw = torch.where(gw_mask, lw * self.gui_wait_weight_scale, lw)
+            if self.gui_say_open_weight_scale != 1.0 and self.say_start_token_id is not None:
+                gs_mask = (input_ids == self.say_start_token_id) & non_s3_sup
+                lw = torch.where(gs_mask, lw * self.gui_say_open_weight_scale, lw)
+        return lw.to(torch.float32)
+
+    def compute_post_transform_weight_stats(
+        self,
+        *,
+        rank: int = 0,
+        world_size: int = 1,
+    ) -> tuple[float, int, dict[str, float], dict[str, int]]:
+        """Compute exact post-transform CE weight totals & per-bucket splits over this rank's shard.
+
+        When `think_drop is None` and the reader exposes `get_ids_and_weights()`, reads ONLY 1D
+        `input_ids` + `loss_weights` (~0.5% of shard size; ZERO `visual_embeds` I/O!) and
+        attributes every sample in mixed packed bins to its own bucket.
+        """
+        w_sum_total = 0.0
+        n_valid_total = 0
+        by_bucket_w: dict[str, float] = {}
+        by_bucket_n: dict[str, int] = {}
+        fast_lightweight = self.think_drop is None and hasattr(self.reader, "get_ids_and_weights")
+        r = max(0, int(rank))
+        ws = max(1, int(world_size))
+
+        for bin_idx in range(r, len(self.bins), ws):
+            b = self.bins[bin_idx]
+            if fast_lightweight:
+                used_len = 0
+                for local_idx, planned_len in zip(b.sample_indices, b.lengths):
+                    sample_idx = (
+                        self._selected_indices[local_idx]
+                        if self._selected_indices is not None
+                        else local_idx
+                    )
+                    ids, lw_raw, meta = self.reader.get_ids_and_weights(sample_idx)
+                    lw = self._apply_sample_loss_scales(ids, lw_raw, meta)
+                    L = int(ids.shape[0])
+                    budget = min(int(planned_len), self.max_seq_len - used_len)
+                    if L > budget:
+                        L = _snap_visual_safe_len(ids, budget)
+                    used_len += L
+                    lw_slice = lw[:L]
+                    pos_m = lw_slice > 0.0
+                    n_v = int(pos_m.sum().item())
+                    w_s = float(lw_slice[pos_m].sum().item()) if n_v > 0 else 0.0
+                    w_sum_total += w_s
+                    n_valid_total += n_v
+                    b_lbl = str(meta.bucket)
+                    by_bucket_w[b_lbl] = by_bucket_w.get(b_lbl, 0.0) + w_s
+                    by_bucket_n[b_lbl] = by_bucket_n.get(b_lbl, 0) + n_v
+            else:
+                item = self[bin_idx]
+                cu = item.cu_seqlens.tolist()
+                for s_i, b_lbl in enumerate(item.buckets):
+                    st = int(cu[s_i])
+                    en = int(cu[s_i + 1])
+                    lw_slice = item.loss_weights[st:en]
+                    pos_m = lw_slice > 0.0
+                    n_v = int(pos_m.sum().item())
+                    w_s = float(lw_slice[pos_m].sum().item()) if n_v > 0 else 0.0
+                    w_sum_total += w_s
+                    n_valid_total += n_v
+                    by_bucket_w[b_lbl] = by_bucket_w.get(b_lbl, 0.0) + w_s
+                    by_bucket_n[b_lbl] = by_bucket_n.get(b_lbl, 0) + n_v
+        return w_sum_total, n_valid_total, by_bucket_w, by_bucket_n
+
     def __getitem__(self, bin_idx: int) -> PackedSequence:
         b = self.bins[bin_idx]
         samples: list[CachedSample] = []
@@ -1240,47 +1355,16 @@ class PackedCacheDataset(Dataset[PackedSequence]):
             if self.think_drop is not None:
                 sample_seed = self.seed + self.epoch * 1000003 + sample_idx * 31 + pos_in_bin
                 sample = self.think_drop(sample, sample_seed=sample_seed)
-            scale, is_scen = self._resolve_loss_scale(sample.meta)
-            need_b2r_tok_scale = sample.meta.bucket == "bucket2_onestreamer" and (
-                self.b2r_wait_weight_scale != 1.0 or self.b2r_say_open_weight_scale != 1.0
+            new_lw = self._apply_sample_loss_scales(
+                sample.input_ids, sample.loss_weights, sample.meta
             )
-            need_gui_tok_scale = sample.meta.bucket != "bucket2_onestreamer" and (
-                self.gui_wait_weight_scale != 1.0 or self.gui_say_open_weight_scale != 1.0
-            )
-            if scale != 1.0 or need_b2r_tok_scale or need_gui_tok_scale:
-                lw = sample.loss_weights.clone()
-                # Build explicit S3 fork mask from metadata (NEVER rely on a fragile `lw > 0.5` heuristic!)
-                s3_mask = torch.zeros(lw.shape[0], dtype=torch.bool)
-                for fi in sample.meta.s3_fork_token_indices:
-                    if 0 <= int(fi) < lw.shape[0]:
-                        s3_mask[int(fi)] = True
-                non_s3_sup = (lw > 0.0) & (~s3_mask)
-
-                # 1. Apply sample-level scenario or bucket scale to supervised non-S3 tokens
-                if scale != 1.0 and (is_scen or not sample.meta.is_s3_fork):
-                    lw = torch.where(non_s3_sup, lw * float(scale), lw)
-
-                # 2. Apply per-token wait / say-open scales strictly to supervised non-S3 tokens
-                if need_b2r_tok_scale:
-                    if self.b2r_wait_weight_scale != 1.0 and self.wait_token_id is not None:
-                        w_mask = (sample.input_ids == self.wait_token_id) & non_s3_sup
-                        lw = torch.where(w_mask, lw * self.b2r_wait_weight_scale, lw)
-                    if self.b2r_say_open_weight_scale != 1.0 and self.say_start_token_id is not None:
-                        s_mask = (sample.input_ids == self.say_start_token_id) & non_s3_sup
-                        lw = torch.where(s_mask, lw * self.b2r_say_open_weight_scale, lw)
-                if need_gui_tok_scale:
-                    if self.gui_wait_weight_scale != 1.0 and self.wait_token_id is not None:
-                        gw_mask = (sample.input_ids == self.wait_token_id) & non_s3_sup
-                        lw = torch.where(gw_mask, lw * self.gui_wait_weight_scale, lw)
-                    if self.gui_say_open_weight_scale != 1.0 and self.say_start_token_id is not None:
-                        gs_mask = (sample.input_ids == self.say_start_token_id) & non_s3_sup
-                        lw = torch.where(gs_mask, lw * self.gui_say_open_weight_scale, lw)
+            if new_lw is not sample.loss_weights:
                 sample = CachedSample(
                     visual_embeds=sample.visual_embeds,
                     quad_coords=sample.quad_coords,
                     input_ids=sample.input_ids,
                     position_ids=sample.position_ids,
-                    loss_weights=lw.to(torch.float32),
+                    loss_weights=new_lw,
                     ple_input_ids=sample.ple_input_ids,
                     meta=sample.meta,
                 )

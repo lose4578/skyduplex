@@ -225,13 +225,32 @@ def _extract_call_xy(call: ast.Call, val: Mapping[str, Any]) -> tuple[float, flo
     return None
 
 
-def _parse_step_action(val: Mapping[str, Any]) -> dict[str, Any]:
-    """Extract normalized ``[0, 1]`` action IR via ``ast`` (`P1-10`).
+def _extract_scroll_delta(call: ast.Call) -> float | None:
+    kw = {k.arg: _ast_const(k.value) for k in call.keywords if k.arg}
+    for kname in ("clicks", "amount", "delta", "dy", "dx"):
+        if isinstance(kw.get(kname), (int, float)):
+            return float(kw[kname])
+    if call.args:
+        dv = _ast_const(call.args[0])
+        if isinstance(dv, (int, float)):
+            return float(dv)
+    return None
 
-    Properly distinguishes ``click`` vs ``double_click`` vs ``triple_click`` vs
-    ``right_click``, preserves drag endpoints, extracts full string literals for
-    ``type``, maps ``hotkey``/``press`` to canonical key names (no raw
-    ``pyautogui.*`` strings!), and strips retrospective long CoT completely.
+
+def _parse_step_action(val: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract normalized ``[0, 1]`` action IR via ``ast`` (`P1-10` / `P1-29` / `P1-30`).
+
+    Strictly preserves single-intent actions and rejects unrepresentable multi-op sequences
+    (returning ``action_type="other"`` with ``params["unrepresentable_reason"]``):
+      - Single atomic mouse/key/type/scroll actions (`click`, `double_click`, `triple_click`,
+        `right_click`, `middle_click`, `move`, `type`, `key`, `scroll`).
+      - Compound `moveTo+ + dragTo` (or 4-arg `drag`) -> `drag` with BOTH `norm_x/y` AND
+        `norm_end_x/y` (degenerate drags missing start or end are rejected as `"other"`!).
+      - Compound `moveTo+ + (hscroll|scroll)+` -> `scroll` with `norm_x/y` + `delta` / `dx`.
+      - Compound `write(msg) + press('enter')` (single Enter) -> `type` with `press_enter=True`.
+      - Multi-op keyboard sequences (`press('backspace') + write(...)`, `write + press + write`,
+        `press + press`, etc.) -> rejected as `"other"` (never corrupted into `type: "backspace"`
+        or hybrid `{"action": "key", "text": ...}`!).
     """
     raw_action = val.get("code") or val.get("action") or val.get("pyautogui") or ""
     act_str = str(raw_action).strip()
@@ -249,23 +268,6 @@ def _parse_step_action(val: Mapping[str, Any]) -> dict[str, Any]:
         pt = _norm_coord_pair(float(coord[0]), float(coord[1]), val)
         if pt is not None:
             norm_x, norm_y = pt
-
-    # AST parse pyautogui statements (supports `;`-separated multi-call lines).
-    calls: list[tuple[str, ast.Call]] = []
-    if act_str:
-        try:
-            tree = ast.parse(act_str, mode="exec")
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call):
-                    if isinstance(node.func, ast.Attribute):
-                        fn = node.func.attr.lower()
-                    elif isinstance(node.func, ast.Name):
-                        fn = node.func.id.lower()
-                    else:
-                        continue
-                    calls.append((fn, node))
-        except SyntaxError:
-            calls = []
 
     _ACT_MAP = {
         "tripleclick": "triple_click",
@@ -289,103 +291,196 @@ def _parse_step_action(val: Mapping[str, Any]) -> dict[str, Any]:
         "press": "key",
         "keydown": "key",
         "scroll": "scroll",
-        "hscroll": "scroll",
+        "hscroll": "hscroll",
         "vscroll": "scroll",
     }
 
-    # Check ordered multi-call drag patterns like moveTo(x1,y1); dragTo(x2,y2)
-    ordered_calls: list[tuple[str, ast.Call]] = []
+    # Parse ordered calls strictly from top-level statements in source order.
+    ordered_calls: list[tuple[str, str, ast.Call]] = []
     if act_str:
         try:
             tree = ast.parse(act_str, mode="exec")
             for stmt in tree.body:
                 for node in ast.walk(stmt):
                     if isinstance(node, ast.Call):
-                        fn = node.func.attr.lower() if isinstance(node.func, ast.Attribute) else (node.func.id.lower() if isinstance(node.func, ast.Name) else "")
+                        fn = (
+                            node.func.attr.lower()
+                            if isinstance(node.func, ast.Attribute)
+                            else (node.func.id.lower() if isinstance(node.func, ast.Name) else "")
+                        )
                         if fn in _ACT_MAP:
-                            ordered_calls.append((fn, node))
+                            ordered_calls.append((fn, _ACT_MAP[fn], node))
         except SyntaxError:
             ordered_calls = []
 
     if ordered_calls:
-        move_pt: tuple[float, float] | None = None
-        for fn, call in ordered_calls:
-            mapped = _ACT_MAP[fn]
-            if mapped == "move":
-                pt = _extract_call_xy(call, val)
+        mapped_seq = [m for _, m, _ in ordered_calls]
+        click_types = {"click", "double_click", "triple_click", "right_click", "middle_click"}
+
+        # Case 1: Drag (`[move*, drag]` or single 4-arg / start+end kwarg drag)
+        if mapped_seq[-1] == "drag" and all(m == "move" for m in mapped_seq[:-1]):
+            move_pt: tuple[float, float] | None = None
+            for _, _, c in ordered_calls[:-1]:
+                pt = _extract_call_xy(c, val)
                 if pt is not None:
                     move_pt = pt
-                if action_type == "other":
-                    action_type = "move"
-                    if pt is not None and norm_x is None:
-                        norm_x, norm_y = pt
-            elif mapped == "drag":
+            _, _, drag_call = ordered_calls[-1]
+            kw = {k.arg: _ast_const(k.value) for k in drag_call.keywords if k.arg}
+            p1: tuple[float, float] | None = None
+            p2: tuple[float, float] | None = None
+            if len(drag_call.args) >= 4:
+                p1 = _norm_coord_pair(_ast_const(drag_call.args[0]), _ast_const(drag_call.args[1]), val)
+                p2 = _norm_coord_pair(_ast_const(drag_call.args[2]), _ast_const(drag_call.args[3]), val)
+            elif "start_x" in kw and "end_x" in kw:
+                p1 = _norm_coord_pair(kw.get("start_x"), kw.get("start_y"), val)
+                p2 = _norm_coord_pair(kw.get("end_x"), kw.get("end_y"), val)
+            else:
+                end_pt = _extract_call_xy(drag_call, val)
+                if move_pt is not None and end_pt is not None:
+                    p1, p2 = move_pt, end_pt
+                elif norm_x is not None and norm_y is not None and end_pt is not None:
+                    p1, p2 = (norm_x, norm_y), end_pt
+            if p1 is not None and p2 is not None:
                 action_type = "drag"
-                kw = {k.arg: _ast_const(k.value) for k in call.keywords if k.arg}
-                # 4-arg drag(x1, y1, x2, y2) or moveTo + dragTo
-                if len(call.args) >= 4:
-                    p1 = _norm_coord_pair(_ast_const(call.args[0]), _ast_const(call.args[1]), val)
-                    p2 = _norm_coord_pair(_ast_const(call.args[2]), _ast_const(call.args[3]), val)
-                    if p1 is not None:
-                        norm_x, norm_y = p1
-                    if p2 is not None:
-                        norm_end_x, norm_end_y = p2
-                elif "start_x" in kw and "end_x" in kw:
-                    p1 = _norm_coord_pair(kw.get("start_x"), kw.get("start_y"), val)
-                    p2 = _norm_coord_pair(kw.get("end_x"), kw.get("end_y"), val)
-                    if p1 is not None:
-                        norm_x, norm_y = p1
-                    if p2 is not None:
-                        norm_end_x, norm_end_y = p2
-                else:
-                    end_pt = _extract_call_xy(call, val)
-                    if move_pt is not None and end_pt is not None:
-                        norm_x, norm_y = move_pt
-                        norm_end_x, norm_end_y = end_pt
-                    elif end_pt is not None and norm_x is None:
-                        norm_x, norm_y = end_pt
-            elif mapped in {"click", "double_click", "triple_click", "right_click", "middle_click"}:
-                kw = {k.arg: _ast_const(k.value) for k in call.keywords if k.arg}
-                if mapped == "click":
-                    btn = str(kw.get("button") or "").strip().lower()
-                    n_clicks = kw.get("clicks")
-                    if btn == "right":
-                        mapped = "right_click"
-                    elif btn == "middle":
-                        mapped = "middle_click"
-                    elif n_clicks == 3:
-                        mapped = "triple_click"
-                    elif n_clicks == 2:
-                        mapped = "double_click"
-                action_type = mapped
-                pt = _extract_call_xy(call, val)
-                if pt is not None and norm_x is None:
-                    norm_x, norm_y = pt
-            elif mapped == "type":
-                action_type = "type"
-                kw = {k.arg: _ast_const(k.value) for k in call.keywords if k.arg}
-                txt_val = _ast_const(call.args[0]) if call.args else kw.get("message") or kw.get("text")
-                if isinstance(txt_val, str):
-                    params["text"] = txt_val
-            elif mapped == "key":
-                action_type = "key"
-                key_tokens: list[str] = []
-                for a in call.args:
-                    cv = _ast_const(a)
-                    if isinstance(cv, str):
-                        key_tokens.append(_canon_key_token(cv))
-                    elif isinstance(cv, list):
-                        key_tokens.extend(_canon_key_token(str(x)) for x in cv if x is not None)
-                if key_tokens:
-                    params["key"] = "+".join(key_tokens)
-            elif mapped == "scroll":
-                action_type = "scroll"
-                if call.args:
-                    dv = _ast_const(call.args[0])
-                    if isinstance(dv, (int, float)):
-                        params["delta"] = float(dv)
+                norm_x, norm_y = p1
+                norm_end_x, norm_end_y = p2
+            else:
+                action_type = "other"
+                params["unrepresentable_reason"] = "drag_missing_end_coordinate"
 
-    # Also support structured dict `key` / `text` / `delta` fallbacks
+        # Case 2: Scroll (`[move*, (scroll|hscroll)+]`)
+        elif any(m in ("scroll", "hscroll") for m in mapped_seq) and all(
+            m in ("move", "scroll", "hscroll") for m in mapped_seq
+        ):
+            move_pt = None
+            dy_sum = 0.0
+            dx_sum = 0.0
+            has_dy = False
+            has_dx = False
+            for _, m, c in ordered_calls:
+                if m == "move":
+                    pt = _extract_call_xy(c, val)
+                    if pt is not None:
+                        move_pt = pt
+                elif m == "scroll":
+                    pt = _extract_call_xy(c, val) if ("x" in {k.arg for k in c.keywords}) else None
+                    if pt is not None:
+                        move_pt = pt
+                    dv = _extract_scroll_delta(c)
+                    if dv is not None:
+                        dy_sum += dv
+                        has_dy = True
+                elif m == "hscroll":
+                    dv = _extract_scroll_delta(c)
+                    if dv is not None:
+                        dx_sum += dv
+                        has_dx = True
+            if has_dy or has_dx:
+                action_type = "scroll"
+                if move_pt is not None:
+                    norm_x, norm_y = move_pt
+                if has_dy:
+                    params["delta"] = float(dy_sum)
+                if has_dx:
+                    params["dx"] = float(dx_sum)
+            else:
+                action_type = "other"
+                params["unrepresentable_reason"] = "scroll_missing_delta"
+
+        # Case 3: Single mouse click or move
+        elif len(ordered_calls) == 1 and mapped_seq[0] in (click_types | {"move"}):
+            _, mapped, call = ordered_calls[0]
+            kw = {k.arg: _ast_const(k.value) for k in call.keywords if k.arg}
+            if mapped == "click":
+                btn = str(kw.get("button") or "").strip().lower()
+                n_clicks = kw.get("clicks")
+                if btn == "right":
+                    mapped = "right_click"
+                elif btn == "middle":
+                    mapped = "middle_click"
+                elif n_clicks == 3:
+                    mapped = "triple_click"
+                elif n_clicks == 2:
+                    mapped = "double_click"
+            action_type = mapped
+            pt = _extract_call_xy(call, val)
+            if pt is not None:
+                norm_x, norm_y = pt
+
+        # Case 4: Single `write` / `typewrite`
+        elif len(ordered_calls) == 1 and mapped_seq[0] == "type":
+            _, _, call = ordered_calls[0]
+            kw = {k.arg: _ast_const(k.value) for k in call.keywords if k.arg}
+            txt_val = _ast_const(call.args[0]) if call.args else kw.get("message")
+            if txt_val is None:
+                txt_val = kw.get("text")
+            if isinstance(txt_val, str):
+                action_type = "type"
+                params["text"] = txt_val
+            else:
+                action_type = "other"
+                params["unrepresentable_reason"] = "type_missing_text"
+
+        # Case 5: Single-intent `write(msg) + press('enter')` (`presses == 1`)
+        elif mapped_seq == ["type", "key"]:
+            _, _, write_call = ordered_calls[0]
+            fn_k, _, key_call = ordered_calls[1]
+            w_kw = {k.arg: _ast_const(k.value) for k in write_call.keywords if k.arg}
+            txt_val = _ast_const(write_call.args[0]) if write_call.args else w_kw.get("message")
+            if txt_val is None:
+                txt_val = w_kw.get("text")
+            k_kw = {k.arg: _ast_const(k.value) for k in key_call.keywords if k.arg}
+            presses = k_kw.get("presses", 1)
+            k_tokens: list[str] = []
+            for a in key_call.args:
+                cv = _ast_const(a)
+                if isinstance(cv, str):
+                    k_tokens.append(_canon_key_token(cv))
+                elif isinstance(cv, list):
+                    k_tokens.extend(_canon_key_token(str(x)) for x in cv if x is not None)
+            if isinstance(txt_val, str) and fn_k == "press" and k_tokens == ["enter"] and presses == 1:
+                action_type = "type"
+                params["text"] = txt_val
+                params["press_enter"] = True
+            else:
+                action_type = "other"
+                params["unrepresentable_reason"] = "multi_op_sequence"
+                params["call_signature"] = "+".join(fn for fn, _, _ in ordered_calls)
+
+        # Case 6: Single `press` / `hotkey` / `keydown`
+        elif len(ordered_calls) == 1 and mapped_seq[0] == "key":
+            _, _, call = ordered_calls[0]
+            kw = {k.arg: _ast_const(k.value) for k in call.keywords if k.arg}
+            key_tokens: list[str] = []
+            for a in call.args:
+                cv = _ast_const(a)
+                if isinstance(cv, str):
+                    key_tokens.append(_canon_key_token(cv))
+                elif isinstance(cv, list):
+                    key_tokens.extend(_canon_key_token(str(x)) for x in cv if x is not None)
+            if not key_tokens and isinstance(kw.get("keys"), (str, list)):
+                kv = kw["keys"]
+                if isinstance(kv, str):
+                    key_tokens.append(_canon_key_token(kv))
+                else:
+                    key_tokens.extend(_canon_key_token(str(x)) for x in kv if x is not None)
+            if key_tokens:
+                action_type = "key"
+                params["key"] = "+".join(key_tokens)
+                presses = kw.get("presses")
+                if isinstance(presses, int) and presses > 1:
+                    params["presses"] = presses
+            else:
+                action_type = "other"
+                params["unrepresentable_reason"] = "key_missing_token"
+
+        # Case 7: Any other multi-op call sequence (e.g. press('backspace')+write, write+press+write, press+press)
+        else:
+            action_type = "other"
+            params["unrepresentable_reason"] = "multi_op_sequence"
+            params["call_signature"] = "+".join(fn for fn, _, _ in ordered_calls)
+
+    # Also support structured dict `key` fallback when `code` was not present
     if action_type == "key" and "key" not in params:
         if isinstance(val.get("key"), str):
             params["key"] = _canon_key_token(val["key"])
@@ -418,15 +513,15 @@ def format_tool_call_response(
 ) -> str:
     """Render Coordinate-Agnostic IR as a **non-streaming single-turn tool call**.
 
-    Explicitly forbids streaming tags, timestamps, raw ``pyautogui.*``, and
-    retrospective CoT.
+    Explicitly forbids streaming tags, timestamps, raw ``pyautogui.*``,
+    degenerate ``drag`` missing ``end_coordinate``, and retrospective CoT.
     """
     atype = str(action_ir.get("action_type", "other"))
+    params = action_ir.get("params") or {}
     nx = action_ir.get("norm_x")
     ny = action_ir.get("norm_y")
-    ex = action_ir.get("norm_end_x")
-    ey = action_ir.get("norm_end_y")
-    params = action_ir.get("params") or {}
+    ex = action_ir.get("norm_end_x") if action_ir.get("norm_end_x") is not None else params.get("end_x")
+    ey = action_ir.get("norm_end_y") if action_ir.get("norm_end_y") is not None else params.get("end_y")
 
     def _fmt_pt(px: float, py: float) -> tuple[Any, Any]:
         if coord_format == "0-1000":
@@ -439,25 +534,43 @@ def format_tool_call_response(
             return round(_clamp01(px), 4), round(_clamp01(py), 4)
         raise ValueError(f"Unsupported coord_format: {coord_format!r}")
 
-    if nx is not None and ny is not None:
+    if atype == "drag":
+        if nx is None or ny is None or ex is None or ey is None:
+            raise ValueError(
+                f"Degenerate drag action missing start/end coordinates: norm=({nx},{ny}), end=({ex},{ey})"
+            )
         cx, cy = _fmt_pt(float(nx), float(ny))
-        payload: dict[str, Any] = {"action": atype, "coordinate": [cx, cy]}
-        if atype == "drag" and ex is not None and ey is not None:
-            ecx, ecy = _fmt_pt(float(ex), float(ey))
-            payload["end_coordinate"] = [ecx, ecy]
+        ecx, ecy = _fmt_pt(float(ex), float(ey))
+        payload: dict[str, Any] = {
+            "action": "drag",
+            "coordinate": [cx, cy],
+            "end_coordinate": [ecx, ecy],
+        }
+    elif nx is not None and ny is not None:
+        cx, cy = _fmt_pt(float(nx), float(ny))
+        payload = {"action": atype, "coordinate": [cx, cy]}
     else:
         payload = {"action": atype}
-    if "text" in params:
-        payload["text"] = params["text"]
-    if "delta" in params:
-        payload["delta"] = params["delta"]
-    if "key" in params and atype == "key":
-        payload["key"] = params["key"]
-    elif "raw" in params and atype == "key":
-        # Parse legacy raw string on the fly instead of leaking `pyautogui.*`
-        reparsed = _parse_step_action({"code": str(params["raw"])})
-        if reparsed["params"].get("key"):
-            payload["key"] = reparsed["params"]["key"]
+
+    if atype == "type":
+        if "text" in params:
+            payload["text"] = params["text"]
+        if params.get("press_enter"):
+            payload["press_enter"] = True
+    elif atype == "scroll":
+        if "delta" in params:
+            payload["delta"] = params["delta"]
+        if "dx" in params:
+            payload["dx"] = params["dx"]
+    elif atype == "key":
+        if "key" in params:
+            payload["key"] = params["key"]
+        elif "raw" in params:
+            reparsed = _parse_step_action({"code": str(params["raw"])})
+            if reparsed["params"].get("key"):
+                payload["key"] = reparsed["params"]["key"]
+        if isinstance(params.get("presses"), int) and int(params["presses"]) > 1:
+            payload["presses"] = int(params["presses"])
     return f"<tool_call>{json.dumps(payload, ensure_ascii=False)}</tool_call>"
 
 
@@ -549,6 +662,14 @@ def _build_single_turn_sample(
             "action_type": action_ir["action_type"],
             "norm_x": action_ir["norm_x"],
             "norm_y": action_ir["norm_y"],
+            **(
+                {
+                    "norm_end_x": action_ir["norm_end_x"],
+                    "norm_end_y": action_ir["norm_end_y"],
+                }
+                if action_ir.get("norm_end_x") is not None and action_ir.get("norm_end_y") is not None
+                else {}
+            ),
             "width": width,
             "height": height,
             "params": action_ir["params"],
@@ -679,6 +800,9 @@ def clean_agentnet_ubuntu(
                         pass
 
             action_ir = _parse_step_action(val)
+            if action_ir["action_type"] == "other":
+                stats["dropped_unrepresentable_action"] += 1
+                continue
             # Strip original retrospective CoT; only emit non-streaming single-turn tool call.
             step_rec = _build_single_turn_sample(
                 sample_id=f"{task_id}_step{s_idx:03d}",

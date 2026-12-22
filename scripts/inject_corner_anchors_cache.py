@@ -247,6 +247,18 @@ def inject_corners_into_sample(
     new_extra = dict(rec.meta.extra)
     new_extra["force_corner_anchors"] = True
     new_extra["corners_added"] = stats["corners_added"]
+    if isinstance(new_extra.get("decision_targets"), list):
+        remapped_dts: List[Dict[str, Any]] = []
+        for dt in new_extra["decision_targets"]:
+            if isinstance(dt, dict):
+                dt_copy = dict(dt)
+                old_p = dt_copy.get("prefix_end_idx")
+                if isinstance(old_p, int) and 0 <= old_p <= seq_len:
+                    dt_copy["prefix_end_idx"] = int(old_to_new[old_p])
+                remapped_dts.append(dt_copy)
+            else:
+                remapped_dts.append(dt)
+        new_extra["decision_targets"] = remapped_dts
 
     new_meta = CacheSampleMeta(
         sample_id=rec.meta.sample_id,

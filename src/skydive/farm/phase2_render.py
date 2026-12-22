@@ -502,45 +502,45 @@ def render_script_phase2(
                             if modal.count() > 0 and modal.is_visible():
                                 btn_m = page.locator('[data-testid="s3-modal-primary"]')
                                 m_box = btn_m.bounding_box(timeout=1500) if btn_m.count() > 0 else None
-                                m_pt_norm = (
-                                    [
+                                if m_box is None or m_box.get("width", 0.0) <= 0.0 or m_box.get("height", 0.0) <= 0.0:
+                                    # Never fabricate hardcoded [0.5, 0.55] coordinates if modal button bbox is missing
+                                    hit_miss_early = True
+                                else:
+                                    m_pt_norm = [
                                         round((m_box["x"] + m_box["width"] / 2.0) / active_script.width, 5),
                                         round((m_box["y"] + m_box["height"] / 2.0) / active_script.height, 5),
                                     ]
-                                    if m_box
-                                    else [0.5, 0.55]
-                                )
-                                t_m_close = round((time.monotonic() - t0_mono) * 1000.0, 2)
-                                _capture_for_ms(FRESH_FRAME_AVG_WAIT_MS)
-                                _capture_one_frame()
-                                t_m_fresh = round((time.monotonic() - t0_mono) * 1000.0, 2)
-                                btn_m.click(timeout=2000)
-                                seq += 1
-                                receipts.append(
-                                    GuardReceipt(
-                                        seq=seq,
-                                        step_idx=step.step_idx,
-                                        t_close_ms=t_m_close,
-                                        t_fresh_frame_ms=t_m_fresh,
-                                        status="dispatched",
-                                        patch_diff=0.0,
+                                    t_m_close = round((time.monotonic() - t0_mono) * 1000.0, 2)
+                                    _capture_for_ms(FRESH_FRAME_AVG_WAIT_MS)
+                                    _capture_one_frame()
+                                    t_m_fresh = round((time.monotonic() - t0_mono) * 1000.0, 2)
+                                    btn_m.click(timeout=2000)
+                                    seq += 1
+                                    receipts.append(
+                                        GuardReceipt(
+                                            seq=seq,
+                                            step_idx=step.step_idx,
+                                            t_close_ms=t_m_close,
+                                            t_fresh_frame_ms=t_m_fresh,
+                                            status="dispatched",
+                                            patch_diff=0.0,
+                                        )
                                     )
-                                )
-                                s3_modal_dismiss_events.append(
-                                    {
-                                        "step_idx": step.step_idx,
-                                        "receipt_seq": seq,
-                                        "t_close_ms": t_m_close,
-                                        "t_fresh_frame_ms": t_m_fresh,
-                                        "action_type": "click",
-                                        "selector": '[data-testid="s3-modal-primary"]',
-                                        "point_norm": m_pt_norm,
-                                        "modal_template_id": plan.s3_modal_template.template_id if plan.s3_modal_template else None,
-                                        "pivot_word": plan.s3_pivot_word,
-                                        "supervised": True,
-                                    }
-                                )
-                                _capture_for_ms(90.0)
+                                    s3_modal_dismiss_events.append(
+                                        {
+                                            "step_idx": step.step_idx,
+                                            "receipt_seq": seq,
+                                            "t_close_ms": t_m_close,
+                                            "t_fresh_frame_ms": t_m_fresh,
+                                            "action_type": "click",
+                                            "selector": '[data-testid="s3-modal-primary"]',
+                                            "point_norm": m_pt_norm,
+                                            "modal_template_id": plan.s3_modal_template.template_id if plan.s3_modal_template else None,
+                                            "pivot_word": plan.s3_pivot_word,
+                                            "supervised": True,
+                                        }
+                                    )
+                                    _capture_for_ms(90.0)
                         except Exception:
                             hit_miss_early = True
 

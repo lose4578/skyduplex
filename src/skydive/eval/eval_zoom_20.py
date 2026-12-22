@@ -547,11 +547,12 @@ def evaluate_zoom_20(
                                     timestamp_sec=ts_now,
                                 )
                             else:
+                                ack_id_rej = runner.guard.allocate_ack_id()
                                 rej_dec = GuardDecision(
-                                    ack_id=len(runner.guard.ledger) + 1,
+                                    ack_id=ack_id_rej,
                                     status=AckStatus.REJECTED_TARGET_CHANGED,
                                     max_target_cos_dist=1.0,
-                                    ack_text=f"[ack #{len(runner.guard.ledger) + 1}: rejected: zoom_unavailable]",
+                                    ack_text=f"[ack #{ack_id_rej}: rejected: zoom_unavailable]",
                                 )
                                 runner.ingest_action_ack(ts_now, rej_dec)
                             continue
@@ -573,17 +574,30 @@ def evaluate_zoom_20(
                             if runner.gate.belief_ref is not None
                             else None
                         )
-                        _execute_playwright_action(page, step_global, native_width, native_height)
-                        page.wait_for_timeout(90)
-                        native_img = Image.open(io.BytesIO(page.screenshot(type="png"))).convert("RGB")
-                        emb_post = runner.vit.encode_frame(native_img, target_size=global_target_size)
-                        ts_now = time.monotonic() - t0
+                        from skydive.mac.console import target_pixels_changed
+
+                        pre_img = native_img
+                        page.wait_for_timeout(17)
+                        fresh_img = Image.open(io.BytesIO(page.screenshot(type="png"))).convert("RGB")
+                        fresh_emb = runner.vit.encode_frame(fresh_img, target_size=global_target_size)
+                        ts_guard = time.monotonic() - t0
+                        px_changed = target_pixels_changed(pre_img, fresh_img, step_global)
                         dec = runner.guard.evaluate(
                             step=step_global,
-                            timestamp_sec=ts_now,
+                            timestamp_sec=ts_guard,
                             pre_act_embeds=pre_act_embeds,
-                            fresh_embeds=emb_post,
+                            fresh_embeds=fresh_emb,
+                            pixel_changed_override=px_changed,
                         )
+                        if dec.dispatched:
+                            _execute_playwright_action(page, step_global, native_width, native_height)
+                            page.wait_for_timeout(90)
+                            native_img = Image.open(io.BytesIO(page.screenshot(type="png"))).convert("RGB")
+                            emb_post = runner.vit.encode_frame(native_img, target_size=global_target_size)
+                        else:
+                            native_img = fresh_img
+                            emb_post = fresh_emb
+                        ts_now = time.monotonic() - t0
                         runner.ingest_action_ack(ts_now, dec, fresh_frame_embeds=emb_post)
                         runner.ingest_frame_embeds(emb_post, timestamp_sec=ts_now + 0.05)
 

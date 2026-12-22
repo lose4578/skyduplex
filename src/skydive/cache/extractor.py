@@ -53,6 +53,7 @@ from skydive.protocol.ticks import (
     build_user_input_tick,
     build_visual_tick,
     build_wait_heartbeat_tick,
+    encode_untrusted_text,
     format_timestamp,
     full_grid_quad_coords,
 )
@@ -260,6 +261,13 @@ def _encode_text(tokenizer: Any, text: str) -> list[int]:
     if not text:
         return []
     return [int(t) for t in tokenizer.encode(text, add_special_tokens=False)]
+
+
+def _encode_untrusted(tokenizer: Any, text: str) -> list[int]:
+    """C-P1-13: Encode untrusted free text with split_special_tokens=True (blocks protocol injection)."""
+    if not text:
+        return []
+    return encode_untrusted_text(tokenizer, text)
 
 
 def _validate_native_effort_for_family(
@@ -643,7 +651,7 @@ class OfflineViTExtractor:
                     _pop_dangling_trailing_wait()
                     think_start_pos = len(token_ids)
                     t_open = _encode_text(self.tokenizer, THINK_START_TOKEN)
-                    pre_ids = _encode_text(self.tokenizer, splice.pre_clause)
+                    pre_ids = _encode_untrusted(self.tokenizer, splice.pre_clause)
                     open_seq = t_open + pre_ids
                     token_ids.extend(open_seq)
                     loss_weights.extend([0.0] * len(open_seq))
@@ -663,7 +671,7 @@ class OfflineViTExtractor:
                     vis_embed_chunks.append(s_embeds)
 
                     fork_pos = len(token_ids)
-                    post_ids = _encode_text(self.tokenizer, splice.post_clause)
+                    post_ids = _encode_untrusted(self.tokenizer, splice.post_clause)
                     t_end = _encode_text(self.tokenizer, THINK_END_TOKEN)
                     tail_ids = post_ids + t_end
                     token_ids.extend(tail_ids)
@@ -796,7 +804,7 @@ class OfflineViTExtractor:
                     t_inner = (
                         list(ev.token_ids)
                         if ev.token_ids is not None
-                        else _encode_text(self.tokenizer, ev.text)
+                        else _encode_untrusted(self.tokenizer, ev.text)
                     )
                     t_end = _encode_text(self.tokenizer, THINK_END_TOKEN)
                     seg_ids = t_start + t_inner + t_end
@@ -1686,7 +1694,9 @@ def extract_static_jsonl_to_cache(
                                 body_txt = "\n" + _strip_vision_placeholder(content)
                             else:
                                 body_txt = _strip_vision_placeholder(content)
-                            body_ids = _encode_text(extractor.tokenizer, body_txt + "<|im_end|>\n")
+                            body_ids = _encode_untrusted(extractor.tokenizer, body_txt) + _encode_text(
+                                extractor.tokenizer, "<|im_end|>\n"
+                            )
                             token_ids.extend(body_ids)
                             loss_weights.extend([0.0] * len(body_ids))
                         elif role == "assistant":
@@ -1929,7 +1939,7 @@ def extract_static_jsonl_to_cache(
                         while _ph_tag in rem and img_cursor < len(img_toks_list):
                             pre, rem = rem.split(_ph_tag, 1)
                             if pre:
-                                pre_ids = _encode_text(extractor.tokenizer, pre)
+                                pre_ids = _encode_untrusted(extractor.tokenizer, pre)
                                 token_ids.extend(pre_ids)
                                 loss_weights.extend([0.0] * len(pre_ids))
                             token_ids.extend(img_toks_list[img_cursor])
@@ -1938,7 +1948,7 @@ def extract_static_jsonl_to_cache(
                             used_vis_embeds.append(img_embeds_list[img_cursor])
                             img_cursor += 1
                         if rem:
-                            rem_ids = _encode_text(extractor.tokenizer, rem)
+                            rem_ids = _encode_untrusted(extractor.tokenizer, rem)
                             token_ids.extend(rem_ids)
                             loss_weights.extend([0.0] * len(rem_ids))
                         end_u = _encode_text(extractor.tokenizer, "<|im_end|>\n")
@@ -3038,7 +3048,8 @@ def extract_farm_bucket1_to_cache(
                     and not ln.strip().startswith("[Goal")
                     and not ln.strip().startswith("[ACTION_LEDGER")
                     and not ln.strip().startswith("[/ACTION_LEDGER")
-                    and ln.strip() != "(none)"
+                    and not ln.strip().startswith("[Action Receipt Ledger")
+                    and ln.strip() not in ("(none)", "(no prior actions)")
                 ]
                 raw_note = str(sec.get("section4_note") or "").strip()
                 s4_ids, _ = render_compaction_prefix_before_visual(
@@ -3443,7 +3454,7 @@ def build_streaming_zoom_or_chat_sample(
         if model_family == "qwen4":
             if think_b:
                 open_ids = _encode_text(tokenizer, THINK_START_TOKEN)
-                body_t_ids = _encode_text(tokenizer, think_b)
+                body_t_ids = _encode_untrusted(tokenizer, think_b)
                 close_ids = _encode_text(tokenizer, THINK_END_TOKEN)
                 c_start = t_start + len(open_ids)
                 c_end = c_start + len(body_t_ids)
@@ -3467,7 +3478,7 @@ def build_streaming_zoom_or_chat_sample(
         else:
             if think_b:
                 open_ids = _encode_text(tokenizer, f"{THINK_START_TOKEN}\n")
-                body_t_ids = _encode_text(tokenizer, think_b)
+                body_t_ids = _encode_untrusted(tokenizer, think_b)
                 close_ids = _encode_text(tokenizer, f"\n{THINK_END_TOKEN}")
                 c_start = t_start + len(open_ids)
                 c_end = c_start + len(body_t_ids)

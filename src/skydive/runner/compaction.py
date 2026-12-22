@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, List, Literal, Optional, Sequence, Tuple
 
 from skydive.protocol.effort import ModelFamily, ReasoningEffort
 from skydive.protocol.rendering import render_compaction_prefix_before_visual
-from skydive.protocol.ticks import build_visual_tick, full_grid_quad_coords
+from skydive.protocol.ticks import build_visual_tick, encode_untrusted_text, full_grid_quad_coords
 from skydive.protocol.tokens import ProtocolTokens
 from skydive.runner.guard import ActionLedgerEntry
 
@@ -215,8 +215,15 @@ class SyncCompactor:
             )
         h_merged, w_merged, d_dim = latest_keyframe_embeds.shape
 
-        def enc(text: str) -> List[int]:
-            return [int(i) for i in tokenizer.encode(text, add_special_tokens=False)]
+        def enc_unclosed_tail(text: str) -> List[int]:
+            # Preserve at most ONE genuine leading open-block protocol tag while blocking any
+            # injected protocol tokens inside the partial untrusted body (C-P1-13).
+            for open_tag in ("<think>", "<|say|>", "<|act|>", "<note>"):
+                if text.startswith(open_tag):
+                    tag_ids = [int(i) for i in tokenizer.encode(open_tag, add_special_tokens=False)]
+                    rest = text[len(open_tag) :]
+                    return tag_ids + encode_untrusted_text(tokenizer, rest)
+            return encode_untrusted_text(tokenizer, text)
 
         ledger_lines = [e.format_line() for e in ledger_entries]
         kept_dialogue = dialogue_lines if self.config.preserves_dialogue_history else ()
@@ -250,7 +257,7 @@ class SyncCompactor:
         token_ids = prefix_before_vis + vis_tick.token_ids
         tail_ids: List[int] = []
         if unclosed_tail_text:
-            tail_ids = enc(unclosed_tail_text)
+            tail_ids = enc_unclosed_tail(unclosed_tail_text)
             token_ids = token_ids + tail_ids
 
         # Fresh s = 0 M-RoPE computation

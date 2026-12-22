@@ -285,18 +285,31 @@ def evaluate_composite_20(
                             if runner.gate.belief_ref is not None
                             else None
                         )
-                        _execute_playwright_action(page, step_global, width, height)
-                        page.wait_for_timeout(120)
-                        img_post = Image.open(io.BytesIO(page.screenshot(type="png"))).convert("RGB")
-                        last_img = img_post
-                        emb_post = runner.vit.encode_frame(img_post)
-                        ts_now = time.monotonic() - t0
+                        from skydive.mac.console import target_pixels_changed
+
+                        pre_img = last_img
+                        page.wait_for_timeout(17)
+                        fresh_img = Image.open(io.BytesIO(page.screenshot(type="png"))).convert("RGB")
+                        fresh_emb = runner.vit.encode_frame(fresh_img)
+                        ts_guard = time.monotonic() - t0
+                        px_changed = target_pixels_changed(pre_img, fresh_img, step_global)
                         dec = runner.guard.evaluate(
                             step=step_global,
-                            timestamp_sec=ts_now,
+                            timestamp_sec=ts_guard,
                             pre_act_embeds=pre_act_embeds,
-                            fresh_embeds=emb_post,
+                            fresh_embeds=fresh_emb,
+                            pixel_changed_override=px_changed,
                         )
+                        if dec.dispatched:
+                            _execute_playwright_action(page, step_global, width, height)
+                            page.wait_for_timeout(120)
+                            img_post = Image.open(io.BytesIO(page.screenshot(type="png"))).convert("RGB")
+                            last_img = img_post
+                            emb_post = runner.vit.encode_frame(img_post)
+                        else:
+                            last_img = fresh_img
+                            emb_post = fresh_emb
+                        ts_now = time.monotonic() - t0
                         runner.ingest_action_ack(ts_now, dec, fresh_frame_embeds=emb_post)
                         runner.ingest_frame_embeds(emb_post, timestamp_sec=ts_now + 0.05)
                     elif out.mode in ("wait", "sleep"):

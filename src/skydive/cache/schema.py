@@ -1029,6 +1029,20 @@ class CacheShardReader:
             self._handle_cache.popitem(last=False)
         return handle
 
+    def get_ids_and_weights(
+        self, index: int
+    ) -> tuple[torch.Tensor, torch.Tensor, CacheSampleMeta]:
+        """Load ONLY 1D `input_ids` + `loss_weights` + metadata without reading `visual_embeds`."""
+        base_dir, meta = self._records[index]
+        shard_path = base_dir / meta.shard_file
+        handle = self._get_handle(shard_path)
+        p = meta.tensor_prefix
+        return (
+            handle.get_tensor(f"{p}.input_ids"),
+            handle.get_tensor(f"{p}.loss_weights"),
+            meta,
+        )
+
     def __getitem__(self, index: int) -> CachedSample:
         base_dir, meta = self._records[index]
         shard_path = base_dir / meta.shard_file

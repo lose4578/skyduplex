@@ -352,13 +352,15 @@ class KahanAdamW(torch.optim.Optimizer):
         return loss
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        """Preserve exact moment_dtype precision (e.g. FP32 moments on BF16 params) across resume.
+        """Preserve exact moment_dtype precision AND FP32 Kahan residual (`comp`) across resume.
 
         PyTorch's base `Optimizer.load_state_dict` downcasts floating-point state tensors to
-        `param.dtype` (losing 16 bits when `moment_dtype=torch.float32` on BF16 weights).
-        We capture the original full-precision moment tensors first and restore them directly.
+        `param.dtype` (losing 16 bits when `moment_dtype=torch.float32` or `comp` is FP32 on
+        BF16 weights). We capture the original full-precision tensors first and restore them directly.
         """
-        orig_moments: dict[int, tuple[torch.Tensor | None, torch.Tensor | None]] = {}
+        orig_state: dict[
+            int, tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]
+        ] = {}
         saved_state = state_dict.get("state", {})
         saved_groups = state_dict.get("param_groups", [])
         if len(saved_groups) == len(self.param_groups):
@@ -371,9 +373,11 @@ class KahanAdamW(torch.optim.Optimizer):
                         if isinstance(s_entry, dict):
                             ea = s_entry.get("exp_avg")
                             eas = s_entry.get("exp_avg_sq")
-                            orig_moments[id(p)] = (
+                            cp = s_entry.get("comp")
+                            orig_state[id(p)] = (
                                 ea.detach().clone() if isinstance(ea, torch.Tensor) else None,
                                 eas.detach().clone() if isinstance(eas, torch.Tensor) else None,
+                                cp.detach().clone() if isinstance(cp, torch.Tensor) else None,
                             )
 
         super().load_state_dict(state_dict)
@@ -385,7 +389,7 @@ class KahanAdamW(torch.optim.Optimizer):
                 if not st:
                     continue
                 target_dt = torch.float32 if p.dtype == torch.float32 else moment_dtype
-                ea_orig, eas_orig = orig_moments.get(id(p), (None, None))
+                ea_orig, eas_orig, comp_orig = orig_state.get(id(p), (None, None, None))
                 if ea_orig is not None:
                     st["exp_avg"] = ea_orig.to(dtype=target_dt, device=p.device)
                 elif isinstance(st.get("exp_avg"), torch.Tensor) and st["exp_avg"].dtype != target_dt:
@@ -394,9 +398,12 @@ class KahanAdamW(torch.optim.Optimizer):
                     st["exp_avg_sq"] = eas_orig.to(dtype=target_dt, device=p.device)
                 elif isinstance(st.get("exp_avg_sq"), torch.Tensor) and st["exp_avg_sq"].dtype != target_dt:
                     st["exp_avg_sq"] = st["exp_avg_sq"].to(dtype=target_dt, device=p.device)
-                comp = st.get("comp")
-                if isinstance(comp, torch.Tensor) and p.dtype == torch.bfloat16 and comp.dtype != torch.bfloat16:
-                    st["comp"] = comp.to(dtype=torch.bfloat16, device=p.device)
+                # F-P2-2: Kahan residual `comp` is ALWAYS maintained in FP32 so sub-ULP BF16
+                # updates never plateau even across resume boundaries!
+                if comp_orig is not None:
+                    st["comp"] = comp_orig.to(dtype=torch.float32, device=p.device)
+                elif isinstance(st.get("comp"), torch.Tensor) and st["comp"].dtype != torch.float32:
+                    st["comp"] = st["comp"].to(dtype=torch.float32, device=p.device)
 
 
 def promote_sensitive_params_to_fp32(model: nn.Module) -> dict[str, Any]:
@@ -788,6 +795,8 @@ class SFTConfig:
     promote_sensitive_fp32: bool = True
     init_distinct_protocol_embeddings: bool = True
     enforce_packed_isolation_check: bool = True
+    packed_isolation_sample_len: int = 64
+    packed_isolation_check_backward: bool = False
     enforce_weight_update_check: bool = True
     weight_check_step: int = 10
 
@@ -1283,6 +1292,13 @@ def run_torch_sft_loop(
         and (resume_dir / "fsdp2_meta.pt").is_file()
     )
     if resume_dir is not None and not has_fsdp2_dcp_resume:
+        if is_fsdp2:
+            raise FileNotFoundError(
+                f"P0-02 FSDP2 fail-fast: resume_from_checkpoint={resume_dir} is missing required "
+                f"FSDP2 DCP state (fsdp2_dcp/ + fsdp2_meta.pt). Refusing silent fresh-optimizer "
+                f"fallback or unsafe HF load onto already-sharded DTensor weights; to warm-start "
+                f"from HF weights with a fresh optimizer, set model_path={str(resume_dir)!r} instead."
+            )
         has_hf_weights = (
             (resume_dir / "model.safetensors").is_file()
             or (resume_dir / "model.safetensors.index.json").is_file()
@@ -1291,34 +1307,40 @@ def run_torch_sft_loop(
         )
         if not has_hf_weights:
             raise FileNotFoundError(
-                f"resume_from_checkpoint dir {resume_dir} contains neither FSDP2 DCP state "
-                f"(fsdp2_dcp/ + fsdp2_meta.pt) nor HF model weights (*.safetensors / *.bin)"
-            )
-        if is_fsdp2 and rank == 0:
-            logger.warning(
-                "FSDP2 resume_from_checkpoint=%s has HF weights only (no fsdp2_dcp/fsdp2_meta.pt); "
-                "loading model weights before FSDP2 sharding with fresh optimizer state.",
-                resume_dir,
+                f"resume_from_checkpoint dir {resume_dir} contains no HF model weights "
+                f"(*.safetensors / *.bin)"
             )
         _load_model_weights_from_dir(model, resume_dir, dev)
 
     if is_fsdp2:
         model = apply_fsdp2_sharding(model, cfg, device=dev)
 
-    # P0-2 / P0-13: Mandatory startup packed cross-sample isolation self-check on real models!
+    # P0-2 / P0-13 / P1-09: Mandatory startup packed cross-sample isolation self-check on real models!
     # Under FSDP2 all ranks MUST enter model(...) collectively; under DDP rank 0 runs pre-DDP.
     isolation_report: dict[str, Any] | None = None
     if cfg.enforce_packed_isolation_check:
         tm_chk, _ = get_language_backbone_and_embeddings(model)
         if hasattr(getattr(tm_chk, "config", None), "layer_types"):
             if is_fsdp2:
-                isolation_report = run_packed_isolation_self_check(model, hooks, dev)
+                isolation_report = run_packed_isolation_self_check(
+                    model,
+                    hooks,
+                    dev,
+                    sample_len=cfg.packed_isolation_sample_len,
+                    check_s2_backward_zero_grad=cfg.packed_isolation_check_backward,
+                )
                 if rank == 0:
                     logger.info("P0-2/P0-13 FSDP2 packed isolation self-check PASS: %s", json.dumps(isolation_report))
                 dist.barrier()
             else:
                 if rank == 0:
-                    isolation_report = run_packed_isolation_self_check(model, hooks, dev)
+                    isolation_report = run_packed_isolation_self_check(
+                        model,
+                        hooks,
+                        dev,
+                        sample_len=cfg.packed_isolation_sample_len,
+                        check_s2_backward_zero_grad=cfg.packed_isolation_check_backward,
+                    )
                     logger.info("P0-2/P0-13 packed isolation self-check PASS: %s", json.dumps(isolation_report))
                 if is_dist:
                     dist.barrier()
@@ -1528,26 +1550,33 @@ def run_torch_sft_loop(
     accum_reg_cnt = 0
 
     # F-P2-4 / G-02B: Optional fixed dataset constant K = N_valid / sum(w_i) global CE normalization
-    # so global E[w] == 1.0 (preventing 60-100% max_grad_norm clipping when bucket scales reach 8.5-10.0)
+    # so global E[w] == 1.0 (preventing 60-100% max_grad_norm clipping when bucket scales reach 8.5-10.0).
+    # Sharded across ranks with ZERO `visual_embeds` I/O + exact per-sample bucket attribution!
     global_ce_weight_scale = 1.0
     post_transform_weight_ledger: dict[str, Any] = {}
     if cfg.normalize_loss_weights_global_mean:
-        w_sum_total = 0.0
-        n_valid_total = 0
-        by_bucket_w: dict[str, float] = {}
-        by_bucket_n: dict[str, int] = {}
-        for bin_idx in range(len(dataset)):
-            item = dataset[bin_idx]
-            lw_t = item.loss_weights
-            pos_m = lw_t > 0.0
-            n_v = int(pos_m.sum().item())
-            w_s = float(lw_t[pos_m].sum().item()) if n_v > 0 else 0.0
-            w_sum_total += w_s
-            n_valid_total += n_v
-            b_lbl = item.buckets[0] if item.buckets else "unknown"
-            by_bucket_w[b_lbl] = by_bucket_w.get(b_lbl, 0.0) + w_s
-            by_bucket_n[b_lbl] = by_bucket_n.get(b_lbl, 0) + n_v
-        if cfg.normalize_loss_weights_global_mean and w_sum_total > 0.0 and n_valid_total > 0:
+        w_sum_local, n_valid_local, by_bucket_w_loc, by_bucket_n_loc = (
+            dataset.compute_post_transform_weight_stats(rank=rank, world_size=world_size)
+        )
+        all_buckets = sorted({str(m.bucket) for m in getattr(dataset, "metas", [])} | set(by_bucket_w_loc.keys()))
+        if is_dist:
+            n_b = len(all_buckets)
+            vec = [float(w_sum_local), float(n_valid_local)]
+            vec.extend(float(by_bucket_w_loc.get(b, 0.0)) for b in all_buckets)
+            vec.extend(float(by_bucket_n_loc.get(b, 0)) for b in all_buckets)
+            stats_t = torch.tensor(vec, dtype=torch.float64, device=dev)
+            dist.all_reduce(stats_t, op=dist.ReduceOp.SUM)
+            vals = stats_t.tolist()
+            w_sum_total = float(vals[0])
+            n_valid_total = int(round(vals[1]))
+            by_bucket_w = {b: float(vals[2 + i]) for i, b in enumerate(all_buckets)}
+            by_bucket_n = {b: int(round(vals[2 + n_b + i])) for i, b in enumerate(all_buckets)}
+        else:
+            w_sum_total = float(w_sum_local)
+            n_valid_total = int(n_valid_local)
+            by_bucket_w = {b: float(by_bucket_w_loc.get(b, 0.0)) for b in all_buckets}
+            by_bucket_n = {b: int(by_bucket_n_loc.get(b, 0)) for b in all_buckets}
+        if w_sum_total > 0.0 and n_valid_total > 0:
             global_ce_weight_scale = float(n_valid_total) / float(w_sum_total)
         post_transform_weight_ledger = {
             "total_valid_tokens": n_valid_total,
