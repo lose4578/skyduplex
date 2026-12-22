@@ -24,7 +24,7 @@ from skydive.mac.backends import (
     OllamaBackend,
     WebSocketBackend,
 )
-from skydive.mac.capture import DEFAULT_TARGET_SIZE, MacScreenCapturer
+from skydive.mac.capture import DEFAULT_TARGET_SIZE, DEFAULT_ZOOM_SIZE, MacScreenCapturer, crop_norm_bbox
 from skydive.mac.input_control import (
     ActionExecutionResult,
     HumanSafetyMonitor,
@@ -37,7 +37,7 @@ from skydive.mac.permissions import (
     check_macos_permissions,
     format_doctor_report,
 )
-from skydive.protocol.ir import ActionStep, ActionType
+from skydive.protocol.ir import ActionStep, ActionType, map_zoom_to_global
 
 
 @dataclass
@@ -195,6 +195,8 @@ class MacDesktopAgent:
         self.permission_status: Optional[PermissionStatus] = None
         self._terminated: bool = False
         self._pending_user_input: bool = False
+        self._active_zoom_bbox: Optional[Tuple[float, float, float, float]] = None
+        self._max_zoom_depth: int = 2
 
     def _notify(self, hook: str, *args: Any) -> None:
         for obs in list(self.observers):
@@ -367,43 +369,76 @@ class MacDesktopAgent:
         parts.append(f"decode={tel.decode_ms:.1f}ms")
         return " | ".join(parts)
 
-    def run_tick(
+    def _resolve_local_zoom_action(self, action: ActionStep) -> ActionStep:
+        """Fallback linear remap if a backend returned raw ``zoom_*click`` without mapping."""
+        zmap = {
+            ActionType.ZOOM_CLICK.value: ActionType.CLICK.value,
+            ActionType.ZOOM_DOUBLE_CLICK.value: ActionType.DOUBLE_CLICK.value,
+            ActionType.ZOOM_RIGHT_CLICK.value: ActionType.RIGHT_CLICK.value,
+        }
+        mapped = zmap.get(action.action_type)
+        if mapped is None:
+            if action.action_type != ActionType.ZOOM.value:
+                self._active_zoom_bbox = None
+            return action
+        bbox = self._active_zoom_bbox
+        self._active_zoom_bbox = None
+        if bbox is not None and action.x is not None and action.y is not None:
+            gx, gy = map_zoom_to_global(action.x, action.y, bbox, local_scale=1.0)
+            params = dict(action.params or {})
+            params["mapped_from"] = action.action_type
+            params["zoom_bbox"] = [round(v, 6) for v in bbox]
+            return ActionStep(
+                action_type=mapped,
+                width=action.width,
+                height=action.height,
+                x=gx,
+                y=gy,
+                params=params,
+            )
+        return action
+
+    def _crop_for_zoom(
+        self,
+        bbox: Tuple[float, float, float, float],
+        fallback_frame: Any,
+    ) -> Any:
+        assert self._capturer is not None
+        crop_fn = getattr(self._capturer, "crop_last_raw", None)
+        if callable(crop_fn):
+            return crop_fn(bbox, fallback_image=fallback_frame, target_size=DEFAULT_ZOOM_SIZE)
+        raw_img = getattr(self._capturer, "last_raw_image", None)
+        src = raw_img if raw_img is not None else fallback_frame
+        return crop_norm_bbox(src, bbox, target_size=DEFAULT_ZOOM_SIZE)
+
+    def _process_turn(
         self,
         tick_idx: int,
         timestamp_s: float,
+        pre_image: Any,
+        turn: BackendTurn,
         *,
-        interactive_stdin: bool = False,
-        force_keyframe: bool = False,
+        interactive_stdin: bool,
+        t_start: float,
+        t_captured: float,
+        t_stepped: float,
+        zoom_depth: int = 0,
     ) -> TickTelemetry:
-        """Execute a single capture -> infer -> (+16.7ms fresh-frame guard -> execute) tick."""
         assert self._capturer is not None and self._controller is not None
-
-        if interactive_stdin:
-            self._handle_stdin_command(timestamp_s)
-
-        if self.permission_status is not None and self.permission_status.platform == "darwin":
-            self.safety_monitor.poll_cursor_override()
-
-        t_start = time.perf_counter()
-        pre_image = self._capturer.capture_frame(target_size=self.config.target_size)
-        t_captured = time.perf_counter()
-        turn: BackendTurn = self.backend.step_frame(
-            pre_image,
-            timestamp_s,
-            force_keyframe=force_keyframe,
-        )
-        t_stepped = time.perf_counter()
         t_guarded: Optional[float] = None
-
         logical_pt: Optional[Tuple[float, float]] = None
         guard_status: Optional[str] = None
         guard_res: Optional[BackendGuardResult] = None
         exec_res: Optional[ActionExecutionResult] = None
         dispatched = False
         dry_run_flag = self._controller.dry_run
+        followup_zoom_bbox: Optional[Tuple[float, float, float, float]] = None
+        followup_ack_id: Optional[int] = None
 
         if turn.action is not None:
-            action = turn.action
+            action = self._resolve_local_zoom_action(turn.action)
+            if action is not turn.action:
+                turn.action = action
             action_seq = int(turn.action_seq if turn.action_seq is not None else tick_idx + 1)
             if action.has_point:
                 assert action.x is not None and action.y is not None
@@ -414,6 +449,31 @@ class MacDesktopAgent:
                 guard_status = "terminate"
                 dispatched = True
                 self.backend.report_action_result(action_seq, timestamp_s, dispatched=True, error=None)
+            elif action.action_type == ActionType.REFUSE.value:
+                reason = str((action.params or {}).get("reason", "refused"))
+                self._terminated = True
+                guard_status = "refuse"
+                dispatched = False
+                self._log(f"[REFUSE] {reason}")
+                self.backend.report_action_result(action_seq, timestamp_s, dispatched=False, error=reason)
+            elif action.action_type == ActionType.ZOOM.value:
+                bbox = action.bbox
+                if bbox is None:
+                    guard_status = "invalid_zoom_bbox"
+                    self.backend.report_action_result(
+                        action_seq, timestamp_s, dispatched=False, error="missing_zoom_bbox"
+                    )
+                elif zoom_depth >= self._max_zoom_depth:
+                    guard_status = "zoom_depth_limit"
+                    self.backend.report_action_result(
+                        action_seq, timestamp_s, dispatched=False, error="zoom_depth_limit"
+                    )
+                else:
+                    self._active_zoom_bbox = bbox
+                    guard_status = "zoom_ready"
+                    dispatched = True
+                    followup_zoom_bbox = bbox
+                    followup_ack_id = action_seq
             else:
                 # +16.7ms Fresh-Frame Guard window
                 if self.config.fresh_frame_delay_s > 0.0:
@@ -426,11 +486,8 @@ class MacDesktopAgent:
                 if self.permission_status is not None and self.permission_status.platform == "darwin":
                     self.safety_monitor.poll_cursor_override()
 
-                # Optional controller hook (console): hold actions that could not be delivered right
-                # now (e.g. keys while the console window has focus) through the guard, so the model
-                # gets a rejection ack instead of "dispatched" followed by a silent local block.
                 pre_block: Optional[str] = None
-                note_turn = getattr(self._controller, "note_turn", None)  # optional: the turn's think / say text
+                note_turn = getattr(self._controller, "note_turn", None)
                 if callable(note_turn):
                     note_turn(turn)
                 precheck = getattr(self._controller, "pre_dispatch_block_reason", None)
@@ -539,7 +596,77 @@ class MacDesktopAgent:
                     timings_ms=timings,
                 ),
             )
+
+        if followup_zoom_bbox is not None and not self.safety_monitor.is_stopped:
+            try:
+                t_z0 = time.perf_counter()
+                crop_img = self._crop_for_zoom(followup_zoom_bbox, pre_image)
+                t_zcap = time.perf_counter()
+                zoom_ts = float(timestamp_s) + 0.01
+                z_turn = self.backend.step_zoom(
+                    followup_zoom_bbox,
+                    crop_img,
+                    zoom_ts,
+                    ack_id=followup_ack_id,
+                )
+                t_zstep = time.perf_counter()
+                return self._process_turn(
+                    tick_idx,
+                    zoom_ts,
+                    pre_image,
+                    z_turn,
+                    interactive_stdin=interactive_stdin,
+                    t_start=t_z0,
+                    t_captured=t_zcap,
+                    t_stepped=t_zstep,
+                    zoom_depth=zoom_depth + 1,
+                )
+            except NotImplementedError as exc:
+                self._log(f"[WARN] zoom crop ignored (backend does not support step_zoom): {exc}")
+                self._active_zoom_bbox = None
+            except Exception as exc:
+                self._log(f"[WARN] zoom crop failed: {exc}")
+                self._active_zoom_bbox = None
+
         return tel
+
+    def run_tick(
+        self,
+        tick_idx: int,
+        timestamp_s: float,
+        *,
+        interactive_stdin: bool = False,
+        force_keyframe: bool = False,
+    ) -> TickTelemetry:
+        """Execute a single capture -> infer -> (optional zoom foveation) -> (+16.7ms guard -> execute) tick."""
+        assert self._capturer is not None and self._controller is not None
+
+        if interactive_stdin:
+            self._handle_stdin_command(timestamp_s)
+
+        if self.permission_status is not None and self.permission_status.platform == "darwin":
+            self.safety_monitor.poll_cursor_override()
+
+        t_start = time.perf_counter()
+        pre_image = self._capturer.capture_frame(target_size=self.config.target_size)
+        t_captured = time.perf_counter()
+        turn: BackendTurn = self.backend.step_frame(
+            pre_image,
+            timestamp_s,
+            force_keyframe=force_keyframe,
+        )
+        t_stepped = time.perf_counter()
+        return self._process_turn(
+            tick_idx,
+            timestamp_s,
+            pre_image,
+            turn,
+            interactive_stdin=interactive_stdin,
+            t_start=t_start,
+            t_captured=t_captured,
+            t_stepped=t_stepped,
+            zoom_depth=0,
+        )
 
     def compute_sleep_interval(self, tel: TickTelemetry) -> float:
         """Compute adaptive inter-tick sleep honoring ``<|wait|>`` backoff clamped to ``[1/fps, max_wait_s]``."""
@@ -558,6 +685,7 @@ class MacDesktopAgent:
     ) -> List[TickTelemetry]:
         """Run the real-time macOS desktop agent loop until completion, ``max_ticks``, or stop."""
         self._terminated = False
+        self._active_zoom_bbox = None
         self._pending_user_input = False
         self._preflight()
 

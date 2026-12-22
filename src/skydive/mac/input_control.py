@@ -681,7 +681,7 @@ class MacInputController:
             if val:
                 self._quartz_type_unicode(val)
                 self._quartz_key_event(MACOS_KEYCODES["return"])
-        elif atype == ActionType.TERMINATE.value:
+        elif atype in (ActionType.TERMINATE.value, ActionType.REFUSE.value, ActionType.ZOOM.value):
             return
         else:
             raise ValueError(f"Unsupported ActionType for Quartz controller: {atype!r}")
@@ -763,7 +763,7 @@ class MacInputController:
             if val:
                 pg.write(val, interval=0.01)
                 pg.press("enter")
-        elif atype == ActionType.TERMINATE.value:
+        elif atype in (ActionType.TERMINATE.value, ActionType.REFUSE.value, ActionType.ZOOM.value):
             return
         else:
             raise ValueError(f"Unsupported ActionType for pyautogui controller: {atype!r}")

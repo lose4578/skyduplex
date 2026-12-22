@@ -58,6 +58,8 @@ COLORS: Dict[str, Tuple[float, float, float]] = {
     "error": (1.00, 0.45, 0.40),
     "paused": (1.00, 0.74, 0.32),
     "terminate": (0.70, 0.53, 1.00),
+    "refuse": (1.00, 0.58, 0.36),
+    "zoom": (0.35, 0.85, 0.98),
     "act": (0.24, 0.81, 0.43),
     "say": (0.21, 0.76, 0.88),
     "think": (0.70, 0.62, 0.86),
@@ -78,6 +80,8 @@ OUTCOME_TEXT = {
     "declined": "declined",
     "error": "dispatch error",
     "terminate": "terminate",
+    "refuse": "refused",
+    "zoom": "zoom",
 }
 
 CALIBRATION_STRIPE_PT = 12.0

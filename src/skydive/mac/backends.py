@@ -38,7 +38,13 @@ import urllib.request
 
 from PIL import Image
 
-from skydive.mac.capture import DEFAULT_TARGET_SIZE, GridPixelGate, resize_to_grid, validate_target_size
+from skydive.mac.capture import (
+    DEFAULT_TARGET_SIZE,
+    DEFAULT_ZOOM_SIZE,
+    GridPixelGate,
+    resize_to_grid,
+    validate_target_size,
+)
 from skydive.protocol.effort import (
     ModelFamily,
     ReasoningEffort,
@@ -46,7 +52,7 @@ from skydive.protocol.effort import (
     normalize_reasoning_effort,
     validate_effort_for_model_family,
 )
-from skydive.protocol.ir import ActionStep, CoordConfig, parse_action_text
+from skydive.protocol.ir import ActionStep, ActionType, CoordConfig, map_zoom_to_global, parse_action_text
 from skydive.protocol.ticks import AckStatus, format_ack_text, format_timestamp
 from skydive.protocol.tokens import (
     ACT_END,
@@ -247,6 +253,50 @@ def _parse_model_turn(
     return (mode, stop_reason, think, clean, None, None, None)
 
 
+_NON_GUARD_ACTIONS = frozenset({
+    ActionType.TERMINATE.value,
+    ActionType.REFUSE.value,
+    ActionType.ZOOM.value,
+})
+
+_ZOOM_CLICK_MAP: Dict[str, str] = {
+    ActionType.ZOOM_CLICK.value: ActionType.CLICK.value,
+    ActionType.ZOOM_DOUBLE_CLICK.value: ActionType.DOUBLE_CLICK.value,
+    ActionType.ZOOM_RIGHT_CLICK.value: ActionType.RIGHT_CLICK.value,
+}
+
+
+def _resolve_zoom_action_step(
+    action: Optional[ActionStep],
+    active_bbox: Optional[Tuple[float, float, float, float]],
+) -> Tuple[Optional[ActionStep], Optional[Tuple[float, float, float, float]]]:
+    """Deterministically remap Option A ``zoom_*click`` to global ``[0, 1]`` coords."""
+    if action is None:
+        return None, active_bbox
+    if action.action_type == ActionType.ZOOM.value:
+        return action, (action.bbox if action.bbox is not None else active_bbox)
+    mapped_type = _ZOOM_CLICK_MAP.get(action.action_type)
+    if mapped_type is not None:
+        if active_bbox is not None and action.x is not None and action.y is not None:
+            gx, gy = map_zoom_to_global(action.x, action.y, active_bbox, local_scale=1.0)
+            params = dict(action.params or {})
+            params["mapped_from"] = action.action_type
+            params["zoom_bbox"] = [round(v, 6) for v in active_bbox]
+            return (
+                ActionStep(
+                    action_type=mapped_type,
+                    width=action.width,
+                    height=action.height,
+                    x=gx,
+                    y=gy,
+                    params=params,
+                ),
+                None,
+            )
+        return action, None
+    return action, None
+
+
 class MacAgentBackend(ABC):
     """Abstract interface shared by WebSocket, Local GGUF/Ollama, and Local PyTorch backends."""
 
@@ -297,6 +347,18 @@ class MacAgentBackend(ABC):
         error: Optional[str] = None,
     ) -> None:
         """Report local OS execution result back to the session backend."""
+
+    def step_zoom(
+        self,
+        bbox: Tuple[float, float, float, float],
+        crop_image: Image.Image,
+        timestamp_s: float,
+        *,
+        ack_id: Optional[int] = None,
+        on_token: Optional[Callable[[str, str], None]] = None,
+    ) -> BackendTurn:
+        """Feed an Option A high-res zoom crop (``zoom_ready``) and decode the follow-up turn."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement step_zoom()")
 
     @abstractmethod
     def compact(self) -> None:
@@ -628,6 +690,71 @@ class WebSocketBackend(MacAgentBackend):
             if mtype == "status":
                 self.last_status = msg
 
+    def _recv_turn(
+        self,
+        seq: int,
+        timestamp_s: float,
+        *,
+        on_token: Optional[Callable[[str, str], None]] = None,
+    ) -> BackendTurn:
+        while True:
+            msg = self._recv_json()
+            mtype = msg.get("type")
+            if mtype == "token":
+                if on_token is not None:
+                    on_token(str(msg.get("piece", "")), str(msg.get("mode", "text")))
+                continue
+            if mtype == "status":
+                self.last_status = msg
+                continue
+            if mtype == "pong":
+                continue
+            if mtype == "error":
+                raise RuntimeError(
+                    f"Server error during seq={seq} [{msg.get('code')}]: {msg.get('message')}"
+                )
+            if mtype == "turn":
+                action_obj: Optional[ActionStep] = None
+                raw_action = msg.get("action")
+                if isinstance(raw_action, dict):
+                    action_obj = ActionStep.from_dict(raw_action)
+                elif msg.get("action_text"):
+                    try:
+                        action_obj = parse_action_text(
+                            str(msg["action_text"]),
+                            width=self.target_size[0],
+                            height=self.target_size[1],
+                        )
+                    except ValueError:
+                        action_obj = None
+
+                action_seq_raw = msg.get("action_seq")
+                action_seq = int(action_seq_raw) if action_seq_raw is not None else (
+                    seq if action_obj is not None else None
+                )
+                default_needs = (
+                    action_obj is not None and action_obj.action_type not in _NON_GUARD_ACTIONS
+                )
+                return BackendTurn(
+                    timestamp_s=float(msg.get("timestamp_s", timestamp_s)),
+                    mode=str(msg.get("mode", "wait")),
+                    stop_reason=str(msg.get("stop_reason", "")),
+                    think=str(msg.get("think", "")),
+                    text=str(msg.get("text", "")),
+                    raw_text=str(msg.get("raw_text", "")),
+                    action=action_obj,
+                    action_text=msg.get("action_text"),
+                    action_seq=action_seq,
+                    needs_fresh_frame=bool(msg.get("needs_fresh_frame", default_needs)),
+                    compacted=bool(msg.get("compacted", False)),
+                    vis_tokens_fed=int(msg.get("vis_tokens_fed", 0)),
+                    vis_tokens_dense=int(msg.get("vis_tokens_dense", self.grid_hw[0] * self.grid_hw[1])),
+                    kv_len=int(msg.get("kv_len", 0)),
+                    decode_ms=float(msg.get("decode_ms", 0.0)),
+                    next_wait_sec=float(msg.get("next_wait_sec", 0.25)),
+                    compaction_ms=float(msg.get("compaction_ms", 0.0)),
+                )
+
     def step_frame(
         self,
         image: Image.Image,
@@ -655,61 +782,41 @@ class WebSocketBackend(MacAgentBackend):
                 "is_gop_keyframe": bool(is_gop_keyframe),
             }
         )
+        return self._recv_turn(seq, timestamp_s, on_token=on_token)
 
-        while True:
-            msg = self._recv_json()
-            mtype = msg.get("type")
-            if mtype == "token":
-                if on_token is not None:
-                    on_token(str(msg.get("piece", "")), str(msg.get("mode", "text")))
-                continue
-            if mtype == "status":
-                self.last_status = msg
-                continue
-            if mtype == "pong":
-                continue
-            if mtype == "error":
-                raise RuntimeError(
-                    f"Server error during frame seq={seq} [{msg.get('code')}]: {msg.get('message')}"
-                )
-            if mtype == "turn":
-                action_obj: Optional[ActionStep] = None
-                raw_action = msg.get("action")
-                if isinstance(raw_action, dict):
-                    action_obj = ActionStep.from_dict(raw_action)
-                elif msg.get("action_text"):
-                    try:
-                        action_obj = parse_action_text(
-                            str(msg["action_text"]),
-                            width=self.target_size[0],
-                            height=self.target_size[1],
-                        )
-                    except ValueError:
-                        action_obj = None
-
-                action_seq_raw = msg.get("action_seq")
-                action_seq = int(action_seq_raw) if action_seq_raw is not None else (
-                    seq if action_obj is not None else None
-                )
-                return BackendTurn(
-                    timestamp_s=float(msg.get("timestamp_s", timestamp_s)),
-                    mode=str(msg.get("mode", "wait")),
-                    stop_reason=str(msg.get("stop_reason", "")),
-                    think=str(msg.get("think", "")),
-                    text=str(msg.get("text", "")),
-                    raw_text=str(msg.get("raw_text", "")),
-                    action=action_obj,
-                    action_text=msg.get("action_text"),
-                    action_seq=action_seq,
-                    needs_fresh_frame=bool(msg.get("needs_fresh_frame", action_obj is not None)),
-                    compacted=bool(msg.get("compacted", False)),
-                    vis_tokens_fed=int(msg.get("vis_tokens_fed", 0)),
-                    vis_tokens_dense=int(msg.get("vis_tokens_dense", self.grid_hw[0] * self.grid_hw[1])),
-                    kv_len=int(msg.get("kv_len", 0)),
-                    decode_ms=float(msg.get("decode_ms", 0.0)),
-                    next_wait_sec=float(msg.get("next_wait_sec", 0.25)),
-                    compaction_ms=float(msg.get("compaction_ms", 0.0)),
-                )
+    def step_zoom(
+        self,
+        bbox: Tuple[float, float, float, float],
+        crop_image: Image.Image,
+        timestamp_s: float,
+        *,
+        ack_id: Optional[int] = None,
+        on_token: Optional[Callable[[str, str], None]] = None,
+    ) -> BackendTurn:
+        self._seq += 1
+        seq = self._seq
+        zoom_size = (
+            crop_image.size
+            if (crop_image.size[0] % 128 == 0 and crop_image.size[1] % 32 == 0)
+            else DEFAULT_ZOOM_SIZE
+        )
+        data_b64 = encode_frame_jpeg_b64(
+            crop_image,
+            target_size=zoom_size,
+            quality=max(self.jpeg_quality, 90),
+        )
+        payload: Dict[str, Any] = {
+            "type": "zoom_crop",
+            "seq": seq,
+            "timestamp_s": float(timestamp_s),
+            "bbox": [float(v) for v in bbox],
+            "data_b64": data_b64,
+            "format": "jpeg",
+        }
+        if ack_id is not None:
+            payload["ack_id"] = int(ack_id)
+        self._send_json(payload)
+        return self._recv_turn(seq, timestamp_s, on_token=on_token)
 
     def verify_action(
         self,
@@ -992,6 +1099,7 @@ class LocalGGUFBackend(MacAgentBackend):
         self._last_image: Optional[Image.Image] = None
         self._last_timestamp_s: float = 0.0
         self._pending_compaction_image: Optional[Image.Image] = None
+        self._active_zoom_bbox: Optional[Tuple[float, float, float, float]] = None
 
     def build_llama_server_command(self) -> List[str]:
         """Build the Apple Silicon Metal ``llama-server`` launch command."""
@@ -1201,6 +1309,7 @@ class LocalGGUFBackend(MacAgentBackend):
         self._backoff_idx = 0
         self._last_image = None
         self._last_timestamp_s = 0.0
+        self._active_zoom_bbox = None
 
         self._prompt_history = self._build_initial_prompt()
         self._multimodal_data = []
@@ -1472,6 +1581,7 @@ class LocalGGUFBackend(MacAgentBackend):
             height=self.target_size[1],
             coord_config=self.coord_config,
         )
+        action, self._active_zoom_bbox = _resolve_zoom_action_step(action, self._active_zoom_bbox)
 
         # Anti-deadlock dual-silence rule: override <|sleep|> -> 30s <|wait|> when goals remain
         if mode == "wait":
@@ -1519,7 +1629,7 @@ class LocalGGUFBackend(MacAgentBackend):
             action=action,
             action_text=action_text,
             action_seq=action_seq,
-            needs_fresh_frame=(action is not None),
+            needs_fresh_frame=(action is not None and action.action_type not in _NON_GUARD_ACTIONS),
             compacted=compacted,
             vis_tokens_fed=vis_tokens_fed,
             vis_tokens_dense=dense_vis,
@@ -1527,6 +1637,152 @@ class LocalGGUFBackend(MacAgentBackend):
             decode_ms=float(decode_ms),
             next_wait_sec=float(next_wait_sec),
             compaction_ms=float(compaction_ms),
+        )
+
+    def step_zoom(
+        self,
+        bbox: Tuple[float, float, float, float],
+        crop_image: Image.Image,
+        timestamp_s: float,
+        *,
+        ack_id: Optional[int] = None,
+        on_token: Optional[Callable[[str, str], None]] = None,
+    ) -> BackendTurn:
+        """Feed an isolated Option A high-res zoom crop without mutating ``GridPixelGate``."""
+        x1, y1, x2, y2 = [float(c) for c in bbox]
+        if max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.0:
+            norm_bbox = (x1 / 1000.0, y1 / 1000.0, x2 / 1000.0, y2 / 1000.0)
+            i_bbox = (int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2)))
+        else:
+            norm_bbox = (x1, y1, x2, y2)
+            i_bbox = (
+                int(round(x1 * 1000.0)),
+                int(round(y1 * 1000.0)),
+                int(round(x2 * 1000.0)),
+                int(round(y2 * 1000.0)),
+            )
+        self._active_zoom_bbox = norm_bbox
+        self._last_timestamp_s = float(timestamp_s)
+
+        zoom_size = (
+            crop_image.size
+            if (crop_image.size[0] % 128 == 0 and crop_image.size[1] % 32 == 0)
+            else DEFAULT_ZOOM_SIZE
+        )
+        b64_jpeg = encode_frame_jpeg_b64(
+            crop_image,
+            target_size=zoom_size,
+            quality=max(self.jpeg_quality, 90),
+        )
+        k = int(ack_id) if ack_id is not None else self._next_ack_id
+        if ack_id is None:
+            self._next_ack_id += 1
+        header = (
+            f"{format_timestamp(timestamp_s)}"
+            f"[ack #{k}: zoom_ready bbox=({i_bbox[0]},{i_bbox[1]},{i_bbox[2]},{i_bbox[3]})]"
+        )
+        zoom_vis_tokens = (zoom_size[1] // 32) * (zoom_size[0] // 32)
+        img_id: Optional[int] = None
+        if self.provider == "llama_cpp" and self.api_mode == "completion":
+            img_id = self._next_img_id
+            self._next_img_id += 1
+            self._multimodal_data.append(b64_jpeg)
+            self._prompt_history += f"{header}{self._media_marker}"
+        else:
+            self._prompt_history += header
+        self._estimated_tokens += self._estimate_text_tokens(header) + zoom_vis_tokens
+        self._reset_backoff()
+
+        if self.provider == "ollama":
+            content, stopping_word, kv_len, decode_ms = self._infer_ollama_generate(
+                self._prompt_history,
+                b64_jpeg=b64_jpeg,
+            )
+        elif self.api_mode == "openai":
+            self._openai_messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": header},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_jpeg}"}},
+                    ],
+                }
+            )
+            payload: Dict[str, Any] = {
+                "model": self.ollama_model if self.provider == "ollama" else "skyduplex",
+                "messages": self._openai_messages,
+                "max_tokens": self.max_tokens,
+                "temperature": self.temperature,
+                "stop": list(SKYDUPLEX_STOP_SEQUENCES),
+                "cache_prompt": True,
+                "id_slot": 0,
+            }
+            t0 = time.perf_counter()
+            status_code, body = _http_request_json(
+                "POST",
+                f"{self.base_url}/v1/chat/completions",
+                payload,
+                timeout_s=self.request_timeout_s,
+            )
+            decode_ms = (time.perf_counter() - t0) * 1000.0
+            if status_code != 200:
+                raise RuntimeError(f"/v1/chat/completions zoom failed ({status_code}): {body}")
+            choices = body.get("choices") or [{}]
+            first = choices[0] if isinstance(choices[0], dict) else {}
+            msg = first.get("message") if isinstance(first.get("message"), dict) else {}
+            content = str(msg.get("content", ""))
+            stopping_word = str(first.get("stopping_word") or body.get("stopping_word") or "")
+            usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+            kv_len = int(usage.get("total_tokens", 0) or self._estimated_tokens)
+        else:
+            content, stopping_word, kv_len, decode_ms = self._infer_llama_completion(
+                self._prompt_history,
+                b64_jpeg=b64_jpeg,
+                img_id=img_id,
+            )
+
+        raw_text = content + stopping_word if (stopping_word and not content.endswith(stopping_word)) else content
+        mode, stop_reason, think, text, action, action_text, note_text = _parse_model_turn(
+            content,
+            stopping_word=stopping_word,
+            width=self.target_size[0],
+            height=self.target_size[1],
+            coord_config=self.coord_config,
+        )
+        action, self._active_zoom_bbox = _resolve_zoom_action_step(action, self._active_zoom_bbox)
+        if note_text:
+            self._progress_note = note_text
+        if raw_text:
+            self._prompt_history += raw_text
+            if self.api_mode == "openai":
+                self._openai_messages.append({"role": "assistant", "content": raw_text})
+        self._estimated_tokens = max(kv_len, self._estimated_tokens + self._estimate_text_tokens(raw_text))
+        if on_token is not None and raw_text:
+            on_token(raw_text, mode)
+
+        action_seq: Optional[int] = None
+        if action is not None:
+            action_seq = self._next_action_seq
+            self._next_action_seq += 1
+
+        return BackendTurn(
+            timestamp_s=float(timestamp_s),
+            mode=mode,
+            stop_reason=stop_reason,
+            think=think,
+            text=text,
+            raw_text=raw_text,
+            action=action,
+            action_text=action_text,
+            action_seq=action_seq,
+            needs_fresh_frame=(action is not None and action.action_type not in _NON_GUARD_ACTIONS),
+            compacted=False,
+            vis_tokens_fed=zoom_vis_tokens,
+            vis_tokens_dense=zoom_vis_tokens,
+            kv_len=int(self._estimated_tokens),
+            decode_ms=float(decode_ms),
+            next_wait_sec=float(BACKOFF_SCHEDULE_SEC[0]),
+            compaction_ms=0.0,
         )
 
     def verify_action(
@@ -1777,10 +2033,68 @@ class LocalPyTorchBackend(MacAgentBackend):
             action=res.action,
             action_text=res.action_text,
             action_seq=action_seq,
-            needs_fresh_frame=(res.action is not None),
+            needs_fresh_frame=(res.action is not None and res.action.action_type not in _NON_GUARD_ACTIONS),
             compacted=bool(res.compacted),
             vis_tokens_fed=int(self._session.cum_vis_fed) - prev_fed,
             vis_tokens_dense=int(self._session.cum_vis_dense) - prev_dense,
+            kv_len=int(res.kv_len),
+            decode_ms=float(res.decode_ms),
+            next_wait_sec=float(res.next_wait_sec),
+            compaction_ms=float(res.compaction_ms),
+        )
+
+    def step_zoom(
+        self,
+        bbox: Tuple[float, float, float, float],
+        crop_image: Image.Image,
+        timestamp_s: float,
+        *,
+        ack_id: Optional[int] = None,
+        on_token: Optional[Callable[[str, str], None]] = None,
+    ) -> BackendTurn:
+        if self._session is None:
+            raise RuntimeError("LocalPyTorchBackend is not connected; call connect() first.")
+        prev_fed = int(self._session.cum_vis_fed)
+        tok_cb = None
+        if on_token is not None:
+
+            def _wrapped_cb(_tok_id: int, piece: str, _elapsed: float) -> None:
+                on_token(piece, "text")
+
+            tok_cb = _wrapped_cb
+
+        zoom_size = (
+            crop_image.size
+            if (crop_image.size[0] % 128 == 0 and crop_image.size[1] % 32 == 0)
+            else DEFAULT_ZOOM_SIZE
+        )
+        res = self._session.step_zoom(
+            bbox,
+            crop_image,
+            timestamp_sec=float(timestamp_s),
+            ack_id=ack_id,
+            target_size=zoom_size,
+            on_token=tok_cb,
+        )
+        action_seq: Optional[int] = None
+        if res.action is not None:
+            action_seq = self._next_action_seq
+            self._next_action_seq += 1
+        vis_fed = int(self._session.cum_vis_fed) - prev_fed
+        return BackendTurn(
+            timestamp_s=float(res.timestamp_sec),
+            mode=str(res.mode),
+            stop_reason=str(res.stop_reason),
+            think=str(res.think),
+            text=str(res.text),
+            raw_text=str(res.raw_text),
+            action=res.action,
+            action_text=res.action_text,
+            action_seq=action_seq,
+            needs_fresh_frame=(res.action is not None and res.action.action_type not in _NON_GUARD_ACTIONS),
+            compacted=bool(res.compacted),
+            vis_tokens_fed=vis_fed,
+            vis_tokens_dense=vis_fed,
             kv_len=int(res.kv_len),
             decode_ms=float(res.decode_ms),
             next_wait_sec=float(res.next_wait_sec),

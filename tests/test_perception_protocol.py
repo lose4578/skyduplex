@@ -1686,8 +1686,8 @@ def test_p0_p1_atomic_act_eos_note_reset_and_s4_compaction_format() -> None:
         protocol_tokens=pt,
     )
     dec_empty = "".join(tok.convert_ids_to_tokens(i) for i in pref_empty.token_ids)
-    assert "[Goal Stack (verbatim)]\n- (none)\n" in dec_empty
-    assert "[Action Receipt Ledger]\n(no prior actions)\n" in dec_empty
+    assert "[GOAL_STACK]\n(none)\n[/GOAL_STACK]\n" in dec_empty
+    assert "[ACTION_LEDGER]\n(none)\n[/ACTION_LEDGER]\n" in dec_empty
     assert "<note>Opened settings tab.</note>" in dec_empty
 
     pref_filled = comp.build_prefix(
@@ -1701,8 +1701,8 @@ def test_p0_p1_atomic_act_eos_note_reset_and_s4_compaction_format() -> None:
         protocol_tokens=pt,
     )
     dec_filled = "".join(tok.convert_ids_to_tokens(i) for i in pref_filled.token_ids)
-    assert "[Goal Stack (verbatim)]\n- Ship OSS release\n" in dec_filled
-    assert "[Action Receipt Ledger]\n[ack #1: dispatched] t=1200ms click(500,300)\n" in dec_filled
+    assert "[GOAL_STACK]\n- Ship OSS release\n[/GOAL_STACK]\n" in dec_filled
+    assert "[ACTION_LEDGER]\n[ack #1: dispatched] t=1200ms click(500,300)\n[/ACTION_LEDGER]\n" in dec_filled
 
     # 6. DualSilenceController.next_wait_delay_sec + start_session() full state reset + compaction_ms telemetry
     sil = DualSilenceController()

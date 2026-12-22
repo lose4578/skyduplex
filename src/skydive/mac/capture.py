@@ -30,6 +30,41 @@ from skydive.protocol.ir import ActionStep
 MERGED_PATCH_PIXELS: int = 32
 QUAD_WIDTH_PIXELS: int = 128
 DEFAULT_TARGET_SIZE: Tuple[int, int] = (1280, 704)
+DEFAULT_ZOOM_SIZE: Tuple[int, int] = (512, 512)
+
+
+def crop_norm_bbox(
+    image: Image.Image,
+    bbox: Tuple[float, float, float, float],
+    *,
+    target_size: Optional[Tuple[int, int]] = DEFAULT_ZOOM_SIZE,
+) -> Image.Image:
+    """Crop a normalized ``[0, 1]`` (or ``0..1000``) bounding box from a high-res raw frame.
+
+    Designed for Option A native region zoom (``zoom(x1,y1,x2,y2)``) on macOS Retina / 4K
+    displays: crops directly from the unscaled raw screenshot before resizing to a
+    ``128x32``-aligned high-res canvas (default ``512x512`` = ``16x16`` patches).
+    """
+    x1, y1, x2, y2 = [float(c) for c in bbox]
+    if max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.0:
+        x1, y1, x2, y2 = x1 / 1000.0, y1 / 1000.0, x2 / 1000.0, y2 / 1000.0
+    x1 = min(1.0, max(0.0, x1))
+    y1 = min(1.0, max(0.0, y1))
+    x2 = min(1.0, max(0.0, x2))
+    y2 = min(1.0, max(0.0, y2))
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError(f"Invalid zoom bbox {bbox!r}: expected x1 < x2 and y1 < y2")
+
+    rgb = image.convert("RGB") if image.mode != "RGB" else image
+    w, h = rgb.size
+    left = max(0, min(w - 1, int(round(x1 * w))))
+    top = max(0, min(h - 1, int(round(y1 * h))))
+    right = max(left + 1, min(w, int(round(x2 * w))))
+    bottom = max(top + 1, min(h, int(round(y2 * h))))
+    cropped = rgb.crop((left, top, right, bottom))
+    if target_size is None:
+        return cropped
+    return resize_to_grid(cropped, target_size=target_size)
 
 
 def validate_target_size(target_size: Tuple[int, int]) -> Tuple[int, int]:
@@ -134,6 +169,7 @@ class MacScreenCapturer:
         self._quartz_mod: Optional[Any] = None
         self._mss_ctx: Optional[Any] = None
         self._screencapture_bin: Optional[str] = None
+        self.last_raw_image: Optional[Image.Image] = None
         self.backend = self._resolve_backend(backend)
 
         # Windows that must never reach the model (e.g. the ``--viz`` overlay).
@@ -367,10 +403,29 @@ class MacScreenCapturer:
         *,
         target_size: Optional[Tuple[int, int]] = None,
     ) -> Image.Image:
-        """Capture one frame and pure-scale ``BICUBIC`` resize to exact ``128x32`` grid."""
+        """Capture one frame and pure-scale ``BICUBIC`` resize to exact ``128x32`` grid.
+
+        Caches the full-resolution unscaled screenshot on :attr:`last_raw_image` so
+        ``zoom(x1,y1,x2,y2)`` crops preserve native Retina / 4K pixel sharpness.
+        """
         size = self.target_size if target_size is None else validate_target_size(target_size)
         raw = self.capture_raw()
+        self.last_raw_image = raw
         return resize_to_grid(raw, target_size=size)
+
+    def crop_last_raw(
+        self,
+        bbox: Tuple[float, float, float, float],
+        *,
+        fallback_image: Optional[Image.Image] = None,
+        target_size: Optional[Tuple[int, int]] = DEFAULT_ZOOM_SIZE,
+    ) -> Image.Image:
+        """Crop ``bbox`` from the latest native Retina raw screenshot (or ``fallback_image``)."""
+        src = self.last_raw_image if self.last_raw_image is not None else fallback_image
+        if src is None:
+            src = self.capture_raw()
+            self.last_raw_image = src
+        return crop_norm_bbox(src, bbox, target_size=target_size)
 
     def close(self) -> None:
         if self._mss_ctx is not None:

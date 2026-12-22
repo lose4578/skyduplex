@@ -35,7 +35,18 @@ from skydive.protocol.ir import (
     CoordFormat,
     CoordOrder,
     TrajectoryIR,
+    map_zoom_to_global,
     parse_action_text,
+)
+from skydive.protocol.rendering import (
+    DEFAULT_GUI_SYSTEM_PROMPT,
+    DEFAULT_PROACTIVE_SYSTEM_PROMPT,
+    build_deterministic_progress_note,
+    render_action_ledger_section,
+    render_compaction_prefix_before_visual,
+    render_dialogue_history_section,
+    render_goal_stack_section,
+    render_system_prefix,
 )
 from skydive.protocol.ticks import (
     AckStatus,
@@ -154,6 +165,14 @@ __all__ = [
     "CoordOrder",
     "TrajectoryIR",
     "parse_action_text",
+    # rendering
+    "DEFAULT_GUI_SYSTEM_PROMPT",
+    "DEFAULT_PROACTIVE_SYSTEM_PROMPT",
+    "build_deterministic_progress_note",
+    "render_action_ledger_section",
+    "render_compaction_prefix_before_visual",
+    "render_goal_stack_section",
+    "render_system_prefix",
     # ticks
     "AckStatus",
     "TickSegment",

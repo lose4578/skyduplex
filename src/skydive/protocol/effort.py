@@ -235,15 +235,20 @@ def encode_think_block_with_loss_mask(
     enable_thinking: Optional[bool] = None,
     model_family: ModelFamily = "qwen4",
     compact_streaming: bool = False,
+    streaming_decision: bool = False,
 ) -> Tuple[List[int], List[float]]:
     """Encode `<think>...</think>` with exact native prefill vs trainable loss weights.
 
-    - `qwen4`: matches `Qwen4ChatEncoder._render_assistant()` (`encoding_qwen4.py` L429-443)
-      byte-for-byte (`<think>` = `0.0`, `</think>` = `0.0` iff `effort == "off"` and empty,
-      else `1.0` for adaptive 0-CoT short-circuit under `low`/`high`/`xhigh`).
+    - `qwen4` chat mode (`streaming_decision=False`): matches `Qwen4ChatEncoder._render_assistant()`
+      (`encoding_qwen4.py` L429-443) byte-for-byte (`<think>` = `0.0`, `</think>` = `0.0` iff
+      `effort == "off"` and empty, else `1.0` for adaptive 0-CoT short-circuit under `low`/`high`/`xhigh`).
+    - `qwen4` streaming decision mode (`streaming_decision=True`, `P0-11`): the live streaming runner
+      does NOT prefill `<think>` (the model itself decides between `<think>`, `<|wait|>`, `<|sleep|>`,
+      `<|act|>`, `<|say|>`), so `<think>` MUST carry `trainable=True` (`loss = 1.0`, or `0.20` on S3 fork)
+      and `</think>` also carries `trainable=True` so every decision boundary has non-zero gradient!
     - `qwen3_5`: forbids `reasoning_effort != None`; uses strictly native `enable_thinking`
       (`False` + empty -> prefilled `<think>\\n\\n</think>\\n\\n` `0.0`; `True` -> `<think>\\n`
-      `0.0` + reasoning/close `1.0`).
+      `0.0` + reasoning/close `1.0`, or `trainable=True` on `<think>` when `streaming_decision=True`).
     """
     body = reasoning_text.strip()
     ids: List[int] = []
@@ -257,15 +262,26 @@ def encode_think_block_with_loss_mask(
     if model_family == "qwen4":
         eff = normalize_reasoning_effort(reasoning_effort, enable_thinking=enable_thinking)
         thinking_off = eff == "off"
-        _add(THINK_OPEN, allow_special=True, trainable=False)
+        open_trainable = bool(streaming_decision)
+        close_trainable = True if streaming_decision else (not (thinking_off and not body))
+        _add(THINK_OPEN, allow_special=True, trainable=open_trainable)
         if body:
             _add(body, allow_special=False, trainable=True)
-        _add(THINK_CLOSE, allow_special=True, trainable=not (thinking_off and not body))
+        _add(THINK_CLOSE, allow_special=True, trainable=close_trainable)
         return ids, weights
 
     validate_effort_for_model_family(reasoning_effort, "qwen3_5", enable_thinking=enable_thinking)
     thinking_off = enable_thinking is False
     tail_nl = "" if compact_streaming else "\n\n"
+    if streaming_decision:
+        if body:
+            _add(f"{THINK_OPEN}\n", allow_special=True, trainable=True)
+            _add(body, allow_special=False, trainable=True)
+            _add(f"\n{THINK_CLOSE}{tail_nl}", allow_special=True, trainable=True)
+        else:
+            _add(f"{THINK_OPEN}\n\n{THINK_CLOSE}{tail_nl}", allow_special=True, trainable=True)
+        return ids, weights
+
     if thinking_off and not body:
         _add(f"{THINK_OPEN}\n\n{THINK_CLOSE}{tail_nl}", allow_special=True, trainable=False)
         return ids, weights

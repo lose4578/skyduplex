@@ -63,6 +63,7 @@ from skydive.server.protocol import (
     TokenMessage,
     TurnMessage,
     UserInputMessage,
+    ZoomCropMessage,
     decode_frame_b64,
     decode_message,
     encode_message,
@@ -665,6 +666,8 @@ def _force_compact_transformers_session(session: Any) -> Tuple[bool, int, int]:
         reason="manual_control",
         reasoning_effort=runner.config.reasoning_effort,
         model_family=runner.config.model_family,
+        completed_goals=getattr(runner, "completed_goals", ()),
+        dialogue_lines=getattr(runner, "dialogue_history", ()),
     )
     runner.cursor.cursor = prefix.next_cursor
     runner.cursor.seq_pos = prefix.next_seq_pos
@@ -1381,14 +1384,14 @@ class SkyDuplexWSServer:
                     if action_obj is not None:
                         action_seq_counter += 1
                         action_seq = action_seq_counter
-                        pending_actions[action_seq] = action_obj
+                        atype = getattr(action_obj, "action_type", None)
+                        needs_fresh_frame = atype not in ("terminate", "refuse", "zoom")
+                        if needs_fresh_frame:
+                            pending_actions[action_seq] = action_obj
                         action_dict = (
                             action_obj.to_dict()
                             if hasattr(action_obj, "to_dict")
                             else dict(action_obj)
-                        )
-                        needs_fresh_frame = (
-                            getattr(action_obj, "action_type", None) != "terminate"
                         )
 
                     await self._send_msg(
@@ -1412,6 +1415,115 @@ class SkyDuplexWSServer:
                             decode_ms=decode_ms_out,
                             compaction_ms=comp_ms_out,
                             next_wait_sec=next_wait_out,
+                        ),
+                    )
+                    continue
+
+                # 8. zoom_crop -> live token* + turn (Option A native active foveation)
+                if isinstance(msg, ZoomCropMessage):
+                    try:
+                        crop_img = decode_frame_b64(msg.data_b64, fmt=msg.format)
+                    except ProtocolError as exc:
+                        await self._send_msg(ws, ErrorMessage(code="invalid_frame", message=str(exc)))
+                        continue
+
+                    if not hasattr(session, "step_zoom") or not callable(session.step_zoom):
+                        await self._send_msg(
+                            ws,
+                            ErrorMessage(
+                                code="zoom_unsupported",
+                                message=f"Engine {self.config.engine!r} session does not support zoom_crop.",
+                            ),
+                        )
+                        continue
+
+                    loop = asyncio.get_running_loop()
+                    token_queue_z: asyncio.Queue[Optional[TokenMessage]] = asyncio.Queue()
+
+                    async def _zoom_token_forwarder() -> None:
+                        while True:
+                            tok_msg = await token_queue_z.get()
+                            if tok_msg is None:
+                                break
+                            await self._send_msg(ws, tok_msg)
+
+                    z_forwarder = asyncio.create_task(_zoom_token_forwarder())
+                    try:
+                        tracker_z = _TokenModeTracker()
+
+                        def _on_zoom_token(_tid: int, piece: str, _ts: float) -> None:
+                            mode_now = tracker_z.update(piece)
+                            loop.call_soon_threadsafe(
+                                token_queue_z.put_nowait,
+                                TokenMessage(seq=msg.seq, piece=piece, mode=mode_now),
+                            )
+
+                        def _run_zoom_step() -> Tuple[Any, int]:
+                            prev_fed = int(getattr(session, "cum_vis_fed", 0))
+                            res = session.step_zoom(
+                                tuple(msg.bbox),
+                                crop_img,
+                                timestamp_sec=msg.timestamp_s,
+                                ack_id=msg.ack_id,
+                                on_token=_on_zoom_token,
+                            )
+                            fed = int(getattr(session, "cum_vis_fed", prev_fed)) - prev_fed
+                            return res, fed
+
+                        if self.config.engine == "transformers":
+                            async with self._inference_lock:
+                                z_res, z_vis_fed = await asyncio.to_thread(_run_zoom_step)
+                        else:
+                            z_res, z_vis_fed = await asyncio.to_thread(_run_zoom_step)
+                    except Exception as exc:
+                        await token_queue_z.put(None)
+                        await z_forwarder
+                        await self._send_msg(
+                            ws, ErrorMessage(code="zoom_error", message=str(exc))
+                        )
+                        continue
+                    else:
+                        await token_queue_z.put(None)
+                        await z_forwarder
+
+                    z_action = z_res.action
+                    z_action_dict: Optional[Dict[str, Any]] = None
+                    z_action_seq: Optional[int] = None
+                    z_needs_fresh = False
+                    if z_action is not None:
+                        action_seq_counter += 1
+                        z_action_seq = action_seq_counter
+                        z_atype = getattr(z_action, "action_type", None)
+                        z_needs_fresh = z_atype not in ("terminate", "refuse", "zoom")
+                        if z_needs_fresh:
+                            pending_actions[z_action_seq] = z_action
+                        z_action_dict = (
+                            z_action.to_dict()
+                            if hasattr(z_action, "to_dict")
+                            else dict(z_action)
+                        )
+
+                    await self._send_msg(
+                        ws,
+                        TurnMessage(
+                            seq=msg.seq,
+                            timestamp_s=float(z_res.timestamp_sec),
+                            mode=str(z_res.mode),
+                            stop_reason=str(z_res.stop_reason),
+                            think=str(z_res.think),
+                            text=str(z_res.text),
+                            raw_text=str(z_res.raw_text),
+                            action=z_action_dict,
+                            action_text=z_res.action_text,
+                            action_seq=z_action_seq,
+                            needs_fresh_frame=z_needs_fresh,
+                            compacted=bool(z_res.compacted),
+                            vis_tokens_fed=int(z_vis_fed),
+                            vis_tokens_dense=int(z_vis_fed),
+                            kv_len=int(z_res.kv_len),
+                            decode_ms=float(z_res.decode_ms),
+                            compaction_ms=float(z_res.compaction_ms),
+                            next_wait_sec=float(z_res.next_wait_sec),
                         ),
                     )
                     continue

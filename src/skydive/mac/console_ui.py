@@ -47,6 +47,11 @@ ACTION_ICONS = {
     "hotkey": "command",
     "select": "character.cursor.ibeam",
     "terminate": "checkmark.circle",
+    "refuse": "hand.raised",
+    "zoom": "magnifyingglass",
+    "zoom_click": "cursorarrow.click",
+    "zoom_double_click": "cursorarrow.click.2",
+    "zoom_right_click": "cursorarrow.click",
 }
 
 HOLD_TEXT = {
@@ -70,6 +75,10 @@ def outcome_badge(outcome: Optional[str], guard: Optional[str], error: Optional[
         return "Dry-run", "dry"
     if outcome == "terminate":
         return "Done", "ok"
+    if outcome == "refuse":
+        return "Refused", "bad"
+    if outcome == "zoom":
+        return "Zoom", "dry"
     if outcome == "declined":
         return "Declined", "bad"
     if outcome == "error":

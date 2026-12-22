@@ -37,7 +37,18 @@ FRAMES_DIR = "frames"
 REPLAY_FILE = "replay.html"
 RECORD_FORMAT_VERSION = 1
 
-_POINT_ACTIONS = {"click", "double_click", "right_click", "middle_click", "move", "select", "click_and_type"}
+_POINT_ACTIONS = {
+    "click",
+    "double_click",
+    "right_click",
+    "middle_click",
+    "move",
+    "select",
+    "click_and_type",
+    "zoom_click",
+    "zoom_double_click",
+    "zoom_right_click",
+}
 _TEXT_ACTIONS = {"type", "key", "hotkey"}
 _FRAME_PATH_RE = re.compile(r"^frames/[A-Za-z0-9_.-]+\.jpg$")
 
@@ -65,6 +76,10 @@ def classify_outcome(
         return None
     if action_type == "terminate":
         return "terminate"
+    if action_type == "refuse":
+        return "refuse"
+    if action_type == "zoom":
+        return "zoom"
     if guard_status == "declined_risky":
         return "declined"
     if dispatched:
@@ -92,6 +107,8 @@ def describe_action(
         kind = "drag"
     elif atype == "scroll":
         kind = "scroll"
+    elif atype == "zoom":
+        kind = "zoom"
     elif atype in _POINT_ACTIONS:
         kind = "point"
     elif atype in _TEXT_ACTIONS:
@@ -114,6 +131,11 @@ def describe_action(
         label = f"dx={params.get('dx', 0)} dy={params.get('dy', params.get('amount', -300))}"
     elif atype == "terminate":
         label = str(params.get("status", "success"))
+    elif atype == "refuse":
+        label = str(params.get("reason", "refused"))
+    elif atype == "zoom" and action.bbox is not None:
+        x1, y1, x2, y2 = [int(round(v * 1000.0)) for v in action.bbox]
+        label = f"({x1},{y1},{x2},{y2})"
 
     out: Dict[str, Any] = {"type": atype, "kind": kind, "label": label, "params": params}
     if action.x is not None and action.y is not None:

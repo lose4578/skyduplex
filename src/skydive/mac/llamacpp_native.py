@@ -977,11 +977,25 @@ class MtmdStaticPairViT:
     unchanged, normalizes with mean/std 0.5 and feeds the static ``[I, I]`` temporal pair.
     """
 
-    def __init__(self, engine: LlamaCppEngine, model_id: str = "mtmd") -> None:
+    def __init__(
+        self,
+        engine: LlamaCppEngine,
+        model_id: str = "mtmd",
+        *,
+        pixel_pregate_max_diff: int = 2,
+    ) -> None:
         self.engine = engine
         self.model_id = model_id
         self.device = torch.device("cpu")
         self.dtype = torch.float32
+        self.pixel_pregate_max_diff: int = max(0, int(pixel_pregate_max_diff))
+        self._last_pregate_rgb: Optional[np.ndarray] = None
+        self._last_pregate_embeds: Optional[torch.Tensor] = None
+        self.pregate_skips: int = 0
+
+    def reset_pregate(self) -> None:
+        self._last_pregate_rgb = None
+        self._last_pregate_embeds = None
 
     @staticmethod
     def prepare_rgb(
@@ -1001,7 +1015,23 @@ class MtmdStaticPairViT:
         target_size: Optional[Tuple[int, int]] = None,
     ) -> torch.Tensor:
         rgb = self.prepare_rgb(frame, preset=preset, target_size=target_size)
-        return torch.from_numpy(self.engine.encode_image(rgb))
+        if (
+            self.pixel_pregate_max_diff > 0
+            and self._last_pregate_rgb is not None
+            and self._last_pregate_embeds is not None
+            and rgb.shape == self._last_pregate_rgb.shape
+        ):
+            max_diff = int(
+                np.max(np.abs(rgb.astype(np.int16) - self._last_pregate_rgb.astype(np.int16)))
+            )
+            if max_diff <= self.pixel_pregate_max_diff:
+                self.pregate_skips += 1
+                return self._last_pregate_embeds
+        emb = torch.from_numpy(self.engine.encode_image(rgb))
+        if self.pixel_pregate_max_diff > 0:
+            self._last_pregate_rgb = rgb.copy()
+            self._last_pregate_embeds = emb
+        return emb
 
     def encode_batch(
         self,

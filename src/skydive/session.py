@@ -28,7 +28,7 @@ from skydive.protocol.effort import (
     normalize_reasoning_effort,
     validate_effort_for_model_family,
 )
-from skydive.protocol.ir import ActionStep
+from skydive.protocol.ir import ActionStep, ActionType
 from skydive.protocol.tokens import (
     ACT_END,
     ACT_START,
@@ -460,6 +460,17 @@ class StreamSession:
         else:
             next_wait_sec = self.next_wait_sec
 
+        resolved_action = out.parsed_action
+        if resolved_action is not None and hasattr(self._runner, "resolve_action_to_global"):
+            if resolved_action.action_type in (
+                ActionType.ZOOM_CLICK.value,
+                ActionType.ZOOM_DOUBLE_CLICK.value,
+                ActionType.ZOOM_RIGHT_CLICK.value,
+            ):
+                resolved_action = self._runner.resolve_action_to_global(resolved_action, clear_zoom=True)
+            elif resolved_action.action_type != ActionType.ZOOM.value:
+                self._runner.active_zoom_bbox = None
+
         return StepResult(
             timestamp_sec=ts,
             mode=out.mode,
@@ -467,12 +478,87 @@ class StreamSession:
             raw_text=out.generated_text,
             think=think,
             text=text,
-            action=out.parsed_action,
+            action=resolved_action,
             action_text=action_text,
             gate_decision=gate_decision,
             compacted=compacted,
             decode_ms=float(out.decode_ms),
             compaction_ms=compaction_ms,
+            kv_len=self.kv_len,
+            next_wait_sec=next_wait_sec,
+        )
+
+    def step_zoom(
+        self,
+        bbox: Tuple[float, float, float, float],
+        crop_frame: ImageInput,
+        timestamp_sec: Optional[float] = None,
+        *,
+        ack_id: Optional[int] = None,
+        target_size: Optional[Tuple[int, int]] = (512, 512),
+        external_event_pending: Optional[Callable[[], bool]] = None,
+        on_token: Optional[Callable[[int, str, float], None]] = None,
+    ) -> StepResult:
+        """Feed an isolated Option A high-res zoom crop (``<|image_pad|>``) and decode the follow-up turn.
+
+        Never overwrites ``DualKeyBeliefGate.belief_ref`` or ``last_seen_frame_embeds``.
+        Deterministically maps any follow-up ``zoom_*click(u,v)`` back to global ``[0, 1]`` coords.
+        """
+        if not self._started:
+            raise RuntimeError("StreamSession must be started with at least one frame before step_zoom().")
+        crop_img = _normalize_image_input(crop_frame)
+        ts = self._resolve_timestamp(timestamp_sec)
+
+        if self._runner.vit is None:
+            raise RuntimeError("Runner has no ViT encoder available to encode zoom crop.")
+        eff_size = target_size if target_size is not None else crop_img.size
+        zoom_embeds = self._runner.vit.encode_frame(crop_img, target_size=eff_size)
+        self._runner.ingest_zoom_observation(
+            zoom_embeds=zoom_embeds,
+            bbox=bbox,
+            timestamp_sec=ts,
+            ack_id=ack_id,
+        )
+        self.cum_vis_fed += int(zoom_embeds.shape[0] * zoom_embeds.shape[1])
+
+        out = self._runner.decode_micro_turn(
+            external_event_pending=external_event_pending,
+            temperature=self._temperature,
+            on_token=on_token,
+        )
+        think, text, action_text = _extract_turn_fields(out, self._runner.config.coord_config)
+        resolved_action = out.parsed_action
+        if resolved_action is not None and hasattr(self._runner, "resolve_action_to_global"):
+            if resolved_action.action_type in (
+                ActionType.ZOOM_CLICK.value,
+                ActionType.ZOOM_DOUBLE_CLICK.value,
+                ActionType.ZOOM_RIGHT_CLICK.value,
+            ):
+                resolved_action = self._runner.resolve_action_to_global(resolved_action, clear_zoom=True)
+            elif resolved_action.action_type != ActionType.ZOOM.value:
+                self._runner.active_zoom_bbox = None
+
+        if out.silence_transition is not None:
+            if out.silence_transition.next_heartbeat_delay_sec is not None:
+                next_wait_sec = float(out.silence_transition.next_heartbeat_delay_sec)
+            else:
+                next_wait_sec = 0.0
+        else:
+            next_wait_sec = self.next_wait_sec
+
+        return StepResult(
+            timestamp_sec=ts,
+            mode=out.mode,
+            stop_reason=out.stop_reason,
+            raw_text=out.generated_text,
+            think=think,
+            text=text,
+            action=resolved_action,
+            action_text=action_text,
+            gate_decision=None,
+            compacted=bool(out.compacted),
+            decode_ms=float(out.decode_ms),
+            compaction_ms=float(getattr(out, "compaction_ms", 0.0)),
             kv_len=self.kv_len,
             next_wait_sec=next_wait_sec,
         )

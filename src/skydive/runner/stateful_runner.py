@@ -35,15 +35,17 @@ from skydive.protocol.effort import (
     build_streaming_system_prefix,
     validate_effort_for_model_family,
 )
-from skydive.protocol.ir import ActionStep, CoordConfig, parse_action_text
+from skydive.protocol.ir import ActionStep, ActionType, CoordConfig, map_zoom_to_global, parse_action_text
 from skydive.protocol.mrope import MRoPECursor, MRoPEMode, compute_sparse_mrope_positions
 from skydive.protocol.ticks import (
     AckStatus,
     TickSegment,
     build_ack_tick,
+    build_static_image_tokens,
     build_user_input_tick,
     build_visual_tick,
     build_wait_heartbeat_tick,
+    format_timestamp,
 )
 from skydive.protocol.tokens import (
     IMAGE_TOKEN_ID,
@@ -420,6 +422,9 @@ class StatefulSessionRunner:
         self.last_seen_frame_embeds: Optional[torch.Tensor] = None
         self.last_timestamp_sec: float = 0.0
         self.last_note: str = ""
+        self.completed_goals: List[str] = []
+        self.dialogue_history: List[str] = []
+        self.active_zoom_bbox: Optional[Tuple[float, float, float, float]] = None
 
     def _get_embed_layer(self) -> nn.Module:
         if hasattr(self.model, "get_input_embeddings"):
@@ -492,6 +497,9 @@ class StatefulSessionRunner:
         self._note_buffer = ""
         self.last_seen_frame_embeds = None
         self.last_note = ""
+        self.completed_goals.clear()
+        self.dialogue_history.clear()
+        self.active_zoom_bbox = None
         self.last_timestamp_sec = float(timestamp_sec)
         self.cursor.reset()
         self.gate.reset()
@@ -583,6 +591,8 @@ class StatefulSessionRunner:
             reason=reason,
             reasoning_effort=self.config.reasoning_effort,
             model_family=self.config.model_family,
+            completed_goals=self.completed_goals,
+            dialogue_lines=self.dialogue_history,
         )
         # Reset M-RoPE cursor & belief_ref synchronously and single-step Prefill the rebuilt prefix.
         self.cursor.cursor = prefix.next_cursor
@@ -601,6 +611,96 @@ class StatefulSessionRunner:
         )
         self.compactor.metrics.record_compaction(len(prefix.token_ids))
         return prefix
+
+    def ingest_zoom_observation(
+        self,
+        zoom_embeds: torch.Tensor,
+        bbox: Tuple[float, float, float, float],
+        timestamp_sec: float,
+        ack_id: Optional[int] = None,
+    ) -> TickSegment:
+        """Append an isolated Option A high-res zoom crop observation (``<|image_pad|>``).
+
+        Never overwrites ``DualKeyBeliefGate.belief_ref`` or ``last_seen_frame_embeds``.
+        Emits ``<t.t seconds>[ack #k: zoom_ready bbox=(x1,y1,x2,y2)]<|vision_start|><|image_pad|>...<|vision_end|>``
+        and stores normalized ``self.active_zoom_bbox`` for deterministic ``zoom_click`` -> global mapping.
+        """
+        if zoom_embeds.ndim != 3:
+            raise ValueError(f"Expected zoom_embeds [H, W, D], got {tuple(zoom_embeds.shape)}")
+        x1, y1, x2, y2 = [float(c) for c in bbox]
+        if max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.0:
+            norm_bbox = (x1 / 1000.0, y1 / 1000.0, x2 / 1000.0, y2 / 1000.0)
+            i_bbox = (int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2)))
+        else:
+            norm_bbox = (x1, y1, x2, y2)
+            i_bbox = (
+                int(round(x1 * 1000.0)),
+                int(round(y1 * 1000.0)),
+                int(round(x2 * 1000.0)),
+                int(round(y2 * 1000.0)),
+            )
+        if not (0.0 <= norm_bbox[0] < norm_bbox[2] <= 1.0 and 0.0 <= norm_bbox[1] < norm_bbox[3] <= 1.0):
+            raise ValueError(f"Invalid zoom bbox: {bbox}")
+
+        self.last_timestamp_sec = float(timestamp_sec)
+        self.silence.on_real_event()
+        self.active_zoom_bbox = norm_bbox
+
+        k = int(ack_id) if ack_id is not None else (len(self.guard.ledger) + 1)
+        header_txt = (
+            f"{format_timestamp(timestamp_sec)}"
+            f"[ack #{k}: zoom_ready bbox=({i_bbox[0]},{i_bbox[1]},{i_bbox[2]},{i_bbox[3]})]"
+        )
+        header_ids = [int(i) for i in self.tokenizer.encode(header_txt, add_special_tokens=False)]
+        h_z, w_z, d_z = zoom_embeds.shape
+        vis_tok_ids, vis_coords = build_static_image_tokens(h_z, w_z)
+        token_ids = header_ids + vis_tok_ids
+        tick = TickSegment(
+            tick_type="zoom_observation",
+            token_ids=token_ids,
+            ple_input_ids=list(token_ids),
+            visual_coords=vis_coords,
+            pad_count=0,
+            is_keyframe=False,
+            timestamp_sec=float(timestamp_sec),
+        )
+        flat_embeds = zoom_embeds.reshape(h_z * w_z, d_z).detach()
+        orig_grid_hw = self.cursor.grid_hw
+        try:
+            self.cursor.grid_hw = (max(orig_grid_hw[0], h_z), max(orig_grid_hw[1], w_z))
+            self.ingest_tick(tick, visual_embeds=flat_embeds)
+        finally:
+            self.cursor.grid_hw = orig_grid_hw
+        return tick
+
+    def resolve_action_to_global(self, step: ActionStep, *, clear_zoom: bool = True) -> ActionStep:
+        """Map Option A local ``zoom_*`` actions deterministically to global normalized coordinates."""
+        zoom_map = {
+            ActionType.ZOOM_CLICK.value: ActionType.CLICK.value,
+            ActionType.ZOOM_DOUBLE_CLICK.value: ActionType.DOUBLE_CLICK.value,
+            ActionType.ZOOM_RIGHT_CLICK.value: ActionType.RIGHT_CLICK.value,
+        }
+        if step.action_type not in zoom_map:
+            if clear_zoom and step.action_type != ActionType.ZOOM.value:
+                self.active_zoom_bbox = None
+            return step
+        if self.active_zoom_bbox is None:
+            raise RuntimeError(
+                f"Cannot resolve {step.action_type}: no active_zoom_bbox in session!"
+            )
+        if step.x is None or step.y is None:
+            raise ValueError(f"{step.action_type} requires local (x, y) coordinates")
+        gx, gy = map_zoom_to_global(step.x, step.y, self.active_zoom_bbox, local_scale=1.0)
+        if clear_zoom:
+            self.active_zoom_bbox = None
+        return ActionStep(
+            action_type=zoom_map[step.action_type],
+            width=step.width,
+            height=step.height,
+            x=gx,
+            y=gy,
+            params=dict(step.params),
+        )
 
     def ingest_tick(
         self,
@@ -735,21 +835,21 @@ class StatefulSessionRunner:
         """Append a streaming user-input tick, push onto verbatim goal stack, and optionally compact on goal switch."""
         self.last_timestamp_sec = float(timestamp_sec)
         had_prior_goal = len(self.silence.goal_stack) > 0
-        self.silence.push_goal(user_text)
-        tick = build_user_input_tick(timestamp_sec, user_text, self.tokenizer)
         if (
             had_prior_goal
             and self.last_seen_frame_embeds is not None
             and self.is_safe_point
-            and self.maybe_compact(
+        ):
+            # Compact PRIOR state before recording/appending the incoming live user utterance
+            # so the new utterance ALWAYS lands as the active trailing tick right after Section 5!
+            self.maybe_compact(
                 latest_frame_embeds=self.last_seen_frame_embeds,
                 timestamp_sec=timestamp_sec,
                 goal_switched=True,
             )
-            is not None
-        ):
-            # Goal is already preserved verbatim in Section 2 of the compacted prefix.
-            return tick
+        self.silence.push_goal(user_text)
+        self.dialogue_history.append(f"{format_timestamp(timestamp_sec)} User: {user_text}")
+        tick = build_user_input_tick(timestamp_sec, user_text, self.tokenizer)
         self.ingest_tick(tick)
         return tick
 

@@ -152,6 +152,30 @@ class ActionResultMessage(_BaseMessage):
 
 
 @dataclass
+class ZoomCropMessage(_BaseMessage):
+    """Option A native region-zoom high-res crop sent by the client in response to ``zoom(...)``."""
+
+    MSG_TYPE: ClassVar[str] = "zoom_crop"
+
+    seq: int
+    timestamp_s: float
+    bbox: List[float]
+    data_b64: str
+    format: str = "jpeg"
+    ack_id: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        self.seq = int(self.seq)
+        self.timestamp_s = float(self.timestamp_s)
+        if not isinstance(self.bbox, (list, tuple)) or len(self.bbox) != 4:
+            raise ProtocolError(f"ZoomCropMessage.bbox must have 4 floats, got {self.bbox!r}")
+        self.bbox = [float(v) for v in self.bbox]
+        self.data_b64 = str(self.data_b64)
+        self.format = str(self.format)
+        self.ack_id = int(self.ack_id) if self.ack_id is not None else None
+
+
+@dataclass
 class ControlMessage(_BaseMessage):
     """Session control command (`pause`, `resume`, `stop`, `reset`, `compact`)."""
 
@@ -334,6 +358,7 @@ ClientMessage = Union[
     FrameMessage,
     UserInputMessage,
     FreshFrameMessage,
+    ZoomCropMessage,
     ActionResultMessage,
     ControlMessage,
     PingMessage,
@@ -356,6 +381,7 @@ CLIENT_MESSAGE_TYPES: Dict[str, Type[_BaseMessage]] = {
     FrameMessage.MSG_TYPE: FrameMessage,
     UserInputMessage.MSG_TYPE: UserInputMessage,
     FreshFrameMessage.MSG_TYPE: FreshFrameMessage,
+    ZoomCropMessage.MSG_TYPE: ZoomCropMessage,
     ActionResultMessage.MSG_TYPE: ActionResultMessage,
     ControlMessage.MSG_TYPE: ControlMessage,
     PingMessage.MSG_TYPE: PingMessage,
@@ -532,6 +558,7 @@ __all__ = [
     "UserInputMessage",
     "VALID_CONTROL_COMMANDS",
     "VALID_ENGINE_NAMES",
+    "ZoomCropMessage",
     "decode_frame_b64",
     "decode_message",
     "encode_frame_jpeg_b64",

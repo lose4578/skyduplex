@@ -22,21 +22,29 @@ Blueprint §4.4 exact specification:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, List, Literal, Optional, Sequence, Tuple
 
 import torch
 
-from skydive.protocol.effort import ModelFamily, ReasoningEffort, build_streaming_system_prefix
+from skydive.protocol.effort import ModelFamily, ReasoningEffort
 from skydive.protocol.mrope import MRoPECursor, MRoPEMode
+from skydive.protocol.rendering import render_compaction_prefix_before_visual
 from skydive.protocol.ticks import build_visual_tick, full_grid_quad_coords
-from skydive.protocol.tokens import NOTE_END, NOTE_START, ProtocolTokens
+from skydive.protocol.tokens import ProtocolTokens
 from skydive.runner.guard import ActionLedgerEntry
+
+CompactionMode = Literal[
+    "c1_legacy_stale3",
+    "c2_watermark_rich_dialogue",
+    "c3_watermark_model_note",
+]
 
 
 @dataclass
 class CompactionConfig:
-    """Thresholds and budgets for `16K` single-step synchronous compaction."""
+    """Thresholds and budgets for `16K` single-step synchronous compaction (Ablation C `c1/c2/c3`)."""
 
+    compaction_mode: CompactionMode = "c1_legacy_stale3"
     context_window: int = 16384
     soft_watermark_ratio: float = 0.75  # 12,288 tokens
     hard_watermark_ratio: float = 0.95  # 15,564 tokens
@@ -45,6 +53,7 @@ class CompactionConfig:
     compact_on_goal_switch_after_stale: int = 2
     max_note_tokens: int = 150
     max_ledger_entries: int = 32
+    max_dialogue_entries: int = 32
 
     @property
     def soft_watermark_tokens(self) -> int:
@@ -53,6 +62,14 @@ class CompactionConfig:
     @property
     def hard_watermark_tokens(self) -> int:
         return int(self.context_window * self.hard_watermark_ratio)
+
+    @property
+    def preserves_dialogue_history(self) -> bool:
+        return self.compaction_mode in ("c2_watermark_rich_dialogue", "c3_watermark_model_note")
+
+    @property
+    def uses_model_generated_note(self) -> bool:
+        return self.compaction_mode == "c3_watermark_model_note"
 
 
 @dataclass
@@ -130,13 +147,18 @@ class SyncCompactor:
         if seq_len >= cfg.hard_watermark_tokens:
             return (True, "hard_watermark")
 
-        stale_limit = cfg.qwen4_max_stale_keyframes if is_qwen4 else cfg.max_stale_keyframes
-        stale_ready = stale_limit > 0 and stale_keyframes >= stale_limit
-        goal_switch_ready = (
-            goal_switched
-            and cfg.compact_on_goal_switch_after_stale > 0
-            and stale_keyframes >= cfg.compact_on_goal_switch_after_stale
-        )
+        # Ablation C: c2/c3 are strictly watermark-driven (disable early stale_keyframes=3 eviction!)
+        if cfg.compaction_mode in ("c2_watermark_rich_dialogue", "c3_watermark_model_note"):
+            stale_ready = False
+            goal_switch_ready = False
+        else:
+            stale_limit = cfg.qwen4_max_stale_keyframes if is_qwen4 else cfg.max_stale_keyframes
+            stale_ready = stale_limit > 0 and stale_keyframes >= stale_limit
+            goal_switch_ready = (
+                goal_switched
+                and cfg.compact_on_goal_switch_after_stale > 0
+                and stale_keyframes >= cfg.compact_on_goal_switch_after_stale
+            )
         soft_ready = seq_len >= cfg.soft_watermark_tokens or stale_ready
 
         if not (soft_ready or goal_switch_ready):
@@ -165,6 +187,8 @@ class SyncCompactor:
         reason: str = "soft_safe_point",
         reasoning_effort: Optional[ReasoningEffort] = None,
         model_family: ModelFamily = "qwen3_5",
+        completed_goals: Sequence[str] = (),
+        dialogue_lines: Sequence[str] = (),
     ) -> CompactedPrefix:
         """Build the deterministic 5-section compacted prefix and reset M-RoPE to `s = 0`.
 
@@ -190,40 +214,23 @@ class SyncCompactor:
         def enc(text: str) -> List[int]:
             return [int(i) for i in tokenizer.encode(text, add_special_tokens=False)]
 
-        # Section 1: Fixed system prompt (preserving Qwen4-native effort header when active; forbids non-native effort on qwen3_5)
-        sec1_ids = enc(
-            build_streaming_system_prefix(
-                system_prompt,
-                reasoning_effort=reasoning_effort,
-                model_family=model_family,
-            )
+        ledger_lines = [e.format_line() for e in ledger_entries]
+        kept_dialogue = dialogue_lines if self.config.preserves_dialogue_history else ()
+        prefix_before_vis, sec_counts = render_compaction_prefix_before_visual(
+            system_prompt=system_prompt,
+            goal_stack=goal_stack,
+            ledger_lines=ledger_lines,
+            note_text=note_text,
+            tokenizer=tokenizer,
+            protocol_tokens=protocol_tokens,
+            reasoning_effort=reasoning_effort,
+            model_family=model_family,
+            max_ledger_entries=self.config.max_ledger_entries,
+            max_note_tokens=self.config.max_note_tokens,
+            completed_goals=completed_goals,
+            dialogue_lines=kept_dialogue,
+            max_dialogue_entries=self.config.max_dialogue_entries,
         )
-
-        # Section 2: Verbatim user goal stack (aligned with training farm/scenarios.py)
-        if goal_stack:
-            goals_body = "\n".join(f"- {g}" for g in goal_stack)
-        else:
-            goals_body = "- (none)"
-        sec2_ids = enc(f"[Goal Stack (verbatim)]\n{goals_body}\n")
-
-        # Section 3: Structured action receipt ledger (aligned with training farm/scenarios.py)
-        recent = list(ledger_entries)[-self.config.max_ledger_entries :]
-        if recent:
-            ledger_body = "\n".join(e.format_line() for e in recent)
-        else:
-            ledger_body = "(no prior actions)"
-        sec3_ids = enc(f"[Action Receipt Ledger]\n{ledger_body}\n")
-
-        # Section 4: Past-tense progress summary `<note>...</note>` capped at max_note_tokens
-        note_clean = note_text.strip()
-        if note_clean.startswith(NOTE_START):
-            note_clean = note_clean[len(NOTE_START) :]
-        if note_clean.endswith(NOTE_END):
-            note_clean = note_clean[: -len(NOTE_END)]
-        note_body_ids = enc(note_clean.strip())[: self.config.max_note_tokens]
-        sec4_ids = [protocol_tokens.note_start_id] + note_body_ids + [protocol_tokens.note_end_id]
-
-        prefix_before_vis = sec1_ids + sec2_ids + sec3_ids + sec4_ids
 
         # Section 5: Mod-4 aligned latest full-screen keyframe
         all_quads = full_grid_quad_coords(h_merged, w_merged)
@@ -257,10 +264,7 @@ class SyncCompactor:
             next_seq_pos=mrope_res.next_seq_pos,
             reason=reason,
             section_token_counts={
-                "system": len(sec1_ids),
-                "goal_stack": len(sec2_ids),
-                "action_ledger": len(sec3_ids),
-                "note": len(sec4_ids),
+                **sec_counts,
                 "keyframe": len(vis_tick.token_ids),
                 "unclosed_tail": len(tail_ids),
             },

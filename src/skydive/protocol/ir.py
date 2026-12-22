@@ -47,6 +47,38 @@ class ActionType(str, Enum):
     CLICK_AND_TYPE = "click_and_type"
     SELECT = "select"
     TERMINATE = "terminate"
+    REFUSE = "refuse"
+    ZOOM = "zoom"
+    ZOOM_CLICK = "zoom_click"
+    ZOOM_DOUBLE_CLICK = "zoom_double_click"
+    ZOOM_RIGHT_CLICK = "zoom_right_click"
+
+
+def map_zoom_to_global(
+    u: float,
+    v: float,
+    bbox: Tuple[float, float, float, float],
+    *,
+    local_scale: float = 1000.0,
+) -> Tuple[float, float]:
+    """Deterministically map local zoom-canvas coords `(u, v)` -> global normalized `(x, y)` in `[0, 1]`.
+
+    Option A Active Foveation contract (`#545`):
+    - `bbox` may be passed either in normalized `[0, 1]` floats `(x1, y1, x2, y2)` or
+      `0..1000` integer/float coords (auto-normalized when any value > 1.0).
+    - `(u, v)` may be passed in `[0, local_scale]` (default `[0, 1000]`) or normalized `[0, 1]`
+      when `local_scale == 1.0`.
+    """
+    x1, y1, x2, y2 = [float(c) for c in bbox]
+    if max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.0:
+        x1, y1, x2, y2 = x1 / 1000.0, y1 / 1000.0, x2 / 1000.0, y2 / 1000.0
+    if not (0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0):
+        raise ValueError(f"Invalid zoom bbox {bbox}; expected 0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1")
+    un = min(1.0, max(0.0, float(u) / float(local_scale)))
+    vn = min(1.0, max(0.0, float(v) / float(local_scale)))
+    xg = min(1.0, max(0.0, x1 + un * (x2 - x1)))
+    yg = min(1.0, max(0.0, y1 + vn * (y2 - y1)))
+    return (xg, yg)
 
 
 @dataclass(frozen=True)
@@ -217,11 +249,23 @@ class ActionStep:
             ActionType.RIGHT_CLICK.value,
             ActionType.MIDDLE_CLICK.value,
             ActionType.MOVE.value,
+            ActionType.ZOOM_CLICK.value,
+            ActionType.ZOOM_DOUBLE_CLICK.value,
+            ActionType.ZOOM_RIGHT_CLICK.value,
         ):
             if self.x is None or self.y is None:
                 raise ValueError(f"Action {atype} requires (x, y)")
             c0, c1 = coord_config.render_point(self.x, self.y, self.width, self.height)
             body = f"{atype}({c0},{c1})"
+        elif atype == ActionType.ZOOM.value:
+            if self.bbox is not None:
+                bx1, by1, bx2, by2 = coord_config.render_bbox(self.bbox, self.width, self.height)
+            elif None not in (self.x, self.y, self.end_x, self.end_y):
+                bx1, by1 = coord_config.render_point(self.x, self.y, self.width, self.height)  # type: ignore[arg-type]
+                bx2, by2 = coord_config.render_point(self.end_x, self.end_y, self.width, self.height)  # type: ignore[arg-type]
+            else:
+                raise ValueError("zoom action requires bbox=(x1,y1,x2,y2) or (x,y,end_x,end_y)")
+            body = f"zoom({bx1},{by1},{bx2},{by2})"
         elif atype == ActionType.DRAG.value:
             if None in (self.x, self.y, self.end_x, self.end_y):
                 raise ValueError("drag action requires x, y, end_x, end_y")
@@ -260,6 +304,9 @@ class ActionStep:
         elif atype == ActionType.TERMINATE.value:
             status = str(self.params.get("status", "success"))
             body = f"terminate({json.dumps(status, ensure_ascii=False)})"
+        elif atype == ActionType.REFUSE.value:
+            reason = str(self.params.get("reason", "target_not_found"))
+            body = f"refuse({json.dumps(reason, ensure_ascii=False)})"
         else:
             payload = json.dumps(self.params, ensure_ascii=False, separators=(",", ":"))
             body = f"{atype}({payload})"
@@ -304,7 +351,11 @@ class ActionStep:
 
 
 _POINT_ACT_RE = re.compile(
-    r"^(click|double_click|right_click|middle_click|move)\s*\(\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*\)$",
+    r"^(click|double_click|right_click|middle_click|move|zoom_click|zoom_double_click|zoom_right_click)\s*\(\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*\)$",
+    re.DOTALL,
+)
+_ZOOM_RE = re.compile(
+    r"^zoom\s*\(\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*\)$",
     re.DOTALL,
 )
 _DRAG_RE = re.compile(
@@ -323,7 +374,7 @@ _SELECT_RE = re.compile(
     r"^select\s*\(\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(-?[0-9]+(?:\.[0-9]+)?)\s*,\s*(.*)\)$",
     re.DOTALL,
 )
-_STR_ACT_RE = re.compile(r"^(type|key|hotkey|terminate)\s*\((.*)\)$", re.DOTALL)
+_STR_ACT_RE = re.compile(r"^(type|key|hotkey|terminate|refuse)\s*\((.*)\)$", re.DOTALL)
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 _THINK_STRIP_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 _STATIC_ACTION_ALIASES: Dict[str, str] = {
@@ -333,8 +384,8 @@ _STATIC_ACTION_ALIASES: Dict[str, str] = {
 }
 
 
-def _parse_string_arg(raw: str, *, allow_sequence: bool = False) -> Any:
-    """Parse a JSON string argument, falling back to `ast.literal_eval` for Python single-quoted literals."""
+def _parse_string_arg(raw: str, *, allow_sequence: bool = False, allow_bare: bool = False) -> Any:
+    """Parse a JSON string argument, falling back to ``ast.literal_eval`` (and optional bare token)."""
     s = raw.strip()
     try:
         val = json.loads(s)
@@ -342,6 +393,8 @@ def _parse_string_arg(raw: str, *, allow_sequence: bool = False) -> Any:
         try:
             val = ast.literal_eval(s)
         except (SyntaxError, ValueError) as exc:
+            if allow_bare and s:
+                return s.strip("\"'")
             raise ValueError(f"Unable to parse action string literal argument: {raw!r}") from exc
     if isinstance(val, str):
         return val
@@ -395,6 +448,23 @@ def parse_action_text(
         x, y = coord_config.parse_point(float(m.group(2)), float(m.group(3)), width, height)
         return ActionStep(action_type=m.group(1), width=width, height=height, x=x, y=y)
 
+    m = _ZOOM_RE.match(body)
+    if m:
+        x1, y1 = coord_config.parse_point(float(m.group(1)), float(m.group(2)), width, height)
+        x2, y2 = coord_config.parse_point(float(m.group(3)), float(m.group(4)), width, height)
+        if not (x1 < x2 and y1 < y2):
+            raise ValueError(f"Invalid zoom bbox ordering in {text!r}: ({x1},{y1},{x2},{y2})")
+        return ActionStep(
+            action_type=ActionType.ZOOM.value,
+            width=width,
+            height=height,
+            x=x1,
+            y=y1,
+            end_x=x2,
+            end_y=y2,
+            bbox=(x1, y1, x2, y2),
+        )
+
     m = _DRAG_RE.match(body)
     if m:
         x, y = coord_config.parse_point(float(m.group(1)), float(m.group(2)), width, height)
@@ -431,13 +501,19 @@ def parse_action_text(
     m = _STR_ACT_RE.match(body)
     if m:
         atype = m.group(1)
-        val = _parse_string_arg(m.group(2), allow_sequence=(atype == "hotkey"))
+        val = _parse_string_arg(
+            m.group(2),
+            allow_sequence=(atype == "hotkey"),
+            allow_bare=(atype in ("refuse", "terminate", "key", "hotkey")),
+        )
         if atype == "type":
             params = {"text": val}
         elif atype == "key":
             params = {"key": val}
         elif atype == "hotkey":
             params = {"keys": val.split("+") if isinstance(val, str) else list(val)}
+        elif atype == "refuse":
+            params = {"reason": val}
         else:
             params = {"status": val}
         return ActionStep(action_type=atype, width=width, height=height, params=params)
@@ -451,7 +527,7 @@ def parse_static_tool_call(
     height: int = 704,
     coord_config: CoordConfig = CoordConfig(),
 ) -> ActionStep:
-    """Parse Bucket 3 static single-turn `<tool_call>{"name": ..., "arguments": {...}}</tool_call>`."""
+    """Parse Bucket 3 static single-turn ``<tool_call>{"name": ..., "arguments": {...}}</tool_call>``."""
     m = _TOOL_CALL_RE.search(text)
     if m is not None:
         payload_str = m.group(1).strip()
