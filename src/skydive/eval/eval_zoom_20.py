@@ -551,7 +551,9 @@ def evaluate_zoom_20(
                                 rej_dec = GuardDecision(
                                     ack_id=ack_id_rej,
                                     status=AckStatus.REJECTED_TARGET_CHANGED,
+                                    dispatched=False,
                                     max_target_cos_dist=1.0,
+                                    target_cells=[],
                                     ack_text=f"[ack #{ack_id_rej}: rejected: zoom_unavailable]",
                                 )
                                 runner.ingest_action_ack(ts_now, rej_dec)
