@@ -25,9 +25,9 @@ training_manifest: ${SKY_OSS_DATA}/vit_cache_qwen4_corners/qwen4_35b_full_corner
 expected_vit_model_id: Qwen/Qwen4-35B-A3B
 force_corner_anchors: true
 
-# Calibrated gradient weights (2-corner anchors + 1:1 streaming zoom/FDC + anti-wait-bias rebalance)
+# Calibrated gradient weights (2-corner anchors + 1:1 streaming zoom/FDC + Wave-1 real-OS streaming + anti-wait-bias rebalance)
 bucket_loss_scales:
-  # Group 1: Streaming / Interactive / Proactive / Memory / Zoom / Chat / ShowUI
+  # Group 1: Streaming / Interactive / Proactive / Memory / Zoom / Chat / ShowUI / Wave-1 Real-OS Streaming
   bucket1_farm: 8.5
   b1_composite_ops_v1: 10.0
   tier_b_deep_think_b1: 6.5
@@ -37,6 +37,9 @@ bucket_loss_scales:
   tier_b_deep_think_desktop: 2.5
   zoom_foveation_pack_v1: 8.0
   full_duplex_chat_pack_v1: 1.0
+  real_os_streaming_grounding: 6.0
+  real_os_streaming_agentnet: 8.5
+  b1_gui_narration_pack_v1: 10.0
   # Group 2: Static Real-OS & Grounding/Docs (<tool_call> JSON, ALL 1.0x repeat)
   bucket3_agentnet: 0.85
   tier_b_os_atlas: 0.55
@@ -47,18 +50,20 @@ bucket_loss_scales:
   bucket5_replay: 0.45
 
 scenario_loss_scales:
-  recovery_: 2.0
-  s3_fork_neg: 2.5
-  s3_fork_pos: 1.5
+  recovery_: 10.0
+  s3_fork_neg: 8.5
+  s3_fork_pos: 10.0
   a1_: 4.0
   a2_: 4.0
   a3_: 4.0
-  b1_completion_narration: 4.0
+  b1_completion_narration: 1.5
   b2_: 4.0
   c_: 4.0
-b2r_wait_weight_scale: 0.06
+b2r_wait_weight_scale: 0.12
 b2r_say_open_weight_scale: 1.5
 gui_wait_weight_scale: 0.25
+gui_say_open_weight_scale: 1.5
+normalize_loss_weights_global_mean: true
 
 max_seq_len: 16384
 forbid_pure_s3_bins: true
@@ -91,17 +96,20 @@ seed: 42
 # FSDP2 FP32 master weights + native FP32 AdamW (0% ULP underflow across all 35B params)
 fsdp2_fp32_master_weights: true
 fsdp2_reshard_after_forward: true
-save_full_state_dict_on_checkpoints: true
+save_full_state_dict_on_checkpoints: false
+save_final_checkpoint: true
 optimizer_mode: adamw_fp32
 promote_sensitive_fp32: true
 init_distinct_protocol_embeddings: true
 enforce_packed_isolation_check: true
+packed_isolation_sample_len: 2304
+packed_isolation_check_backward: true
 enforce_weight_update_check: true
 weight_check_step: 10
 logging_steps: 20
 save_steps: 2500
 save_total_limit: 1
-save_trainer_state: false
+save_trainer_state: true
 dataloader_num_workers: 2
 
 # Hooks 1-4 (CPU-pinned 20B PLE outside FSDP2 + native router aux loss + router entropy monitor)
