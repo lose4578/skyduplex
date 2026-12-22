@@ -57,7 +57,8 @@ SECTION_BY_ID: Dict[str, Section] = {s.id: s for s in SECTIONS}
 PAGE_GROUPS: Dict[str, Tuple[Tuple[str, Tuple[str, ...]], ...]] = {
     "general": (("Console", ("ui", "lang", "console_display")), ("When launching", ("start_mode", "allow_execute"))),
     "model": (("Inference backend", ("backend",)), ("Model location", ("llama_url", "gguf", "mmproj", "model"))),
-    "safety": (("Confirmation", ("confirm_mode", "confirm_seconds")), ("Pace & limits", ("action_speed", "max_ticks"))),
+    "safety": (("Confirmation", ("confirm_mode", "confirm_seconds")), ("Before clicking", ("target_guard",)),
+               ("Pace & limits", ("action_speed", "max_ticks"))),
     "shortcuts": (("Keyboard shortcuts", ("hotkey_focus", "hotkey_pause")), ("Notifications", ("notify", "notify_sound")),
                   ("App icon", ("dock_icon",))),
     "recording": (("Task recordings", ("record", "runs_dir")),),
@@ -74,6 +75,8 @@ SEGMENT_LABELS: Dict[Tuple[str, Any], str] = {
     ("lang", "auto"): "Auto",
     ("confirm_mode", "each"): "Every action",
     ("action_speed", "slow"): "Slow",
+    ("target_guard", "pixel"): "Pixels changed",
+    ("target_guard", "strict"): "Strict",
 }
 # One line under a segmented control explaining the selected choice.
 CHOICE_NOTES: Dict[Tuple[str, Any], str] = {
@@ -85,6 +88,9 @@ CHOICE_NOTES: Dict[Tuple[str, Any], str] = {
     ("confirm_mode", "each"): "Every action waits for your OK.",
     ("action_speed", "normal"): "Actions run as soon as the model decides.",
     ("action_speed", "slow"): "Pauses briefly before each action so you can follow along.",
+    ("target_guard", "off"): "Clicks even if the target changed while the model was deciding. Fastest.",
+    ("target_guard", "pixel"): "Holds a click only when the pixels around its target really changed.",
+    ("target_guard", "strict"): "The model's own check; can hold clicks over changes elsewhere on the page.",
 }
 # Backend option cards: (value, title, tag, tag colour, description).
 BACKENDS: Tuple[Tuple[str, str, str, str, str], ...] = (

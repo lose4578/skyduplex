@@ -68,13 +68,15 @@ FIELDS: Tuple[Field, ...] = (
           section="shortcuts", description="Pauses or resumes the running task. Empty = off."),
     Field("action_speed", "action_speed", "choice", "normal", "Action pace",
           (("normal", "Normal"), ("slow", "Slow (pause before each action)")), hot=True, section="safety"),
+    Field("target_guard", "target_guard", "choice", "off", "Target-change check",
+          (("off", "Off"), ("pixel", "Only if the target's pixels changed"), ("strict", "Strict (model features)")), hot=True, section="safety"),
     Field("notify", "notify", "bool", True, "Notify when a task ends", hot=True, section="shortcuts"),
     Field("notify_sound", "notify_sound", "bool", True, "Play a sound when a task ends", hot=True, section="shortcuts"),
 )
 
 FIELD_BY_KEY: Dict[str, Field] = {f.key: f for f in FIELDS}
 # keys with no command-line flag: always taken from the file (or the default)
-CONFIG_ONLY = ("action_speed", "start_mode", "allow_execute", "record", "confirm_mode", "confirm_seconds", "hotkey_focus", "hotkey_pause", "notify", "notify_sound")
+CONFIG_ONLY = ("action_speed", "target_guard", "start_mode", "allow_execute", "record", "confirm_mode", "confirm_seconds", "hotkey_focus", "hotkey_pause", "notify", "notify_sound")
 
 
 def config_path() -> Path:

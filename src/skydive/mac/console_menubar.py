@@ -445,6 +445,9 @@ class ConsoleExtras:
             core.set_dry_run(True)
         core.controller.confirm_mode = str(p.get("confirm_mode") or "off")
         core.controller.confirm_seconds = float(max(1, int(p.get("confirm_seconds") or 3)))
+        backend = getattr(getattr(core, "agent", None), "backend", None)
+        if backend is not None and hasattr(backend, "target_guard"):
+            backend.target_guard = str(p.get("target_guard") or "off")
         slow = p.get("action_speed") == "slow"
         core.controller.pre_action_delay_s = 0.6 if slow else 0.0
         core.controller.event_delay_s = 0.05 if slow else 0.0
