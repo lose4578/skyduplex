@@ -466,11 +466,55 @@ def end_task_session(backend: MacAgentBackend) -> None:
         backend.close()
 
 
+TARGET_GUARD_MODES = ("off", "pixel", "strict")
+TARGET_PIXEL_DIFF = 32  # per-pixel abs grey-level change that counts as "changed"
+TARGET_PIXEL_MIN = 6  # this many changed pixels in the target neighbourhood = target changed
+
+
+def target_pixels_changed(action: ActionStep, pre_image: Optional[Image.Image], fresh_image: Optional[Image.Image], *, cell: int = 32) -> bool:
+    """Did the pixels around the action target really change between the decision frame and the
+    fresh frame? Same neighbourhood as the guard (target bbox, else the 3x3 cells around the point)
+    on the fresh frame's grid. Missing images count as changed (stay strict)."""
+    if pre_image is None or fresh_image is None:
+        return True
+    import numpy as np
+
+    w, h = fresh_image.size
+    a = np.asarray(pre_image.convert("L").resize((w, h)) if pre_image.size != (w, h) else pre_image.convert("L"), dtype=np.int16)
+    b = np.asarray(fresh_image.convert("L"), dtype=np.int16)
+    rows, cols = max(1, h // cell), max(1, w // cell)
+    if action.bbox is not None:
+        x1, y1, x2, y2 = action.bbox
+        r0, r1 = int(y1 * rows), min(rows - 1, int(y2 * rows))
+        c0, c1 = int(x1 * cols), min(cols - 1, int(x2 * cols))
+    elif action.x is not None and action.y is not None:
+        cr, cc = min(rows - 1, max(0, int(action.y * rows))), min(cols - 1, max(0, int(action.x * cols)))
+        r0, r1, c0, c1 = max(0, cr - 1), min(rows - 1, cr + 1), max(0, cc - 1), min(cols - 1, cc + 1)
+    else:
+        return False
+    region = (slice(r0 * cell, (r1 + 1) * cell), slice(c0 * cell, (c1 + 1) * cell))
+    return int((np.abs(a[region] - b[region]) > TARGET_PIXEL_DIFF).sum()) >= TARGET_PIXEL_MIN
+
+
 class TaskScopedBackend(MacAgentBackend):
-    """Delegating backend whose ``close()`` only ends the task's session (see :func:`end_task_session`)."""
+    """Delegating backend whose ``close()`` only ends the task's session (see :func:`end_task_session`).
+
+    ``target_guard`` relaxes the fresh-frame guard's "target changed" rejection (user input
+    pending still rejects): ``"off"`` never rejects for a changed target, ``"pixel"`` rejects only
+    when the target's pixels really changed (the ViT-feature check alone also fires on global
+    artefacts: a change far away can move a background cell next to the target), ``"strict"`` is
+    the model's own check. Only backends that expose the runner's guard can be relaxed."""
+
+    target_guard: str = "off"
 
     def __init__(self, inner: MacAgentBackend) -> None:
         self.wrapped_backend = inner
+
+    def _runner_guard(self) -> Any:
+        sess = getattr(self.wrapped_backend, "_session", None)
+        runner = getattr(sess, "_runner", None)
+        guard = getattr(runner, "guard", None)
+        return guard if hasattr(guard, "tau_target_changed") else None
 
     def connect(self, goal: Optional[str], mode: str = "gui", screen_info: Optional[Dict[str, Any]] = None, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
         return self.wrapped_backend.connect(goal, mode=mode, screen_info=screen_info, reasoning_effort=reasoning_effort)
@@ -479,7 +523,17 @@ class TaskScopedBackend(MacAgentBackend):
         return self.wrapped_backend.step_frame(image, timestamp_s, force_keyframe=force_keyframe, on_token=on_token)
 
     def verify_action(self, action: ActionStep, action_seq: int, pre_image: Optional[Image.Image], fresh_image: Image.Image, timestamp_s: float, *, user_input_pending: bool = False) -> BackendGuardResult:
-        return self.wrapped_backend.verify_action(action, action_seq, pre_image, fresh_image, timestamp_s, user_input_pending=user_input_pending)
+        mode = self.target_guard if self.target_guard in TARGET_GUARD_MODES else "strict"
+        guard = self._runner_guard() if mode != "strict" else None
+        relax = guard is not None and (mode == "off" or not target_pixels_changed(action, pre_image, fresh_image))
+        if not relax:
+            return self.wrapped_backend.verify_action(action, action_seq, pre_image, fresh_image, timestamp_s, user_input_pending=user_input_pending)
+        saved = guard.tau_target_changed
+        guard.tau_target_changed = float("inf")
+        try:
+            return self.wrapped_backend.verify_action(action, action_seq, pre_image, fresh_image, timestamp_s, user_input_pending=user_input_pending)
+        finally:
+            guard.tau_target_changed = saved
 
     def step_zoom(
         self,
@@ -1104,6 +1158,7 @@ def run_console(
             "hotkey_pause": getattr(args, "hotkey_pause", "ctrl+alt+p"),
             "notify": getattr(args, "notify", True),
             "action_speed": getattr(args, "action_speed", "normal") or "normal",
+            "target_guard": getattr(args, "target_guard", None) or "off",
             "notify_sound": getattr(args, "notify_sound", True),
             "dock_icon": bool(getattr(args, "dock_icon", False)),
             "max_ticks": args.max_ticks,
