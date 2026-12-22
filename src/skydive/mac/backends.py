@@ -1059,6 +1059,8 @@ class LocalGGUFBackend(MacAgentBackend):
     def _maybe_launch_server(self) -> None:
         if self.provider != "llama_cpp" or self._explicit_url or not self.gguf_path:
             return
+        if self._proc is not None and self._proc.poll() is None:
+            return  # reconnect (new session) reuses the server this backend already launched
         if self.port == 0:
             self.port = _pick_free_port(self.host)
         self.base_url = f"http://{self.host}:{self.port}"

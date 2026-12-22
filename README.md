@@ -238,6 +238,28 @@ skyduplex mac --backend gguf \
 skyduplex mac --backend ollama --ollama-model skyduplex-qwen3.5-4b --goal "Open Calculator and compute 42 * 17"
 ```
 
+**Resident console.** `skyduplex console` (= `skyduplex mac --console`) keeps a console running to type goals and live hints, pause or stop, and switch between Dry-run and Execute. The first run opens a settings window. Settings are saved to `~/.config/skyduplex/console.json`; command-line flags override them.
+
+- **Backend.** The default is the in-process llama.cpp backend (`--backend llamacpp --gguf … --mmproj …`), which feeds the model the same input format it was trained on. `llama-server` is only a compatibility mode, because its input differs from training.
+- **Layout.** `--ui split` puts a full timeline window on a second display. `--ui overlay` is single-screen: actions are drawn on the page, with a floating input bar and status/toasts in the top right.
+- **Language.** Set it with `--lang auto|zh|en`. The menu bar can also switch it live.
+- **Menu-bar icon.** Always shown, with the console's state as its colour. Its menu has:
+  - pause / stop,
+  - clear & new task,
+  - recent task replays,
+  - copy the timeline as Markdown,
+  - settings and language,
+  - quit.
+
+  `--dock-icon` adds a Dock icon, at the cost of no longer appearing over full-screen apps.
+- **Input box.** Up and Down step through earlier messages. The ✎ button, or `/clear`, clears the timeline; with text in the box, the ✎ button also starts that text as a new task with a fresh model session.
+- **Sensitive actions (Execute only).**
+  - The default, `countdown`, shows a 3 s ring at the target before Enter, send or delete-like actions; Esc or a click cancels. This is a keyword heuristic.
+  - `each` waits for Enter or **Allow** before every real action.
+  - `off` disables it.
+- **Global hotkeys.** ⌥Space focuses the input bar and ⌃⌥P pauses or resumes; both can be changed in settings. Esc Esc still stops the task.
+- **Settings window.** It also shows the Screen Recording, Accessibility and Input Monitoring grants, which belong to the app that launched SkyDuplex, plus the model files.
+
 ### 3. Exporting Open-Source Weights (Standalone HF & GGUF)
 
 Training checkpoints drop frozen `model.visual` to save VRAM. Before publishing to Hugging Face / ModelScope, merge the frozen ViT into standalone shards and run the built-in `--verify` gate (zero GPU required):

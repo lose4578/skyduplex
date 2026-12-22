@@ -194,9 +194,12 @@ def _enumerate_quartz_displays(quartz: Any) -> List[DisplayInfo]:
             main_id = None
 
     raw_ids: List[int] = []
-    if hasattr(quartz, "CGGetActiveDisplayList"):
+    # Asleep displays (e.g. screen locked) drop out of the *active* list; fall back to *online*.
+    for fn_name in ("CGGetActiveDisplayList", "CGGetOnlineDisplayList"):
+        if raw_ids or not hasattr(quartz, fn_name):
+            continue
         try:
-            res = quartz.CGGetActiveDisplayList(32, None, None)
+            res = getattr(quartz, fn_name)(32, None, None)
             if isinstance(res, tuple):
                 # Standard PyObjC return: (err, display_ids, count)
                 if len(res) >= 2 and res[1] is not None:
