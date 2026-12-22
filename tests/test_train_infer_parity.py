@@ -753,6 +753,53 @@ def test_n1_hard_invariant_zero_same_tick_wait_act_and_schema_rejects() -> None:
             meta=sample.meta,
         ).validate(strict_s3_weights=True)
 
+    # Verify #74/#80/#82 N1 post-say relaxation:
+    # ONLY `<|/say|> -> <think>` (248078 -> 248068) and `<|/say|> -> <|sleep|>` (248078 -> 248084)
+    # are allowed as supervised transitions; `<|/say|> -> <|act|>/<|wait|>/<|say|>/<note>` MUST FAIL!
+    for allowed_next in (248068, 248084):
+        ok_ids = sample.input_ids.clone()
+        ok_lw = sample.loss_weights.clone()
+        ok_ids[act_idx - 1] = 248078  # <|/say|>
+        ok_ids[act_idx] = allowed_next
+        ok_ids[act_idx + 1] = 220  # benign unsupervised space token (not <think> or visual pad)
+        ok_lw[act_idx - 1] = 1.0
+        ok_lw[act_idx] = 1.0
+        ok_lw[act_idx + 1 :] = 0.0
+        CachedSample(
+            visual_embeds=sample.visual_embeds,
+            quad_coords=sample.quad_coords,
+            input_ids=ok_ids,
+            position_ids=sample.position_ids,
+            loss_weights=ok_lw,
+            ple_input_ids=sample.ple_input_ids,
+            meta=sample.meta,
+        ).validate(strict_s3_weights=True)
+
+    for forbidden_next in (
+        pt.token_to_id["<|act|>"],   # 248079
+        pt.token_to_id["<|wait|>"],  # 248083
+        pt.token_to_id["<|say|>"],   # 248077
+        pt.token_to_id["<note>"],    # 248081
+    ):
+        forb_ids = sample.input_ids.clone()
+        forb_lw = sample.loss_weights.clone()
+        forb_ids[act_idx - 1] = 248078  # <|/say|>
+        forb_ids[act_idx] = forbidden_next
+        forb_ids[act_idx + 1] = 220
+        forb_lw[act_idx - 1] = 1.0
+        forb_lw[act_idx] = 1.0
+        forb_lw[act_idx + 1 :] = 0.0
+        with pytest.raises(ValueError, match="N1/EOT invariant violated"):
+            CachedSample(
+                visual_embeds=sample.visual_embeds,
+                quad_coords=sample.quad_coords,
+                input_ids=forb_ids,
+                position_ids=sample.position_ids,
+                loss_weights=forb_lw,
+                ple_input_ids=sample.ple_input_ids,
+                meta=sample.meta,
+            ).validate(strict_s3_weights=True)
+
 
 def test_n2_b2r_head_trim_preserves_say_under_budget() -> None:
     """Verify Fable 5.2 N2 fix: long B2R episodes head-trim cleanly <= max_seq_tokens without dropping <|say|>."""

@@ -595,7 +595,14 @@ class CachedSample:
                 | (self.input_ids[:-1] == 248080)
                 | (self.input_ids[:-1] == 248078)
             ) & (self.loss_weights[:-1] > 0.0)
-            bad_next = eot_mask & (self.loss_weights[1:] > 0.0) & (~chat_eos_next)
+            # Allow ONLY `<|/say|> -> <think>` (248078 -> 248068) or `<|/say|> -> <|sleep|>`
+            # (248078 -> 248084) for zero-delay preemptible say+think / say+sleep micro-boundaries
+            # (#74/#80/#82 consensus). `<|/say|> -> <|wait|>/<|say|>/<|act|>/<note>` and
+            # `<|wait|>/<|sleep|>/<|/act|> -> ANY supervised token` remain strictly forbidden!
+            allowed_post_say = (self.input_ids[:-1] == 248078) & (
+                (self.input_ids[1:] == 248068) | (self.input_ids[1:] == 248084)
+            )
+            bad_next = eot_mask & (self.loss_weights[1:] > 0.0) & (~chat_eos_next) & (~allowed_post_say)
             if bool(bad_next.any().item()):
                 bad_pos = int(torch.nonzero(bad_next, as_tuple=False)[0].item())
                 raise ValueError(

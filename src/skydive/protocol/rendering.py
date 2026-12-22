@@ -187,27 +187,32 @@ def render_compaction_prefix_before_visual(
 
     Shared verbatim by `SyncCompactor.build_prefix()` and `OfflineViTExtractor` S4 compaction.
     """
-    def _enc(text: str) -> List[int]:
+    from skydive.protocol.ticks import encode_untrusted_text
+
+    def _enc_trusted(text: str) -> List[int]:
         return [int(i) for i in tokenizer.encode(text, add_special_tokens=False)]
 
-    sec1_ids = _enc(
+    def _enc_untrusted(text: str) -> List[int]:
+        return encode_untrusted_text(tokenizer, text)
+
+    sec1_ids = _enc_trusted(
         render_system_prefix(
             system_prompt,
             reasoning_effort=reasoning_effort,
             model_family=model_family,
         )
     )
-    sec2_ids = _enc(render_goal_stack_section(goal_stack))
+    sec2_ids = _enc_untrusted(render_goal_stack_section(goal_stack))
     dlg_txt = render_dialogue_history_section(dialogue_lines, max_entries=max_dialogue_entries)
-    sec_dlg_ids = _enc(dlg_txt) if dlg_txt else []
-    sec3_ids = _enc(render_action_ledger_section(ledger_lines, max_entries=max_ledger_entries))
+    sec_dlg_ids = _enc_untrusted(dlg_txt) if dlg_txt else []
+    sec3_ids = _enc_untrusted(render_action_ledger_section(ledger_lines, max_entries=max_ledger_entries))
 
     note_clean = _normalize_note_body(
         note_text,
         completed_goals=completed_goals,
         ledger_lines=ledger_lines,
     )
-    note_body_ids = _enc(note_clean)[:max_note_tokens]
+    note_body_ids = _enc_untrusted(note_clean)[:max_note_tokens]
     sec4_ids = [protocol_tokens.note_start_id] + note_body_ids + [protocol_tokens.note_end_id]
 
     prefix_ids = sec1_ids + sec2_ids + sec_dlg_ids + sec3_ids + sec4_ids

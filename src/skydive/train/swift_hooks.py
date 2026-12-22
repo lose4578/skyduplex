@@ -1713,6 +1713,7 @@ def run_packed_isolation_self_check(
     sample1_len: int | None = None,
     solo_min_top1: float = 0.95,
     solo_max_kl: float = 0.05,
+    check_s2_backward_zero_grad: bool = False,
 ) -> dict[str, Any]:
     """P0-2 / P0-13 mandatory startup gate: verify ZERO cross-sample leakage across packed rows.
 
@@ -1805,6 +1806,36 @@ def run_packed_isolation_self_check(
         log_pa = F.log_softmax(la, dim=-1)
         ps = F.softmax(ls, dim=-1)
         solo_kl = float(F.kl_div(log_pa, ps, reduction="batchmean").item() / max(1, L2))
+
+        s2_bwd_s1_grad_max: float | None = None
+        if check_s2_backward_zero_grad:
+            # P1-09: Verify CE-only backward on S2 tokens leaks ZERO gradient into S1 inputs!
+            inp_cat = torch.cat([s1_a, s2], dim=1).to(dev)
+            b_bwd = _make_batch(inp_cat, pos_pack, cu_pack, seq_idx_pack, max(L1, L2))
+            lw_s2 = torch.zeros((1, L1 + L2), dtype=torch.float32, device=dev)
+            lw_s2[:, L1 + 1 :] = 1.0
+            b_bwd["loss_weights"] = lw_s2
+            s1_grad_box: list[torch.Tensor] = []
+
+            def _emb_grad_hook(_m: nn.Module, _inp: Any, out: torch.Tensor) -> torch.Tensor:
+                if out.requires_grad:
+                    out.register_hook(lambda g: s1_grad_box.append(g[:, :L1, :].detach().abs().max().cpu()))
+                return out
+
+            h_bwd = embed_tokens.register_forward_hook(_emb_grad_hook)
+            try:
+                _, loss_bwd = forward_with_offline_visual_hooks(
+                    model, b_bwd, position_hook=hooks.position_hook, skip_loss=False
+                )
+                if isinstance(loss_bwd, WeightedLossOutput):
+                    loss_bwd.loss.backward()
+                elif isinstance(loss_bwd, torch.Tensor):
+                    loss_bwd.backward()
+                if s1_grad_box:
+                    s2_bwd_s1_grad_max = float(s1_grad_box[-1].item())
+            finally:
+                h_bwd.remove()
+                model.zero_grad(set_to_none=True)
     finally:
         if was_training:
             model.train()
@@ -1827,6 +1858,7 @@ def run_packed_isolation_self_check(
         and boundary_diff < tol
         and solo_top1 >= eff_solo_min_top1
         and solo_kl <= eff_solo_max_kl
+        and (s2_bwd_s1_grad_max is None or s2_bwd_s1_grad_max <= tol)
     )
     report = {
         "passed": passed,
@@ -1837,6 +1869,7 @@ def run_packed_isolation_self_check(
         "solo_max_diff": round(solo_diff, 6),
         "solo_top1_match": round(solo_top1, 5),
         "solo_kl": round(solo_kl, 6),
+        "s2_ce_bwd_s1_grad_max": round(s2_bwd_s1_grad_max, 6) if s2_bwd_s1_grad_max is not None else None,
         "tol": float(tol),
         "attn_implementation": _model_attn_implementation(model),
     }

@@ -69,9 +69,19 @@ def _target_grid_cells(
     step: ActionStep,
     grid_hw: Tuple[int, int],
 ) -> List[Tuple[int, int]]:
-    """Return target bbox cells if bbox is present, else `3x3` neighborhood around `(x, y)`."""
+    """Return target bbox cells if bbox is present, else `3x3` neighborhood around `(x, y)` (and drag `(end_x, end_y)`)."""
     h_dim, w_dim = grid_hw
     cells: set[Tuple[int, int]] = set()
+
+    def _add_point_neighborhood(nx: float, ny: float) -> None:
+        cr = min(h_dim - 1, max(0, int(ny * h_dim)))
+        cc = min(w_dim - 1, max(0, int(nx * w_dim)))
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                nr, nc = cr + dr, cc + dc
+                if 0 <= nr < h_dim and 0 <= nc < w_dim:
+                    cells.add((nr, nc))
+
     if step.bbox is not None:
         x1, y1, x2, y2 = step.bbox
         r_lo = max(0, int(y1 * h_dim))
@@ -83,13 +93,14 @@ def _target_grid_cells(
                 cells.add((r, c))
     elif step.has_point:
         assert step.x is not None and step.y is not None
-        cr = min(h_dim - 1, max(0, int(step.y * h_dim)))
-        cc = min(w_dim - 1, max(0, int(step.x * w_dim)))
-        for dr in (-1, 0, 1):
-            for dc in (-1, 0, 1):
-                nr, nc = cr + dr, cc + dc
-                if 0 <= nr < h_dim and 0 <= nc < w_dim:
-                    cells.add((nr, nc))
+        _add_point_neighborhood(float(step.x), float(step.y))
+        end_x = getattr(step, "end_x", None)
+        end_y = getattr(step, "end_y", None)
+        if end_x is not None and end_y is not None:
+            ex, ey = float(end_x), float(end_y)
+            if max(abs(ex), abs(ey)) > 1.0:
+                ex, ey = ex / 1000.0, ey / 1000.0
+            _add_point_neighborhood(ex, ey)
     return sorted(cells)
 
 
@@ -161,8 +172,9 @@ class FreshFrameGuard:
         if user_input_pending:
             status = AckStatus.REJECTED_USER_INPUT_PENDING
         else:
-            # Priority 2: Target region visual stability check for coordinate-bearing actions.
-            target_changed = False
+            # Priority 2: Target region visual stability check (point/bbox/drag-end ViT check +
+            # explicit pixel_changed_override covering RGB shifts, drag endpoints, & keyboard focus).
+            target_changed = bool(pixel_changed_override is True)
             if step.has_point or step.bbox is not None:
                 if pre_act_embeds is not None and fresh_embeds is not None:
                     import torch
@@ -179,8 +191,6 @@ class FreshFrameGuard:
                         max_cos_dist = float(cos_dists.max().item())
                         if max_cos_dist > self.tau_target_changed:
                             target_changed = True
-                if pixel_changed_override is True:
-                    target_changed = True
             status = AckStatus.REJECTED_TARGET_CHANGED if target_changed else AckStatus.DISPATCHED
 
         ack_text = format_ack_text(ack_id, status)

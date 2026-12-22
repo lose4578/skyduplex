@@ -145,10 +145,10 @@ def _get_triton_kahan_kernels() -> tuple[Any, Any] | None:
             delta = -step_size * (m_f / denom) - (lr * wd) * p_f
             y = delta + c_f
             p_new_bf16 = (p_f + y).to(tl.bfloat16)
-            c_new_bf16 = ((p_f - p_new_bf16.to(tl.float32)) + y).to(tl.bfloat16)
+            c_new = ((p_f - p_new_bf16.to(tl.float32)) + y).to(c_ptr.dtype.element_ty)
 
             tl.store(p_ptr + offs, p_new_bf16, mask=mask)
-            tl.store(c_ptr + offs, c_new_bf16, mask=mask)
+            tl.store(c_ptr + offs, c_new, mask=mask)
 
         @triton.jit
         def _adamw_fp32_kernel(
@@ -263,7 +263,8 @@ class KahanAdamW(torch.optim.Optimizer):
                     state["exp_avg"] = torch.zeros_like(p, dtype=st_dt)
                     state["exp_avg_sq"] = torch.zeros_like(p, dtype=st_dt)
                     if p.dtype == torch.bfloat16:
-                        state["comp"] = torch.zeros_like(p, dtype=torch.bfloat16)
+                        # F-P2-2: FP32 Kahan residual eliminates BF16 cosine-tail update plateau
+                        state["comp"] = torch.zeros_like(p, dtype=torch.float32)
 
                 state["step"] += 1
                 step_t = state["step"]
@@ -340,7 +341,7 @@ class KahanAdamW(torch.optim.Optimizer):
                         p_new_bf16 = (p_fp32 + m_fp32).to(torch.bfloat16)
                         # Exact rounding error carried forward: comp = (p_old - p_new_bf16) + y
                         p_fp32.sub_(p_new_bf16.float()).add_(m_fp32)
-                        c_s.copy_(p_fp32.to(torch.bfloat16))
+                        c_s.copy_(p_fp32.to(c_s.dtype))
                         p_s.copy_(p_new_bf16)
                         del p_new_bf16
                     else:
@@ -742,6 +743,7 @@ class SFTConfig:
     b2r_say_open_weight_scale: float = 1.0
     gui_wait_weight_scale: float = 1.0
     gui_say_open_weight_scale: float = 1.0
+    normalize_loss_weights_global_mean: bool = False
     data_fraction: float = 1.0
 
     # Packing & S3 mixed-batch policy
@@ -1446,6 +1448,7 @@ def run_torch_sft_loop(
 
     model.train()
     global_step = 0
+    clipped_steps = 0
     micro_step = 0
     start_epoch = 0
     resume_batch_idx = -1
@@ -1524,6 +1527,40 @@ def run_torch_sft_loop(
     accum_s3_cnt = 0
     accum_reg_cnt = 0
 
+    # F-P2-4 / G-02B: Optional fixed dataset constant K = N_valid / sum(w_i) global CE normalization
+    # so global E[w] == 1.0 (preventing 60-100% max_grad_norm clipping when bucket scales reach 8.5-10.0)
+    global_ce_weight_scale = 1.0
+    post_transform_weight_ledger: dict[str, Any] = {}
+    if cfg.normalize_loss_weights_global_mean:
+        w_sum_total = 0.0
+        n_valid_total = 0
+        by_bucket_w: dict[str, float] = {}
+        by_bucket_n: dict[str, int] = {}
+        for bin_idx in range(len(dataset)):
+            item = dataset[bin_idx]
+            lw_t = item.loss_weights
+            pos_m = lw_t > 0.0
+            n_v = int(pos_m.sum().item())
+            w_s = float(lw_t[pos_m].sum().item()) if n_v > 0 else 0.0
+            w_sum_total += w_s
+            n_valid_total += n_v
+            b_lbl = item.buckets[0] if item.buckets else "unknown"
+            by_bucket_w[b_lbl] = by_bucket_w.get(b_lbl, 0.0) + w_s
+            by_bucket_n[b_lbl] = by_bucket_n.get(b_lbl, 0) + n_v
+        if cfg.normalize_loss_weights_global_mean and w_sum_total > 0.0 and n_valid_total > 0:
+            global_ce_weight_scale = float(n_valid_total) / float(w_sum_total)
+        post_transform_weight_ledger = {
+            "total_valid_tokens": n_valid_total,
+            "raw_loss_weight_sum": round(w_sum_total, 4),
+            "global_ce_weight_scale": round(global_ce_weight_scale, 6),
+            "bucket_weight_shares": {
+                k: round(v / max(w_sum_total, 1e-12), 5) for k, v in sorted(by_bucket_w.items())
+            },
+            "bucket_valid_tokens": dict(sorted(by_bucket_n.items())),
+        }
+        if rank == 0:
+            logger.info("Post-transform CE weight ledger: %s", json.dumps(post_transform_weight_ledger))
+
     for epoch in range(start_epoch, total_epochs):
         if epoch > 0:
             dataset.set_epoch(epoch)
@@ -1555,6 +1592,8 @@ def run_torch_sft_loop(
                 break
 
             batch = _move_batch_to_device(batch, dev)
+            if global_ce_weight_scale != 1.0 and "loss_weights" in batch:
+                batch["loss_weights"] = batch["loss_weights"] * global_ce_weight_scale
             micro_step += 1
             accum_in_window += 1
             window_size = rem_batches if (rem_batches > 0 and b_idx >= tail_start_idx) else cfg.gradient_accumulation_steps
@@ -1632,6 +1671,8 @@ def run_torch_sft_loop(
                 optimizer.zero_grad(set_to_none=True)
                 accum_in_window = 0
                 global_step += 1
+                if cfg.max_grad_norm > 0.0 and grad_norm > float(cfg.max_grad_norm):
+                    clipped_steps += 1
 
                 # P1-3: Cross-rank all_reduce logged loss so rank 0 logs exact global loss (not 1/W)
                 logged_loss = accum_loss_val
@@ -1667,6 +1708,8 @@ def run_torch_sft_loop(
                         "loss": round(logged_loss, 6),
                         "lr": scheduler.get_last_lr()[0],
                         "grad_norm": round(grad_norm, 5),
+                        "clipped_step_fraction": round(clipped_steps / max(1, global_step), 4),
+                        "global_ce_weight_scale": round(global_ce_weight_scale, 6),
                         "s3_fork_loss": round(accum_s3_loss / max(1, accum_s3_cnt), 5) if accum_s3_cnt > 0 else 0.0,
                         "regular_loss": round(accum_reg_loss / max(1, accum_reg_cnt), 5) if accum_reg_cnt > 0 else 0.0,
                         "tokens_seen": total_tokens_seen,

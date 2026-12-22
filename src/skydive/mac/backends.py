@@ -2260,6 +2260,7 @@ class LocalPyTorchBackend(MacAgentBackend):
         timestamp_s: float,
         *,
         user_input_pending: bool = False,
+        pixel_changed_override: Optional[bool] = None,
     ) -> BackendGuardResult:
         del pre_image
         if self._session is None:
@@ -2269,6 +2270,7 @@ class LocalPyTorchBackend(MacAgentBackend):
             fresh_image,
             timestamp_sec=float(timestamp_s),
             user_input_pending=user_input_pending,
+            pixel_changed_override=pixel_changed_override,
         )
         self._last_guard_dispatched[int(action_seq)] = bool(gdec.dispatched)
         return BackendGuardResult(

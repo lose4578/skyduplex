@@ -421,8 +421,9 @@ class StreamSession:
             resuming_open_block = self._runner.open_block is not None
             if resuming_open_block and user_input is None and not force_keyframe:
                 # Resuming an interrupted `<think>`/`<|say|>` turn (max_tokens / clause_yield):
-                # avoid injecting a new frame/heartbeat mid-block or clobbering active_zoom_bbox.
-                gate_decision = self._last_gate_decision
+                # avoid injecting a new frame/heartbeat mid-block, clobbering active_zoom_bbox,
+                # or double-counting visual tokens from the previous tick.
+                gate_decision = None
                 compacted_ingest = False
             else:
                 t_ing = time.perf_counter()
@@ -440,8 +441,9 @@ class StreamSession:
                 if user_input is not None:
                     self._runner.ingest_user_input(ts, user_input)
 
-        self._last_gate_decision = gate_decision
-        self._record_vis_accounting(gate_decision)
+        if gate_decision is not None:
+            self._last_gate_decision = gate_decision
+            self._record_vis_accounting(gate_decision)
 
         # Capture pre-action visual embeddings immediately before decoding so verify_and_ack works automatically.
         if self._runner.last_seen_frame_embeds is not None:
@@ -587,6 +589,7 @@ class StreamSession:
         timestamp_sec: Optional[float] = None,
         *,
         user_input_pending: bool = False,
+        pixel_changed_override: Optional[bool] = None,
     ) -> GuardDecision:
         """Run the ``+16.7ms`` fresh-frame dispatch guard using auto-captured ``pre_act_embeds`` and ingest the ack."""
         img = _normalize_image_input(fresh_frame)
@@ -597,6 +600,7 @@ class StreamSession:
             fresh_frame=img,
             pre_act_embeds=self._pre_act_embeds,
             user_input_pending=user_input_pending,
+            pixel_changed_override=pixel_changed_override,
         )
         if fresh_gate is not None:
             self._last_gate_decision = fresh_gate

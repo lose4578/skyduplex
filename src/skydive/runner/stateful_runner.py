@@ -23,11 +23,12 @@ import inspect
 import time
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 import torch.nn as nn
 
 from skydive.perception.gate import DualKeyBeliefGate, DualKeyGateConfig, GateDecision
-from skydive.perception.resize import ResizePreset
+from skydive.perception.resize import ResizePreset, smart_resize_128x32
 from skydive.perception.vit_wrapper import FrameLike, FrozenStaticPairViT
 from skydive.protocol.effort import (
     ModelFamily,
@@ -263,6 +264,34 @@ def _model_accepts_ple(target: nn.Module) -> bool:
         or hasattr(target, "ple_embed")
         or hasattr(target, "ple_embedding")
     )
+
+
+def _frame_to_grid_rgb(
+    frame: Any,
+    *,
+    preset: ResizePreset,
+    target_size: Optional[Tuple[int, int]] = None,
+) -> Optional[np.ndarray]:
+    """Convert a PIL Image or HWC numpy array to a 128x32-aligned uint8 RGB grid (no silent excepts)."""
+    from PIL import Image as _PILImage
+
+    pil_img: Optional[_PILImage.Image] = None
+    if isinstance(frame, _PILImage.Image):
+        pil_img = frame.convert("RGB")
+    elif isinstance(frame, np.ndarray) and frame.ndim == 3 and frame.shape[2] >= 3:
+        arr = frame[:, :, :3]
+        if arr.dtype != np.uint8:
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+        pil_img = _PILImage.fromarray(arr, mode="RGB")
+    if pil_img is None:
+        return None
+    if target_size is not None:
+        grid_w, grid_h = int(target_size[0]), int(target_size[1])
+    else:
+        grid_w, grid_h = smart_resize_128x32(pil_img.width, pil_img.height, preset=preset)
+    if pil_img.size != (grid_w, grid_h):
+        pil_img = pil_img.resize((grid_w, grid_h), resample=_PILImage.Resampling.BICUBIC)
+    return np.asarray(pil_img, dtype=np.uint8).copy()
 
 
 def _unwrap_peft_model(model: nn.Module) -> nn.Module:
@@ -542,6 +571,13 @@ class StatefulSessionRunner:
             if self.config.pixel_pregate_max_diff > 0:
                 encode_kwargs["pixel_pregate_max_diff"] = self.config.pixel_pregate_max_diff
             initial_frame_embeds = self.vit.encode_frame(initial_frame, **encode_kwargs)
+            # Commit initial frame RGB into `_last_belief_rgb` so tick 1 can immediately pre-gate
+            # zero-change frames without a redundant ViT pass (`P1-34`) and stay locked to `belief_ref` (`P0-06`).
+            self._last_belief_rgb = _frame_to_grid_rgb(
+                initial_frame,
+                preset=eff_preset,
+                target_size=(int(initial_frame_embeds.shape[1]) * 32, int(initial_frame_embeds.shape[0]) * 32),
+            )
 
         if initial_frame_embeds is not None:
             if initial_frame_embeds.ndim != 3:
@@ -928,6 +964,45 @@ class StatefulSessionRunner:
         eff_preset: ResizePreset = (
             preset if preset is not None else ("low_res" if self.config.mode == "video" else "default")
         )
+
+        # P1-34: Compute fast pure-NumPy 32x32 pixel-cell dirty mask BEFORE running ViT!
+        # When `pixel_pregate_max_diff > 0` (live inference) and 0 cells changed against committed
+        # `_last_belief_rgb`, skip the 1.0-1.5s ViT encode completely!
+        cur_rgb = _frame_to_grid_rgb(frame, preset=eff_preset, target_size=eff_target_size)
+        pixel_dirty_mask: Optional[torch.Tensor] = None
+        if (
+            cur_rgb is not None
+            and self._last_belief_rgb is not None
+            and self._last_belief_rgb.shape == cur_rgb.shape
+            and not force_keyframe
+            and not is_gop_keyframe
+        ):
+            h_px, w_px = cur_rgb.shape[0] // 32, cur_rgb.shape[1] // 32
+            diff = np.abs(
+                cur_rgb.astype(np.int16) - self._last_belief_rgb.astype(np.int16)
+            ).max(axis=-1)
+            cell_counts = (diff > 12).reshape(h_px, 32, w_px, 32).sum(axis=(1, 3))
+            pixel_dirty_mask = torch.from_numpy(cell_counts >= 4)
+            if (
+                self.config.pixel_pregate_max_diff > 0
+                and self.last_seen_frame_embeds is not None
+                and not bool(pixel_dirty_mask.any().item())
+            ):
+                self.last_timestamp_sec = float(timestamp_sec)
+                clean_dec = GateDecision(
+                    is_keyframe=False,
+                    quad_coords=[],
+                    visual_embeds=None,
+                    dirty_ratio=0.0,
+                    needs_confirm_frame=False,
+                )
+                hb_tick = (
+                    self.ingest_wait_heartbeat(timestamp_sec)
+                    if emit_heartbeat_if_clean
+                    else None
+                )
+                return (clean_dec, hb_tick, False)
+
         encode_kwargs: Dict[str, Any] = {
             "preset": eff_preset,
             "target_size": eff_target_size,
@@ -936,39 +1011,9 @@ class StatefulSessionRunner:
             encode_kwargs["pixel_pregate_max_diff"] = self.config.pixel_pregate_max_diff
         frame_embeds = self.vit.encode_frame(frame, **encode_kwargs)
         h_m, w_m = int(frame_embeds.shape[0]), int(frame_embeds.shape[1])
-
-        # Compute fast pure-NumPy 32x32 pixel-cell dirty mask against last keyframe RGB to block
-        # ViT global self-attention bleed from turning tiny ~4% animations into dense keyframes (#65).
-        cur_rgb: Optional[np.ndarray] = None
-        pixel_dirty_mask: Optional[torch.Tensor] = None
-        try:
-            from PIL import Image as _PILImage
-
-            pil_img: Optional[_PILImage.Image] = None
-            if isinstance(frame, _PILImage.Image):
-                pil_img = frame.convert("RGB")
-            elif isinstance(frame, np.ndarray) and frame.ndim == 3:
-                pil_img = _PILImage.fromarray(frame.astype(np.uint8)).convert("RGB")
-            if pil_img is not None:
-                grid_w, grid_h = w_m * 32, h_m * 32
-                if pil_img.size != (grid_w, grid_h):
-                    pil_img = pil_img.resize((grid_w, grid_h), resample=_PILImage.Resampling.BICUBIC)
-                cur_rgb = np.asarray(pil_img, dtype=np.uint8)
-                if (
-                    self._last_belief_rgb is not None
-                    and self._last_belief_rgb.shape == cur_rgb.shape
-                    and not force_keyframe
-                    and not is_gop_keyframe
-                ):
-                    diff = np.abs(
-                        cur_rgb.astype(np.int16) - self._last_belief_rgb.astype(np.int16)
-                    ).max(axis=-1)
-                    # [H_m, 32, W_m, 32] -> count changed pixels (>12 RGB diff) per 32x32 cell
-                    cell_counts = (diff > 12).reshape(h_m, 32, w_m, 32).sum(axis=(1, 3))
-                    pixel_dirty_mask = torch.from_numpy(cell_counts >= 4)
-        except Exception:
-            cur_rgb = None
+        if pixel_dirty_mask is not None and pixel_dirty_mask.shape != (h_m, w_m):
             pixel_dirty_mask = None
+            cur_rgb = None
 
         decision, tick, compacted = self.ingest_frame_embeds(
             frame_embeds=frame_embeds,
@@ -977,8 +1022,21 @@ class StatefulSessionRunner:
             force_keyframe=force_keyframe,
             pixel_dirty_mask=pixel_dirty_mask,
         )
-        if cur_rgb is not None and (decision.is_keyframe or compacted or self._last_belief_rgb is None):
-            self._last_belief_rgb = cur_rgb
+        # P0-06: Keep committed RGB belief 100% locked cell-for-cell to `gate.belief_ref`
+        # across BOTH full keyframes AND sparse delta quads (prevents A->B->A vanished-popup split!).
+        if cur_rgb is not None:
+            if (
+                decision.is_keyframe
+                or compacted
+                or self._last_belief_rgb is None
+                or self._last_belief_rgb.shape != cur_rgb.shape
+            ):
+                self._last_belief_rgb = cur_rgb.copy()
+            elif decision.quad_coords:
+                for qh, qw0 in decision.quad_coords:
+                    y0, y1 = int(qh) * 32, (int(qh) + 1) * 32
+                    x0, x1 = int(qw0) * 32, (int(qw0) + 4) * 32
+                    self._last_belief_rgb[y0:y1, x0:x1] = cur_rgb[y0:y1, x0:x1]
         if not decision.has_visual_update and not compacted and emit_heartbeat_if_clean:
             tick = self.ingest_wait_heartbeat(timestamp_sec)
         return (decision, tick, compacted)
@@ -1052,6 +1110,7 @@ class StatefulSessionRunner:
         fresh_frame_embeds: Optional[torch.Tensor] = None,
         pre_act_embeds: Optional[torch.Tensor] = None,
         user_input_pending: bool = False,
+        pixel_changed_override: Optional[bool] = None,
     ) -> Tuple[GuardDecision, Optional[GateDecision]]:
         """Run `+16.7ms` fresh-frame guard, register gate exemption or compute rejection delta, and ingest ack."""
         if fresh_frame_embeds is None and fresh_frame is not None:
@@ -1067,6 +1126,7 @@ class StatefulSessionRunner:
             pre_act_embeds=ref_pre_act,
             fresh_embeds=fresh_frame_embeds,
             user_input_pending=user_input_pending,
+            pixel_changed_override=pixel_changed_override,
         )
         gate_dec: Optional[GateDecision] = None
         if gdec.dispatched:

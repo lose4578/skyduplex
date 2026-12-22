@@ -127,6 +127,32 @@ def _encode_no_special(tokenizer: Any, text: str) -> List[int]:
     return [int(i) for i in ids]
 
 
+def encode_untrusted_text(tokenizer: Any, text: str) -> List[int]:
+    """C-P1-13: Encode untrusted text (user input, goal, ledger, note) with ``split_special_tokens=True``.
+
+    Prevents literal control tags like ``<|act|>`` or ``<|im_end|>`` inside user/page text from
+    being tokenized into special protocol token IDs and injecting into the action channel.
+    """
+    try:
+        ids = tokenizer.encode(text, add_special_tokens=False, split_special_tokens=True)
+        return [int(i) for i in ids]
+    except TypeError:
+        pass
+    if hasattr(tokenizer, "split_special_tokens"):
+        prev = getattr(tokenizer, "split_special_tokens")
+        try:
+            setattr(tokenizer, "split_special_tokens", True)
+            ids = tokenizer.encode(text, add_special_tokens=False)
+            return [int(i) for i in ids]
+        finally:
+            try:
+                setattr(tokenizer, "split_special_tokens", prev)
+            except Exception:
+                pass
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    return [int(i) for i in ids]
+
+
 def _resolve_pad_id(
     tokenizer: Any,
     protocol_tokens: Optional[ProtocolTokens] = None,
@@ -230,7 +256,7 @@ def build_ack_tick(
     pad_count = 0
 
     if user_text:
-        token_ids.extend(_encode_no_special(tokenizer, f"\n{user_text}"))
+        token_ids.extend(encode_untrusted_text(tokenizer, f"\n{user_text}"))
 
     if quad_coords:
         if l_before is None:
@@ -267,7 +293,7 @@ def build_user_input_tick(
 ) -> TickSegment:
     """Build a streaming user-input tick: `<t.t seconds>` + user instruction text."""
     ts_ids = _encode_no_special(tokenizer, format_timestamp(timestamp_sec))
-    text_ids = _encode_no_special(tokenizer, user_text)
+    text_ids = encode_untrusted_text(tokenizer, user_text)
     token_ids = ts_ids + text_ids
     return TickSegment(
         tick_type="user_input",

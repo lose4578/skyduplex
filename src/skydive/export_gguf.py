@@ -550,6 +550,11 @@ def export_gguf(
         meta = SkyDuplexMetadata.from_dict(json.loads(src_cfg.read_text(encoding="utf-8")))
         if has_corners:
             meta.gate_config["force_corner_anchors"] = True
+        # Ensure GGUF sidecar never inherits legacy fixed 16:9 grid_hw ([22, 40]) onto Retina displays
+        for mode_entry in (meta.modes or {}).values():
+            if isinstance(mode_entry, dict):
+                mode_entry["grid_hw"] = None
+                mode_entry["resolution"] = None
     else:
         meta = SkyDuplexMetadata(
             model_family=infer_model_family(validation.get("model_type") or str(src_dir)),

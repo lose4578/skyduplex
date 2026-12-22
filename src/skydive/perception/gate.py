@@ -117,20 +117,26 @@ class DualKeyGateConfig:
     # Omitted from `params_hash()` when False so all existing ViT cache hashes stay bit-identical.
     force_corner_anchors: bool = False
 
+    # Opt-in pixel-cell dirty fraction floor (0.0 = disabled / legacy hash parity; >0.0 included in hash).
+    pixel_dirty_cell_floor: float = 0.0
+
     def params_hash(self) -> str:
         """Deterministic short SHA256 hash of all gate parameters for ViT cache keying.
 
         Omits ``keyframe_max_dirty_quads`` when ``None`` so legacy Stage 0 G3 configs
         (``keyframe_dirty_ratio=0.40, keyframe_max_dirty_quads=None``) preserve the exact
         legacy hash ``7a762ba4d3ba6e19`` for backward-compatible cache loading.
-        Also omits ``force_corner_anchors`` when ``False`` so existing cache hashes remain
-        bit-identical (default ``ed20f53f0c34388a``, G3 ``7d3182c0f05bc698``, legacy ``7a762ba4d3ba6e19``).
+        Also omits ``force_corner_anchors`` when ``False`` and ``pixel_dirty_cell_floor`` when
+        ``0.0`` so existing cache hashes remain bit-identical (default ``ed20f53f0c34388a``,
+        G3 ``7d3182c0f05bc698``, legacy ``7a762ba4d3ba6e19``).
         """
         data = asdict(self)
         if data.get("keyframe_max_dirty_quads") is None:
             data.pop("keyframe_max_dirty_quads", None)
         if not data.get("force_corner_anchors", False):
             data.pop("force_corner_anchors", None)
+        if float(data.get("pixel_dirty_cell_floor", 0.0) or 0.0) == 0.0:
+            data.pop("pixel_dirty_cell_floor", None)
         payload = json.dumps(data, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
@@ -608,12 +614,15 @@ class DualKeyBeliefGate:
         with torch.inference_mode(False):
             self.prev_feats = frame_embeds.detach().clone()
 
-        # 4b. Hardware-verified pixel-cell floor against ViT global self-attention bleed (#65):
-        # When raw-frame pixel diffs are supplied, suppress distant static cells whose ViT cosine
-        # distance bled solely from a small localized animation (keeping a 3x3 halo around every
-        # pixel-changed cell so genuine UI edges/modals are never lost).
+        # 4b. Hardware-verified pixel-cell floor against ViT global self-attention bleed (#65/#73):
+        # - Dense keyframe escalation (`dirty_ratio` / `exceeds_quad_cap`) uses UN-DILATED pixel
+        #   support so ~37 spread changed cells (~4%) NEVER inflate via 3x3 dilation into >48 quads!
+        # - Sparse quad emission retains a 3x3 halo around genuinely pixel-changed cells so UI
+        #   edges/borders around localized updates are never clipped.
+        kf_dirty = effective_dirty
         if pixel_dirty_mask is not None and pixel_dirty_mask.shape == (h_dim, w_dim):
             px_mask = pixel_dirty_mask.to(device=device, dtype=torch.bool)
+            kf_dirty = effective_dirty & px_mask
             px_dilated = (
                 F.max_pool2d(
                     px_mask.float().unsqueeze(0).unsqueeze(0),
@@ -629,9 +638,9 @@ class DualKeyBeliefGate:
             settle_priority_mask = settle_priority_mask & px_dilated
 
         # 5. Scene-cut / modal / scroll keyframe fallback (dirty_ratio > threshold OR dirty quads > cap).
-        dirty_ratio = float(effective_dirty.float().mean().item())
-        quad_dirty = effective_dirty.reshape(h_dim, n_quads_row, 4).any(dim=-1)  # [H, Q]
-        num_dirty_quads = int(quad_dirty.sum().item())
+        dirty_ratio = float(kf_dirty.float().mean().item())
+        kf_quad_dirty = kf_dirty.reshape(h_dim, n_quads_row, 4).any(dim=-1)  # [H, Q]
+        num_dirty_quads = int(kf_quad_dirty.sum().item())
         exceeds_quad_cap = (
             cfg.keyframe_max_dirty_quads is not None
             and num_dirty_quads > cfg.keyframe_max_dirty_quads
@@ -655,6 +664,7 @@ class DualKeyBeliefGate:
             )
 
         # 6. 1x4 horizontal quad packing + dirty-only aging + raster-order emission.
+        quad_dirty = effective_dirty.reshape(h_dim, n_quads_row, 4).any(dim=-1)  # [H, Q]
         quad_settle = settle_priority_mask.reshape(h_dim, n_quads_row, 4).any(dim=-1)  # [H, Q]
         quad_max_dist = dist_eff.reshape(h_dim, n_quads_row, 4).max(dim=-1).values  # [H, Q]
 

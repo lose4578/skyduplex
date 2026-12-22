@@ -280,6 +280,11 @@ def evaluate_composite_20(
                         except RuntimeError:
                             step_global = out.parsed_action
                         actions_taken.append(step_global.render_action_text(wrap_tags=False))
+                        pre_act_embeds = (
+                            runner.gate.belief_ref.detach().clone()
+                            if runner.gate.belief_ref is not None
+                            else None
+                        )
                         _execute_playwright_action(page, step_global, width, height)
                         page.wait_for_timeout(120)
                         img_post = Image.open(io.BytesIO(page.screenshot(type="png"))).convert("RGB")
@@ -289,8 +294,8 @@ def evaluate_composite_20(
                         dec = runner.guard.evaluate(
                             step=step_global,
                             timestamp_sec=ts_now,
-                            pre_act_embeds=runner.gate.belief_ref,
-                            fresh_embeds=runner.gate.belief_ref,
+                            pre_act_embeds=pre_act_embeds,
+                            fresh_embeds=emb_post,
                         )
                         runner.ingest_action_ack(ts_now, dec, fresh_frame_embeds=emb_post)
                         runner.ingest_frame_embeds(emb_post, timestamp_sec=ts_now + 0.05)

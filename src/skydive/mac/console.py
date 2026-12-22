@@ -609,9 +609,23 @@ class TaskScopedBackend(MacAgentBackend):
         self.flush_guard()
         mode = self.target_guard if self.target_guard in TARGET_GUARD_MODES else "strict"
         guard = self._runner_guard() if mode != "strict" else None
-        if guard is None or user_input_pending or (mode == "pixel" and target_pixels_changed(action, pre_image, fresh_image)):
-            # strict / no relaxable guard / user input (always rejects) / real pixel change: the
-            # model's own check decides, synchronously
+        px_changed = mode == "pixel" and target_pixels_changed(action, pre_image, fresh_image)
+        if guard is None or user_input_pending or px_changed:
+            # strict / no relaxable guard / user input (always rejects) / real pixel change:
+            # run synchronously and pass pixel_changed_override=True when pixel mode escalated
+            # (so RGB shifts, drag endpoints, & keyboard focus changes reject cleanly in guard!).
+            if px_changed:
+                try:
+                    import inspect
+
+                    if "pixel_changed_override" in inspect.signature(self.wrapped_backend.verify_action).parameters:
+                        return self.wrapped_backend.verify_action(
+                            action, action_seq, pre_image, fresh_image, timestamp_s,
+                            user_input_pending=user_input_pending,
+                            pixel_changed_override=True,
+                        )
+                except (TypeError, ValueError):
+                    pass
             return self.wrapped_backend.verify_action(action, action_seq, pre_image, fresh_image, timestamp_s, user_input_pending=user_input_pending)
         self._pending_guard = (action, action_seq, pre_image, fresh_image, timestamp_s)
         self.deferred_guards += 1

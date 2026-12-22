@@ -224,6 +224,11 @@ def evaluate_long_memory_12(
                         except RuntimeError:
                             step_g = out.parsed_action
                         actions_taken.append(step_g.render_action_text(wrap_tags=False))
+                        pre_act_embeds = (
+                            runner.gate.belief_ref.detach().clone()
+                            if runner.gate.belief_ref is not None
+                            else None
+                        )
                         _execute_playwright_action(page, step_g, width, height)
                         page.wait_for_timeout(120)
                         img_p = Image.open(io.BytesIO(page.screenshot(type="png"))).convert("RGB")
@@ -233,8 +238,8 @@ def evaluate_long_memory_12(
                         dec = runner.guard.evaluate(
                             step=step_g,
                             timestamp_sec=ts_now,
-                            pre_act_embeds=runner.gate.belief_ref,
-                            fresh_embeds=runner.gate.belief_ref,
+                            pre_act_embeds=pre_act_embeds,
+                            fresh_embeds=emb_p,
                         )
                         runner.ingest_action_ack(ts_now, dec, fresh_frame_embeds=emb_p)
                         runner.ingest_frame_embeds(emb_p, timestamp_sec=ts_now + 0.05)
