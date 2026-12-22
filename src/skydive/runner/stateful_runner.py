@@ -32,11 +32,15 @@ from skydive.perception.vit_wrapper import FrameLike, FrozenStaticPairViT
 from skydive.protocol.effort import (
     ModelFamily,
     ReasoningEffort,
-    build_streaming_system_prefix,
     validate_effort_for_model_family,
 )
 from skydive.protocol.ir import ActionStep, ActionType, CoordConfig, map_zoom_to_global, parse_action_text
 from skydive.protocol.mrope import MRoPECursor, MRoPEMode, compute_sparse_mrope_positions
+from skydive.protocol.rendering import (
+    DEFAULT_GUI_SYSTEM_PROMPT,
+    DEFAULT_PROACTIVE_SYSTEM_PROMPT,
+    render_system_prefix,
+)
 from skydive.protocol.ticks import (
     AckStatus,
     TickSegment,
@@ -59,9 +63,9 @@ from skydive.runner.guard import DualSilenceController, FreshFrameGuard, GuardDe
 CLAUSE_PUNCTUATION = frozenset(".,;!?，。；！？\n")
 
 # Exact training-aligned system prompts & inference modes
-GUI_SYSTEM_PROMPT: str = "You are Skydive, a real-time full-duplex GUI agent."
+GUI_SYSTEM_PROMPT: str = DEFAULT_GUI_SYSTEM_PROMPT
 S4_GUI_SYSTEM_PROMPT: str = "You are a real-time full-duplex GUI agent."
-VIDEO_SYSTEM_PROMPT: str = "You are Skydive, a real-time full-duplex proactive visual assistant."
+VIDEO_SYSTEM_PROMPT: str = DEFAULT_PROACTIVE_SYSTEM_PROMPT
 InferenceMode = Literal["gui", "video"]
 
 
@@ -72,7 +76,6 @@ class RunnerConfig:
     mode: InferenceMode = "gui"
     system_prompt: str = GUI_SYSTEM_PROMPT
     grid_hw: Optional[Tuple[int, int]] = None  # None = dynamic native aspect ratio via smart_resize_128x32
-    auto_sync_grid_hw: bool = True
     mrope_mode: MRoPEMode = "full_canvas"
     soft_budget_min: int = 12
     soft_budget_max: int = 16
@@ -122,14 +125,14 @@ class RunnerConfig:
             meta = metadata.to_dict() if hasattr(metadata, "to_dict") else dict(metadata)
 
         if mode == "gui":
-            grid_hw: Tuple[int, int] = (22, 40)
+            grid_hw: Optional[Tuple[int, int]] = None
             system_prompt = GUI_SYSTEM_PROMPT
             mode_fps = 30.0
             gate_kwargs: Dict[str, Any] = {"tau_sem_floor": 0.0274}
             comp_kwargs: Dict[str, Any] = {}
             mode_max_tokens: Optional[int] = None
         else:
-            grid_hw = (11, 20)
+            grid_hw = None
             system_prompt = VIDEO_SYSTEM_PROMPT
             mode_fps = 2.0
             gate_kwargs = {"tau_sem_floor": 0.0274}
@@ -209,6 +212,11 @@ class RunnerConfig:
         }
         if "is_qwen4" in overrides and "model_family" not in overrides:
             cfg_kwargs["model_family"] = "qwen4" if overrides["is_qwen4"] else "qwen3_5"
+        if "context_window" in overrides:
+            ctx_win = int(overrides.pop("context_window"))
+            if "compaction_config" not in overrides:
+                comp_kwargs["context_window"] = ctx_win
+                cfg_kwargs["compaction_config"] = CompactionConfig(**comp_kwargs)
         cfg_kwargs.update(overrides)
         return cls(**cfg_kwargs)
 
@@ -509,6 +517,8 @@ class StatefulSessionRunner:
         self.silence.reset()
         self.guard.reset()
         self.compactor.metrics.reset()
+        if self.vit is not None and hasattr(self.vit, "reset_pregate"):
+            self.vit.reset_pregate()
 
         if initial_frame_embeds is None and initial_frame is not None:
             if self.vit is None:
@@ -518,14 +528,16 @@ class StatefulSessionRunner:
             )
             target_size = (
                 None
-                if (self.config.grid_hw is None or self.config.auto_sync_grid_hw)
+                if self.config.grid_hw is None
                 else (self.config.grid_hw[1] * 32, self.config.grid_hw[0] * 32)
             )
-            initial_frame_embeds = self.vit.encode_frame(
-                initial_frame,
-                preset=eff_preset,
-                target_size=target_size,
-            )
+            encode_kwargs: Dict[str, Any] = {
+                "preset": eff_preset,
+                "target_size": target_size,
+            }
+            if self.config.pixel_pregate_max_diff > 0:
+                encode_kwargs["pixel_pregate_max_diff"] = self.config.pixel_pregate_max_diff
+            initial_frame_embeds = self.vit.encode_frame(initial_frame, **encode_kwargs)
 
         if initial_frame_embeds is not None:
             if initial_frame_embeds.ndim != 3:
@@ -533,13 +545,9 @@ class StatefulSessionRunner:
                     f"Expected initial_frame_embeds [H, W, D], got shape {tuple(initial_frame_embeds.shape)}"
                 )
             frame_hw = (int(initial_frame_embeds.shape[0]), int(initial_frame_embeds.shape[1]))
-            if self.config.grid_hw is None:
-                self.cursor.grid_hw = frame_hw
-            elif self.config.auto_sync_grid_hw:
-                self.config.grid_hw = frame_hw
-                self.cursor.grid_hw = frame_hw
+            self.cursor.grid_hw = frame_hw
 
-        sys_prefix = build_streaming_system_prefix(
+        sys_prefix = render_system_prefix(
             self.config.system_prompt,
             reasoning_effort=self.config.reasoning_effort,
             model_family=self.config.model_family,
@@ -558,9 +566,67 @@ class StatefulSessionRunner:
         if initial_frame_embeds is not None:
             self.ingest_frame_embeds(initial_frame_embeds, timestamp_sec=timestamp_sec, force_keyframe=True)
 
+    def complete_goal(self, goal: Optional[str] = None) -> Optional[str]:
+        """Pop a completed or timed-out goal from the active stack and record it for compaction `<note>`."""
+        if goal is not None and goal in self.silence.goal_stack:
+            self.silence.goal_stack.remove(goal)
+            popped = goal
+        else:
+            popped = self.silence.pop_goal()
+        if popped is not None:
+            self.completed_goals.append(popped)
+        return popped
+
+    def clear_goals(self) -> None:
+        """Mark all active goals complete and record them in `completed_goals`."""
+        self.completed_goals.extend(self.silence.goal_stack)
+        self.silence.clear_goals()
+
+    def update_post_action_frame(
+        self,
+        fresh_frame_embeds: torch.Tensor,
+        timestamp_sec: Optional[float] = None,
+    ) -> None:
+        """Anchor `last_seen_frame_embeds` on the post-action fresh frame so goal-switch compaction never uses a stale pre-action frame."""
+        self.last_seen_frame_embeds = fresh_frame_embeds.detach().clone()
+        if timestamp_sec is not None:
+            self.last_timestamp_sec = float(timestamp_sec)
+
     @property
     def is_safe_point(self) -> bool:
         return self.open_block is None
+
+    @torch.inference_mode()
+    def generate_compaction_note(self, max_tokens: Optional[int] = None) -> str:
+        """Generate a 1-step `<note>...</note>` cross-page summary from live KV state (`c3_watermark_model_note`)."""
+        if self.last_logits is None:
+            return self.last_note
+        budget = int(max_tokens or self.compactor.config.max_note_tokens)
+        note_open = [self.pt.note_start_id]
+        res = self.cursor.step(note_open)
+        self._forward_chunk(note_open, res.position_ids, res.ple_input_ids.tolist())
+        gen_ids: List[int] = []
+        raw_eos = getattr(self.tokenizer, "eos_token_id", None)
+        eos_ids = (
+            {int(x) for x in raw_eos if x is not None}
+            if isinstance(raw_eos, (list, tuple, set))
+            else ({int(raw_eos)} if raw_eos is not None else set())
+        )
+        for _ in range(max(1, budget)):
+            nxt = _sample_next_token(self.last_logits[0], temperature=0.0)
+            if nxt == self.pt.note_end_id or nxt in eos_ids:
+                break
+            gen_ids.append(nxt)
+            r1 = self.cursor.step([nxt])
+            self._forward_chunk([nxt], r1.position_ids, r1.ple_input_ids.tolist())
+        text = (
+            self.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+            if hasattr(self.tokenizer, "decode")
+            else ""
+        )
+        if text:
+            self.last_note = text
+        return self.last_note
 
     def _execute_compaction(
         self,
@@ -571,6 +637,12 @@ class StatefulSessionRunner:
         note_text: Optional[str] = None,
     ) -> CompactedPrefix:
         """Rebuild the 5-section prefix with `s = 0` M-RoPE reset and re-prefill live KV/DeltaNet state."""
+        resolved_note = note_text
+        if resolved_note is None and self.compactor.config.uses_model_generated_note:
+            resolved_note = self.generate_compaction_note()
+        if resolved_note is None:
+            resolved_note = self.last_note
+
         unclosed = (
             self.unclosed_buffer
             if reason == "hard_watermark" and self.open_block is not None
@@ -580,7 +652,7 @@ class StatefulSessionRunner:
             system_prompt=self.config.system_prompt,
             goal_stack=self.silence.goal_stack,
             ledger_entries=self.guard.ledger,
-            note_text=note_text if note_text is not None else self.last_note,
+            note_text=resolved_note,
             latest_keyframe_embeds=latest_frame_embeds,
             timestamp_sec=timestamp_sec,
             tokenizer=self.tokenizer,
@@ -791,8 +863,6 @@ class StatefulSessionRunner:
         # Keep M-RoPE canvas grid_hw synced with live frame grid (supports arbitrary aspect ratio & monitor switch).
         if frame_hw != self.cursor.grid_hw:
             self.cursor.grid_hw = frame_hw
-        if self.config.grid_hw is not None and self.config.auto_sync_grid_hw and frame_hw != self.config.grid_hw:
-            self.config.grid_hw = frame_hw
         self.last_seen_frame_embeds = frame_embeds.detach().clone()
 
         if not decision.has_visual_update:
@@ -846,7 +916,7 @@ class StatefulSessionRunner:
         if self.vit is None:
             raise ValueError("vit must be provided to call ingest_frame() with raw images")
         eff_target_size = target_size
-        if eff_target_size is None and self.config.grid_hw is not None and not self.config.auto_sync_grid_hw:
+        if eff_target_size is None and self.config.grid_hw is not None:
             eff_target_size = (self.config.grid_hw[1] * 32, self.config.grid_hw[0] * 32)
         eff_preset: ResizePreset = (
             preset if preset is not None else ("low_res" if self.config.mode == "video" else "default")
@@ -907,12 +977,12 @@ class StatefulSessionRunner:
         visual_embeds: Optional[torch.Tensor] = None,
         user_text: Optional[str] = None,
         is_keyframe: bool = False,
-        fresh_embeds: Optional[torch.Tensor] = None,
+        fresh_frame_embeds: Optional[torch.Tensor] = None,
     ) -> TickSegment:
         """Append deterministic action ack tick (plus optional co-occurring visual delta / user input)."""
         self.last_timestamp_sec = float(timestamp_sec)
-        if fresh_embeds is not None:
-            self.last_seen_frame_embeds = fresh_embeds.detach().clone()
+        if fresh_frame_embeds is not None:
+            self.last_seen_frame_embeds = fresh_frame_embeds.detach().clone()
         self.silence.on_real_event()
         tick = build_ack_tick(
             timestamp_sec=timestamp_sec,
@@ -934,23 +1004,23 @@ class StatefulSessionRunner:
         timestamp_sec: float,
         *,
         fresh_frame: Optional[FrameLike] = None,
-        fresh_embeds: Optional[torch.Tensor] = None,
+        fresh_frame_embeds: Optional[torch.Tensor] = None,
         pre_act_embeds: Optional[torch.Tensor] = None,
         user_input_pending: bool = False,
     ) -> Tuple[GuardDecision, Optional[GateDecision]]:
         """Run `+16.7ms` fresh-frame guard, register gate exemption or compute rejection delta, and ingest ack."""
-        if fresh_embeds is None and fresh_frame is not None:
+        if fresh_frame_embeds is None and fresh_frame is not None:
             if self.vit is None:
                 raise ValueError("vit must be provided when passing raw fresh_frame to verify_and_ack()")
             locked_size = (self.cursor.grid_hw[1] * 32, self.cursor.grid_hw[0] * 32)
-            fresh_embeds = self.vit.encode_frame(fresh_frame, target_size=locked_size)
+            fresh_frame_embeds = self.vit.encode_frame(fresh_frame, target_size=locked_size)
 
         ref_pre_act = pre_act_embeds if pre_act_embeds is not None else self.last_seen_frame_embeds
         gdec = self.guard.evaluate(
             step=step,
             timestamp_sec=timestamp_sec,
             pre_act_embeds=ref_pre_act,
-            fresh_embeds=fresh_embeds,
+            fresh_embeds=fresh_frame_embeds,
             user_input_pending=user_input_pending,
         )
         gate_dec: Optional[GateDecision] = None
@@ -964,11 +1034,11 @@ class StatefulSessionRunner:
             self.ingest_action_ack(
                 timestamp_sec=timestamp_sec,
                 guard_decision=gdec,
-                fresh_embeds=fresh_embeds,
+                fresh_frame_embeds=fresh_frame_embeds,
             )
         else:
-            if fresh_embeds is not None:
-                gate_dec = self.gate.step(fresh_embeds, timestamp_sec=timestamp_sec)
+            if fresh_frame_embeds is not None:
+                gate_dec = self.gate.step(fresh_frame_embeds, timestamp_sec=timestamp_sec)
                 has_vis = bool(gate_dec.quad_coords)
                 self.ingest_action_ack(
                     timestamp_sec=timestamp_sec,
@@ -976,7 +1046,7 @@ class StatefulSessionRunner:
                     quad_coords=gate_dec.quad_coords if has_vis else None,
                     visual_embeds=gate_dec.visual_embeds if has_vis else None,
                     is_keyframe=gate_dec.is_keyframe if has_vis else False,
-                    fresh_embeds=fresh_embeds,
+                    fresh_frame_embeds=fresh_frame_embeds,
                 )
             else:
                 self.ingest_action_ack(
@@ -1015,14 +1085,34 @@ class StatefulSessionRunner:
         else:
             eos_ids = {int(raw_eos)}
 
-        def _decode_piece(tid: int) -> str:
-            if hasattr(self.tokenizer, "decode"):
-                return self.tokenizer.decode([tid], skip_special_tokens=False)
-            return self.tokenizer.convert_ids_to_tokens(tid)
-
         generated_ids: List[int] = []
         generated_pieces: List[str] = []
+        decoded_so_far = ""
         stop_reason = "max_tokens"
+
+        def _decode_incremental(tid: int) -> str:
+            nonlocal decoded_so_far
+            if hasattr(self.tokenizer, "decode"):
+                # Incremental full-prefix decode avoids splitting multi-byte UTF-8 CJK characters (`P2`).
+                full_dec = self.tokenizer.decode(generated_ids, skip_special_tokens=False)
+                if full_dec.startswith(decoded_so_far):
+                    piece_txt = full_dec[len(decoded_so_far) :]
+                    decoded_so_far = full_dec
+                    return piece_txt
+                # Handle replacement char \ufffd resolving into a full multi-byte character on next byte token.
+                if "\ufffd" in decoded_so_far and "\ufffd" not in full_dec:
+                    common = 0
+                    for a, b in zip(decoded_so_far, full_dec):
+                        if a != b:
+                            break
+                        common += 1
+                    decoded_so_far = full_dec
+                    return full_dec[common:]
+                decoded_so_far = full_dec
+                return self.tokenizer.decode([tid], skip_special_tokens=False)
+            piece_txt = self.tokenizer.convert_ids_to_tokens(tid)
+            decoded_so_far += piece_txt
+            return piece_txt
         mode = self.open_block or "text"
         act_tokens_in_block = 0
         soft_tokens_in_turn = 0
@@ -1049,7 +1139,7 @@ class StatefulSessionRunner:
                 break
 
             generated_ids.append(next_id)
-            piece = _decode_piece(next_id)
+            piece = _decode_incremental(next_id)
             generated_pieces.append(piece)
             if on_token is not None:
                 on_token(next_id, piece, time.monotonic())
@@ -1133,7 +1223,7 @@ class StatefulSessionRunner:
                         close_ids = nl_ids + [self.pt.think_end_id]
                     for cid in close_ids:
                         generated_ids.append(cid)
-                        cpiece = _decode_piece(cid)
+                        cpiece = _decode_incremental(cid)
                         generated_pieces.append(cpiece)
                         if on_token is not None:
                             on_token(cid, cpiece, time.monotonic())
@@ -1187,7 +1277,7 @@ class StatefulSessionRunner:
         if self.open_block == "act":
             self.open_block = None
 
-        gen_text = "".join(generated_pieces)
+        gen_text = decoded_so_far if decoded_so_far else "".join(generated_pieces)
         if stop_reason == "closed_block" and SAY_START in gen_text:
             # Record verbatim Assistant <|say|> utterance (excluding <think>) for rich dialogue compaction.
             say_idx = gen_text.find(SAY_START)

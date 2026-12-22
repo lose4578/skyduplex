@@ -100,6 +100,73 @@ def build_deterministic_progress_note(
     return text
 
 
+def _normalize_note_body(
+    note_text: str,
+    *,
+    completed_goals: Sequence[str] = (),
+    ledger_lines: Sequence[str] = (),
+) -> str:
+    """Normalize explicit `<note>` text or synthesize canonical deterministic progress summary."""
+    note_clean = (note_text or "").strip()
+    if note_clean.startswith(NOTE_START):
+        note_clean = note_clean[len(NOTE_START) :]
+    if note_clean.endswith(NOTE_END):
+        note_clean = note_clean[: -len(NOTE_END)]
+    note_clean = note_clean.strip()
+    if not note_clean:
+        note_clean = build_deterministic_progress_note(
+            completed_goals=completed_goals,
+            ledger_lines=ledger_lines,
+        )
+    return note_clean
+
+
+def render_compaction_prefix_text(
+    system_prompt: str,
+    goal_stack: Sequence[str],
+    ledger_lines: Sequence[str],
+    note_text: str = "",
+    *,
+    reasoning_effort: Optional[ReasoningEffort] = None,
+    model_family: ModelFamily = "qwen3_5",
+    max_ledger_entries: int = 32,
+    max_note_tokens: int = 150,
+    completed_goals: Sequence[str] = (),
+    dialogue_lines: Sequence[str] = (),
+    max_dialogue_entries: int = 32,
+    tokenizer: Any = None,
+) -> str:
+    """Render canonical Sections 1–4 (+ optional C2 `[DIALOGUE_HISTORY]`) as plain text.
+
+    Single source of truth shared by text-prompt backends (`LocalGGUFBackend`, `OllamaBackend`,
+    `SGLangSessionEngine`) matching `render_compaction_prefix_before_visual()` byte-for-byte
+    (strictly NO trailing newline after `</note>` before Section 5 `<t.t seconds>`).
+    """
+    sec1 = render_system_prefix(
+        system_prompt,
+        reasoning_effort=reasoning_effort,
+        model_family=model_family,
+    )
+    sec2 = render_goal_stack_section(goal_stack)
+    sec_dlg = render_dialogue_history_section(dialogue_lines, max_entries=max_dialogue_entries)
+    sec3 = render_action_ledger_section(ledger_lines, max_entries=max_ledger_entries)
+
+    note_clean = _normalize_note_body(
+        note_text,
+        completed_goals=completed_goals,
+        ledger_lines=ledger_lines,
+    )
+    if tokenizer is not None and hasattr(tokenizer, "encode") and hasattr(tokenizer, "decode"):
+        note_ids = [int(i) for i in tokenizer.encode(note_clean, add_special_tokens=False)][:max_note_tokens]
+        note_clean = tokenizer.decode(note_ids, skip_special_tokens=False)
+    else:
+        max_note_chars = max(16, int(max_note_tokens) * 4)
+        if len(note_clean) > max_note_chars:
+            note_clean = note_clean[: max_note_chars - 3].rstrip() + "..."
+    sec4 = f"{NOTE_START}{note_clean}{NOTE_END}"
+    return sec1 + sec2 + sec_dlg + sec3 + sec4
+
+
 def render_compaction_prefix_before_visual(
     system_prompt: str,
     goal_stack: Sequence[str],
@@ -135,17 +202,11 @@ def render_compaction_prefix_before_visual(
     sec_dlg_ids = _enc(dlg_txt) if dlg_txt else []
     sec3_ids = _enc(render_action_ledger_section(ledger_lines, max_entries=max_ledger_entries))
 
-    note_clean = (note_text or "").strip()
-    if note_clean.startswith(NOTE_START):
-        note_clean = note_clean[len(NOTE_START) :]
-    if note_clean.endswith(NOTE_END):
-        note_clean = note_clean[: -len(NOTE_END)]
-    note_clean = note_clean.strip()
-    if not note_clean:
-        note_clean = build_deterministic_progress_note(
-            completed_goals=completed_goals,
-            ledger_lines=ledger_lines,
-        )
+    note_clean = _normalize_note_body(
+        note_text,
+        completed_goals=completed_goals,
+        ledger_lines=ledger_lines,
+    )
     note_body_ids = _enc(note_clean)[:max_note_tokens]
     sec4_ids = [protocol_tokens.note_start_id] + note_body_ids + [protocol_tokens.note_end_id]
 

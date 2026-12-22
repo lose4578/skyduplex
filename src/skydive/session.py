@@ -733,7 +733,6 @@ class SkyDuplex:
         overrides["temperature"] = float(temperature)
         if grid_hw is not None:
             overrides["grid_hw"] = (int(grid_hw[0]), int(grid_hw[1]))
-            overrides.setdefault("auto_sync_grid_hw", False)
         if system_prompt is not None:
             overrides["system_prompt"] = system_prompt
 

@@ -17,12 +17,13 @@ Blueprint §4.1 Iron Laws:
 from __future__ import annotations
 
 import math
-from typing import Literal, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Literal, Optional, Tuple, Union
 
 import numpy as np
 from PIL import Image
-import torch
-import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    import torch
 
 QWEN_IMAGE_MEAN: Tuple[float, float, float] = (0.5, 0.5, 0.5)
 QWEN_IMAGE_STD: Tuple[float, float, float] = (0.5, 0.5, 0.5)
@@ -135,10 +136,10 @@ def merged_grid_hw(width: int, height: int) -> Tuple[int, int]:
     return (height // MERGED_PATCH_PIXELS, width // MERGED_PATCH_PIXELS)
 
 
-def _to_pil_rgb(frame: Union[Image.Image, np.ndarray, torch.Tensor]) -> Image.Image:
+def _to_pil_rgb(frame: Union[Image.Image, np.ndarray, Any]) -> Image.Image:
     if isinstance(frame, Image.Image):
         return frame.convert("RGB")
-    if isinstance(frame, torch.Tensor):
+    if hasattr(frame, "detach") and hasattr(frame, "cpu") and hasattr(frame, "numpy"):
         arr = frame.detach().cpu().numpy()
     elif isinstance(frame, np.ndarray):
         arr = frame
@@ -163,18 +164,21 @@ def _to_pil_rgb(frame: Union[Image.Image, np.ndarray, torch.Tensor]) -> Image.Im
 
 
 def preprocess_frame(
-    frame: Union[Image.Image, np.ndarray, torch.Tensor],
+    frame: Union[Image.Image, np.ndarray, Any],
     preset: ResizePreset = "default",
     target_size: Optional[Tuple[int, int]] = None,
-    device: Optional[torch.device] = None,
-    dtype: torch.dtype = torch.float32,
-) -> Tuple[torch.Tensor, Tuple[int, int]]:
+    device: Optional[Any] = None,
+    dtype: Optional[Any] = None,
+) -> Tuple["torch.Tensor", Tuple[int, int]]:
     """Pure-scale bicubic resize to 128x32 grid + exact `[0.5, 0.5, 0.5]` mean/std normalization.
 
     Returns:
         frame_chw: Normalized tensor of shape `[3, H_out, W_out]` in `[-1.0, 1.0]`.
         grid_hw: `(H_merged, W_merged)` = `(H_out // 32, W_out // 32)`.
     """
+    import torch
+
+    eff_dtype = torch.float32 if dtype is None else dtype
     pil_img = _to_pil_rgb(frame)
     orig_w, orig_h = pil_img.size
     out_w, out_h = smart_resize_128x32(orig_w, orig_h, preset=preset, target_size=target_size)
@@ -187,17 +191,17 @@ def preprocess_frame(
     mean = torch.tensor(QWEN_IMAGE_MEAN, dtype=torch.float32).view(3, 1, 1)
     std = torch.tensor(QWEN_IMAGE_STD, dtype=torch.float32).view(3, 1, 1)
     tensor = (tensor - mean) / std
-    if device is not None or dtype != torch.float32:
-        tensor = tensor.to(device=device, dtype=dtype)
+    if device is not None or eff_dtype != torch.float32:
+        tensor = tensor.to(device=device, dtype=eff_dtype)
     return tensor, merged_grid_hw(out_w, out_h)
 
 
 def build_static_pair_patches(
-    frame_chw: torch.Tensor,
+    frame_chw: "torch.Tensor",
     patch_size: int = PATCH_SIZE,
     temporal_patch_size: int = TEMPORAL_PATCH_SIZE,
     merge_size: int = MERGE_SIZE,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> Tuple["torch.Tensor", "torch.Tensor"]:
     """Duplicate a single frame `[I_t, I_t]` and pack into Qwen3.5 / Qwen4 ViT patch layout.
 
     STRICT INVARIANT (Blueprint §3 #1 & §4.1):
@@ -208,6 +212,7 @@ def build_static_pair_patches(
         pixel_values: `[grid_h * grid_w, 3 * temporal_patch_size * patch_size * patch_size]`
         grid_thw: `[1, 3]` int64 tensor `[[1, grid_h, grid_w]]`
     """
+    import torch
     if frame_chw.ndim != 3 or frame_chw.shape[0] != 3:
         raise ValueError(f"Expected single frame [3, H, W], got shape {tuple(frame_chw.shape)}")
     _, h, w = frame_chw.shape

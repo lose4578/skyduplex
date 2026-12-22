@@ -25,6 +25,7 @@ from typing import Any, List, Optional, Set, Tuple, Union
 import numpy as np
 from PIL import Image
 
+from skydive.perception.resize import smart_resize_128x32
 from skydive.protocol.ir import ActionStep
 
 MERGED_PATCH_PIXELS: int = 32
@@ -79,14 +80,19 @@ def validate_target_size(target_size: Tuple[int, int]) -> Tuple[int, int]:
 
 def resize_to_grid(
     image: Image.Image,
-    target_size: Tuple[int, int] = DEFAULT_TARGET_SIZE,
+    target_size: Optional[Tuple[int, int]] = None,
 ) -> Image.Image:
-    """Pure-scale ``BICUBIC`` resize to exact ``128x32``-aligned ``target_size``.
+    """Pure-scale ``BICUBIC`` resize to exact ``128x32``-aligned dimensions.
 
+    When ``target_size is None``, uses :func:`smart_resize_128x32` to preserve the frame's
+    native aspect ratio (e.g., 16:10 Retina ``2880x1800`` -> ``1280x800``; 16:9 -> ``1280x704``).
     ZERO letterbox padding and ZERO cropping, matching SkyDuplex visual geometry.
     """
-    tw, th = validate_target_size(target_size)
     rgb = image.convert("RGB") if image.mode != "RGB" else image
+    if target_size is None:
+        tw, th = smart_resize_128x32(rgb.width, rgb.height, preset="default")
+    else:
+        tw, th = validate_target_size(target_size)
     if rgb.size == (tw, th):
         return rgb
     return rgb.resize((tw, th), resample=Image.Resampling.BICUBIC)
@@ -148,7 +154,7 @@ class MacScreenCapturer:
         backend: str = "auto",
         display_index: int = 0,
         display_id: Optional[int] = None,
-        target_size: Tuple[int, int] = DEFAULT_TARGET_SIZE,
+        target_size: Optional[Tuple[int, int]] = None,
         capture_timeout_s: float = 5.0,
     ) -> None:
         if backend not in self.VALID_BACKENDS:
@@ -158,7 +164,9 @@ class MacScreenCapturer:
         self.requested_backend = backend
         self.display_index = max(0, int(display_index))
         self.display_id = display_id
-        self.target_size = validate_target_size(target_size)
+        self.target_size: Optional[Tuple[int, int]] = (
+            validate_target_size(target_size) if target_size is not None else None
+        )
         self.capture_timeout_s = float(capture_timeout_s)
         # Transient ScreenCaptureKit timeouts (e.g. another process capturing at the same
         # time) are retried so one hiccup cannot end a live session.
@@ -405,6 +413,8 @@ class MacScreenCapturer:
     ) -> Image.Image:
         """Capture one frame and pure-scale ``BICUBIC`` resize to exact ``128x32`` grid.
 
+        When both ``target_size`` and ``self.target_size`` are ``None``, preserves native
+        display aspect ratio via :func:`smart_resize_128x32`.
         Caches the full-resolution unscaled screenshot on :attr:`last_raw_image` so
         ``zoom(x1,y1,x2,y2)`` crops preserve native Retina / 4K pixel sharpness.
         """
@@ -594,6 +604,23 @@ class GridPixelGate:
         force_keyframe: bool = False,
     ) -> PixelGateResult:
         """Compare incoming frame against ``belief_ref`` and update dirty cells."""
+        # Dynamically adopt 128x32-aligned geometry on aspect-ratio / monitor changes.
+        if isinstance(image, Image.Image):
+            iw, ih = image.size
+        else:
+            arr_shape = np.asarray(image).shape
+            ih, iw = (int(arr_shape[0]), int(arr_shape[1])) if len(arr_shape) >= 2 else (0, 0)
+        if (
+            iw > 0
+            and ih > 0
+            and iw % QUAD_WIDTH_PIXELS == 0
+            and ih % self.cell_px == 0
+        ):
+            new_hw = (ih // self.cell_px, iw // self.cell_px)
+            if new_hw != self.grid_hw:
+                self.grid_hw = new_hw
+                self.belief_ref = None
+
         cur = self._extract_patches(image)
         h_m, w_m = self.grid_hw
         total_cells = h_m * w_m

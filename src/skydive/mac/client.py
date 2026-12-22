@@ -48,7 +48,7 @@ class MacClientConfig:
     mode: Literal["gui", "video"] = "gui"
     fps: float = 2.0
     max_wait_s: float = 5.0
-    target_size: Tuple[int, int] = DEFAULT_TARGET_SIZE
+    target_size: Optional[Tuple[int, int]] = None
     capture_backend: str = "auto"
     display_index: int = 0
     dry_run: bool = True
@@ -257,6 +257,7 @@ class MacDesktopAgent:
                 cfg.gguf_path,
                 cfg.mmproj_path,
                 n_ctx=max(int(cfg.ctx_size), 20480),
+                ctx_size=int(cfg.ctx_size),
                 n_gpu_layers=cfg.n_gpu_layers,
                 temperature=cfg.temperature,
                 target_size=cfg.target_size,
@@ -269,6 +270,7 @@ class MacDesktopAgent:
                 dtype=cfg.dtype,
                 temperature=cfg.temperature,
                 target_size=cfg.target_size,
+                ctx_size=int(cfg.ctx_size),
             )
         raise ValueError(f"Unsupported backend: {cfg.backend!r}")
 
@@ -488,7 +490,11 @@ class MacDesktopAgent:
                 if self.config.fresh_frame_delay_s > 0.0:
                     self._sleep(self.config.fresh_frame_delay_s)
                 fresh_ts = timestamp_s + self.config.fresh_frame_delay_s
-                fresh_image = self._capturer.capture_frame(target_size=self.config.target_size)
+                fresh_image = (
+                    self._capturer.capture_frame(target_size=self.config.target_size)
+                    if self.config.target_size is not None
+                    else self._capturer.capture_frame()
+                )
 
                 if interactive_stdin:
                     self._handle_stdin_command(fresh_ts)
@@ -661,7 +667,11 @@ class MacDesktopAgent:
             self.safety_monitor.poll_cursor_override()
 
         t_start = time.perf_counter()
-        pre_image = self._capturer.capture_frame(target_size=self.config.target_size)
+        pre_image = (
+            self._capturer.capture_frame(target_size=self.config.target_size)
+            if self.config.target_size is not None
+            else self._capturer.capture_frame()
+        )
         t_captured = time.perf_counter()
         turn: BackendTurn = self.backend.step_frame(
             pre_image,

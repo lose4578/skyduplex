@@ -283,10 +283,11 @@ def test_skyduplex_metadata_roundtrip_and_defaults() -> None:
     assert meta.gate_config["tau_sem_floor"] == pytest.approx(0.0274)
     assert meta.gate_config["keyframe_dirty_ratio"] == pytest.approx(0.25)
     assert meta.gate_config["keyframe_max_dirty_quads"] == 48
+    assert meta.gate_config["force_corner_anchors"] is False
     assert meta.default_reasoning_effort is None
-    assert meta.modes["gui"]["grid_hw"] == [22, 40]
-    assert meta.modes["gui"]["resolution"] == [1280, 704]
-    assert meta.modes["video"]["grid_hw"] == [11, 20]
+    assert meta.modes["gui"]["grid_hw"] is None
+    assert meta.modes["gui"]["resolution"] is None
+    assert meta.modes["video"]["grid_hw"] is None
     assert meta.modes["video"]["fps"] == 2.0
     assert meta.modes["video"]["max_stale_keyframes"] == 0
 
@@ -302,8 +303,8 @@ def test_skyduplex_metadata_roundtrip_and_defaults() -> None:
     # Partial modes dict preserves defaults cleanly
     partial = SkyDuplexMetadata.from_dict({"modes": {"gui": {"fps": 15.0}}, "unknown_future_field": 123})
     assert partial.modes["gui"]["fps"] == 15.0
-    assert partial.modes["gui"]["grid_hw"] == [22, 40]
-    assert partial.modes["video"]["grid_hw"] == [11, 20]
+    assert partial.modes["gui"]["grid_hw"] is None
+    assert partial.modes["video"]["grid_hw"] is None
 
     with pytest.raises(ValueError, match="FORBIDDEN"):
         SkyDuplexMetadata.from_dict({"model_family": "qwen3_5", "default_reasoning_effort": "low"})

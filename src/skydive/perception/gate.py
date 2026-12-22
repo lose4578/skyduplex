@@ -22,17 +22,62 @@ from collections import deque
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
-from typing import Deque, Dict, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn.functional as F
+
+
+def detect_checkpoint_corner_anchors(
+    checkpoint_path: Union[str, Path, None],
+    *,
+    model: Any = None,
+) -> bool:
+    """Auto-detect whether a checkpoint was trained with ``force_corner_anchors=True``.
+
+    Single canonical detector shared across model loader, export, eval harnesses, and demos.
+    Checks ``model._skydive_force_corner_anchors`` (when provided) plus ``skyduplex_config.json``,
+    ``sft_config.json``, ``run_provenance.json``, and ``config.json`` in ``checkpoint_path`` and
+    its parent directory.
+    """
+    if model is not None and bool(getattr(model, "_skydive_force_corner_anchors", False)):
+        return True
+    if not checkpoint_path:
+        return False
+    ckpt = Path(checkpoint_path)
+    candidates = [
+        ckpt / "skyduplex_config.json",
+        ckpt / "sft_config.json",
+        ckpt / "run_provenance.json",
+        ckpt / "config.json",
+        ckpt.parent / "skyduplex_config.json",
+        ckpt.parent / "sft_config.json",
+        ckpt.parent / "run_provenance.json",
+    ]
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if bool(data.get("force_corner_anchors")) or bool(data.get("_skydive_force_corner_anchors")):
+            return True
+        for sub_key in ("gate_config", "config", "sft_config"):
+            sub = data.get(sub_key)
+            if isinstance(sub, dict) and bool(sub.get("force_corner_anchors")):
+                return True
+    return False
 
 
 @dataclass
 class DualKeyGateConfig:
     """Hyperparameters for `DualKeyBeliefGate` (calibrated by Stage 0 Gate G3)."""
 
-    tau_sem_floor: float = 0.0274
+    tau_sem_floor: float = 0.04
     k_sigma: float = 3.0
     k_sigma_lossy: float = 1.82
     noise_window_sec: float = 4.0
@@ -67,16 +112,25 @@ class DualKeyGateConfig:
     max_quads_per_tick: int = 16
     aging_alpha: float = 0.10
 
+    # Opt-in Astra 2-corner anchor: when True, union top-left (0, 0) + bottom-right (H-1, W-4)
+    # quads on every non-empty sparse delta tick (+0..8 tok).
+    # Omitted from `params_hash()` when False so all existing ViT cache hashes stay bit-identical.
+    force_corner_anchors: bool = False
+
     def params_hash(self) -> str:
         """Deterministic short SHA256 hash of all gate parameters for ViT cache keying.
 
         Omits ``keyframe_max_dirty_quads`` when ``None`` so legacy Stage 0 G3 configs
         (``keyframe_dirty_ratio=0.40, keyframe_max_dirty_quads=None``) preserve the exact
         legacy hash ``7a762ba4d3ba6e19`` for backward-compatible cache loading.
+        Also omits ``force_corner_anchors`` when ``False`` so existing cache hashes remain
+        bit-identical (default ``ed20f53f0c34388a``, G3 ``7d3182c0f05bc698``, legacy ``7a762ba4d3ba6e19``).
         """
         data = asdict(self)
         if data.get("keyframe_max_dirty_quads") is None:
             data.pop("keyframe_max_dirty_quads", None)
+        if not data.get("force_corner_anchors", False):
+            data.pop("force_corner_anchors", None)
         payload = json.dumps(data, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
@@ -136,13 +190,15 @@ class DualKeyBeliefGate:
         self.prev_feats: Optional[torch.Tensor] = None  # [H, W, D]
         self.grid_hw: Optional[Tuple[int, int]] = None
 
-        self._adj_history: Deque[torch.Tensor] = deque(
+        # Sliding 3-5s time-based history of (timestamp_sec, adj_dist) (`P1-5`)
+        self._adj_history: Deque[Tuple[float, torch.Tensor]] = deque(
             maxlen=max(
                 self.config.min_noise_samples,
                 3,
                 int(round(self.config.noise_window_sec * max(self.config.fps, 0.1))),
             )
         )
+        self._last_timestamp_sec: Optional[float] = None
         self._pending_lossy_dirty: Optional[torch.Tensor] = None  # [H, W] bool
         self._dirty_wait_ticks: Optional[torch.Tensor] = None  # [H, Q] int64
         self._cursor_trackers: Dict[Tuple[int, int], _CursorTracker] = {}
@@ -153,6 +209,7 @@ class DualKeyBeliefGate:
     def reset(self, belief_ref: Optional[torch.Tensor] = None) -> None:
         """Reset gate state (or re-anchor `belief_ref` on 16K compaction)."""
         self._adj_history.clear()
+        self._last_timestamp_sec = None
         self._cursor_trackers.clear()
         self._spinner_trackers.clear()
         self._action_exemptions.clear()
@@ -230,7 +287,7 @@ class DualKeyBeliefGate:
         """Sliding 3–5s robust MAD noise estimate `sigma[H, W]` from adjacent-frame cosine distances."""
         if len(self._adj_history) < self.config.min_noise_samples:
             return torch.zeros(shape, dtype=torch.float32, device=device)
-        stacked = torch.stack(list(self._adj_history), dim=0)  # [T, H, W]
+        stacked = torch.stack([d for _, d in self._adj_history], dim=0)  # [T, H, W]
         med = stacked.median(dim=0).values
         mad = (stacked - med.unsqueeze(0)).abs().median(dim=0).values
         return 1.4826 * mad
@@ -434,6 +491,7 @@ class DualKeyBeliefGate:
                 self._pending_lossy_dirty = torch.zeros((h_dim, w_dim), dtype=torch.bool, device=device)
                 self._dirty_wait_ticks = torch.zeros((h_dim, n_quads_row), dtype=torch.long, device=device)
             self._adj_history.clear()
+            self._last_timestamp_sec = float(timestamp_sec)
             self._cursor_trackers.clear()
             self._spinner_trackers.clear()
             all_quads = [(h, 4 * q) for h in range(h_dim) for q in range(n_quads_row)]
@@ -450,21 +508,34 @@ class DualKeyBeliefGate:
         assert self._pending_lossy_dirty is not None
         assert self._dirty_wait_ticks is not None
 
-        # 1. Update adjacent-frame noise history & compute sliding 3-5s MAD sigma[H, W].
+        # 1. Update time-bounded sliding 3-5s adjacent-frame noise history & MAD sigma[H, W] (`P1-5`).
+        dt_sec = (
+            float(timestamp_sec) - self._last_timestamp_sec
+            if self._last_timestamp_sec is not None
+            else (1.0 / max(1e-6, cfg.fps))
+        )
+        self._last_timestamp_sec = float(timestamp_sec)
         adj_dist = _cosine_distance(frame_embeds, self.prev_feats)  # [H, W]
-        self._adj_history.append(adj_dist.detach())
+        self._adj_history.append((float(timestamp_sec), adj_dist.detach()))
+        cutoff_sec = float(timestamp_sec) - float(cfg.noise_window_sec)
+        while len(self._adj_history) > cfg.min_noise_samples and self._adj_history[0][0] < cutoff_sec:
+            self._adj_history.popleft()
         sigma = self._estimate_noise_sigma((h_dim, w_dim), device)
 
         # 2. Distance against single belief_ref + GOP common-mode drift subtraction.
         raw_dist = _cosine_distance(frame_embeds, self.belief_ref)  # [H, W]
         dist_eff = self._apply_gop_common_mode_suppression(raw_dist, is_gop_keyframe=is_gop_keyframe)
 
-        # 3. Dual-key dirty check (lossless single-frame vs lossy 2-frame persistence confirmation).
+        # 3. Dual-key dirty check:
+        #    - High-FPS lossy streams (`dt < 0.5s`): require 2-frame persistence confirmation.
+        #    - Low-FPS polling (`dt >= 0.5s`, e.g. ~1-2Hz GUI inference, `P1-5`): transient 1-frame
+        #      codec artifacts cannot span >=500ms, so confirm immediately without dropping UI state changes.
         is_lossy_cell = sigma > cfg.lossy_sigma_threshold
         lossless_dirty = (~is_lossy_cell) & (dist_eff > cfg.tau_sem_floor) & (dist_eff > cfg.k_sigma * sigma)
         lossy_candidate = is_lossy_cell & (dist_eff > cfg.tau_sem_floor) & (dist_eff > cfg.k_sigma_lossy * sigma)
-        lossy_confirmed = lossy_candidate & self._pending_lossy_dirty
-        needs_confirm = bool((lossy_candidate & ~self._pending_lossy_dirty).any().item())
+        low_fps_direct = dt_sec >= 0.5
+        lossy_confirmed = lossy_candidate if low_fps_direct else (lossy_candidate & self._pending_lossy_dirty)
+        needs_confirm = False if low_fps_direct else bool((lossy_candidate & ~self._pending_lossy_dirty).any().item())
         self._pending_lossy_dirty = lossy_candidate.detach()
 
         dual_key_dirty = lossless_dirty | lossy_confirmed  # [H, W] bool
@@ -593,6 +664,19 @@ class DualKeyBeliefGate:
         scored.sort(key=lambda item: item[0], reverse=True)
         selected = scored[: cfg.max_quads_per_tick]
         deferred = scored[cfg.max_quads_per_tick :]
+
+        # Opt-in Astra 2-corner anchor: union top-left (0, 0) & bottom-right (H-1, W-4) on non-empty sparse delta ticks.
+        if cfg.force_corner_anchors:
+            selected_set = {(h_idx, q_idx) for _, h_idx, q_idx, _ in selected}
+            corner_quads = [(0, 0), (h_dim - 1, n_quads_row - 1)]
+            added_corners: set[Tuple[int, int]] = set()
+            for ch, cq in corner_quads:
+                if (ch, cq) not in selected_set:
+                    selected.append((0.0, ch, cq, False))
+                    selected_set.add((ch, cq))
+                    added_corners.add((ch, cq))
+            if added_corners:
+                deferred = [item for item in deferred if (item[1], item[2]) not in added_corners]
 
         # Increment aging ONLY for dirty quads deferred by budget cap.
         for _, h_idx, q_idx, _ in deferred:

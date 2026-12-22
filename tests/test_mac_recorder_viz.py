@@ -223,7 +223,7 @@ def test_recorder_writes_every_tick_with_frames_points_and_outcomes(tmp_path: Pa
     assert events[-1]["reason"] == "terminate"
     start = events[0]
     assert start["goal"] == "Open the menu & type <b>x</b>"
-    assert start["dry_run"] is True and start["target_size"] == [1280, 704]
+    assert start["dry_run"] is True and start["target_size"] is None
     assert start["display"]["display_id"] == 7
 
     ticks = _ticks(run_dir)

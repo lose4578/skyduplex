@@ -1116,17 +1116,26 @@ def resolve_protocol_tokens(tokenizer: Any, metadata: Optional[SkyDuplexMetadata
 
 
 def _load_metadata(metadata_path: Optional[Union[str, Path]], gguf_path: Union[str, Path]) -> SkyDuplexMetadata:
+    from skydive.perception.gate import detect_checkpoint_corner_anchors
+
     candidates: List[Path] = []
     if metadata_path is not None:
         candidates.append(Path(metadata_path))
-    candidates.append(Path(gguf_path).expanduser().parent / SKYDUPLEX_CONFIG_FILENAME)
+    gguf_dir = Path(gguf_path).expanduser().parent
+    candidates.append(gguf_dir / SKYDUPLEX_CONFIG_FILENAME)
     for c in candidates:
         if c.is_file():
             with open(c, "r", encoding="utf-8") as f:
-                return SkyDuplexMetadata.from_dict(json.load(f))
+                meta = SkyDuplexMetadata.from_dict(json.load(f))
+            if not meta.gate_config.get("force_corner_anchors") and detect_checkpoint_corner_anchors(c.parent):
+                meta.gate_config["force_corner_anchors"] = True
+            return meta
     if metadata_path is not None:
         raise FileNotFoundError(f"metadata file not found: {metadata_path}")
-    return SkyDuplexMetadata()
+    meta = SkyDuplexMetadata()
+    if detect_checkpoint_corner_anchors(gguf_dir):
+        meta.gate_config["force_corner_anchors"] = True
+    return meta
 
 
 class LlamaCppSkyDuplex(SkyDuplex):
@@ -1233,23 +1242,36 @@ class LlamaCppNativeBackend(LocalPyTorchBackend):
         *,
         metadata_path: Optional[str] = None,
         n_ctx: int = 20480,
+        ctx_size: int = 16384,
         n_batch: int = 2048,
         n_ubatch: int = 512,
         n_gpu_layers: int = -1,
         n_threads: int = 1,
         temperature: float = 0.0,
-        target_size: Tuple[int, int] = DEFAULT_TARGET_SIZE,
+        target_size: Optional[Tuple[int, int]] = None,
+        pixel_pregate_max_diff: int = 2,
         agent: Optional[LlamaCppSkyDuplex] = None,
         tokenizer: Any = None,
         verbose: bool = False,
     ) -> None:
-        super().__init__(model_path=None, temperature=temperature, target_size=target_size, agent=agent)
+        super().__init__(
+            model_path=None,
+            temperature=temperature,
+            target_size=target_size,
+            ctx_size=int(ctx_size),
+            pixel_pregate_max_diff=pixel_pregate_max_diff,
+            agent=agent,
+        )
         self.gguf_path = gguf_path
         self.mmproj_path = mmproj_path
         self.metadata_path = metadata_path
         self.engine_kwargs: Dict[str, Any] = dict(
-            n_ctx=n_ctx, n_batch=n_batch, n_ubatch=n_ubatch, n_gpu_layers=n_gpu_layers,
-            n_threads=n_threads, verbose=verbose,
+            n_ctx=max(int(n_ctx), int(ctx_size)),
+            n_batch=n_batch,
+            n_ubatch=n_ubatch,
+            n_gpu_layers=n_gpu_layers,
+            n_threads=n_threads,
+            verbose=verbose,
         )
         self.tokenizer = tokenizer
         self._owns_agent = agent is None
@@ -1331,6 +1353,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.mmproj,
         metadata_path=args.skyduplex_config,
         n_ctx=max(int(args.ctx_size), 20480),
+        ctx_size=int(args.ctx_size),
         n_batch=args.n_batch,
         n_ubatch=args.n_ubatch,
         n_gpu_layers=args.ngl,

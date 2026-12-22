@@ -789,12 +789,11 @@ def test_fresh_frame_guard_and_dual_silence_controller() -> None:
     assert d3.status == AckStatus.REJECTED_USER_INPUT_PENDING
     assert d3.ack_text == "[ack #3: rejected: user_input_pending]"
 
-    # 4. Open-loop compound click_and_type increments #k sequentially per sub-step
+    # 4. Canonical 1-ack-per-<|act|> evaluation for compound click_and_type (no split compat shim)
     comp = ActionStep(action_type=ActionType.CLICK_AND_TYPE, width=384, height=256, x=0.5, y=0.5, params={"text": "hi"})
-    decs = guard.evaluate_compound(comp, timestamp_sec=4.0, pre_act_embeds=base, fresh_embeds=base.clone())
-    assert len(decs) == 2
-    assert [d.ack_id for d in decs] == [4, 5]
-    assert all(d.dispatched for d in decs)
+    d4 = guard.evaluate(comp, timestamp_sec=4.0, pre_act_embeds=base, fresh_embeds=base.clone())
+    assert d4.ack_id == 4
+    assert d4.dispatched is True
 
     # DualSilenceController: exact 250ms->30s backoff + non-empty goal-stack <|sleep|> override!
     sil = DualSilenceController()
@@ -1305,7 +1304,11 @@ def test_qwen35_stale_keyframes_and_goal_switch_compaction() -> None:
 
 def test_p0_gate_default_tau_and_fps_window_scaling() -> None:
     cfg_default = DualKeyGateConfig()
-    assert cfg_default.tau_sem_floor == pytest.approx(0.0274)
+    assert cfg_default.tau_sem_floor == pytest.approx(0.04)
+    assert cfg_default.params_hash() == "ed20f53f0c34388a"
+    assert cfg_default.force_corner_anchors is False
+    cfg_corners = DualKeyGateConfig(force_corner_anchors=True)
+    assert cfg_corners.params_hash() != cfg_default.params_hash()
 
     cfg_legacy = DualKeyGateConfig(
         tau_sem_floor=0.0274,
@@ -1534,7 +1537,7 @@ def test_p0_p1_grid_hw_autosync_ingest_frame_and_verify_and_ack() -> None:
         )
         img = Image.fromarray(np.zeros((h, w, 3), dtype=np.uint8))
         runner.start_session(initial_frame=img, timestamp_sec=0.0, user_goal="Test")
-        assert runner.config.grid_hw == expected_hw
+        assert runner.config.grid_hw is None
         assert runner.cursor.grid_hw == expected_hw
         assert runner.has_active_keyframe is True
 
@@ -1575,7 +1578,7 @@ def test_p0_p1_grid_hw_autosync_ingest_frame_and_verify_and_ack() -> None:
     gdec_rej, gate_rej = runner.verify_and_ack(
         step,
         timestamp_sec=1.5,
-        fresh_embeds=shifted_emb,
+        fresh_frame_embeds=shifted_emb,
         pre_act_embeds=pre_emb,
     )
     assert gdec_rej.dispatched is False

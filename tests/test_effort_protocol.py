@@ -405,10 +405,10 @@ def test_runner_config_for_mode_metadata_and_qwen4_reconciliation() -> None:
     c_q4b = RunnerConfig(model_family="qwen4")
     assert c_q4b.is_qwen4 is True and c_q4b.model_family == "qwen4"
 
-    # GUI mode presets
+    # GUI mode presets (grid_hw=None -> dynamic native aspect ratio via smart_resize_128x32)
     gui_def = RunnerConfig.for_mode("gui")
     assert gui_def.mode == "gui"
-    assert gui_def.grid_hw == (22, 40)
+    assert gui_def.grid_hw is None
     assert gui_def.system_prompt == GUI_SYSTEM_PROMPT
     assert gui_def.gate_config.tau_sem_floor == pytest.approx(0.0274)
     assert gui_def.gate_config.fps == pytest.approx(30.0)
@@ -419,10 +419,10 @@ def test_runner_config_for_mode_metadata_and_qwen4_reconciliation() -> None:
     assert gui_hi.max_uninterrupted_tokens == 256
     assert gui_xhi.max_uninterrupted_tokens == 256
 
-    # Video mode presets
+    # Video mode presets (grid_hw=None -> dynamic low_res aspect ratio)
     vid = RunnerConfig.for_mode("video")
     assert vid.mode == "video"
-    assert vid.grid_hw == (11, 20)
+    assert vid.grid_hw is None
     assert vid.system_prompt == VIDEO_SYSTEM_PROMPT
     assert vid.gate_config.tau_sem_floor == pytest.approx(0.0274)
     assert vid.gate_config.fps == pytest.approx(2.0)

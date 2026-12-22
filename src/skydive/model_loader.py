@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from skydive.perception.gate import detect_checkpoint_corner_anchors
 from skydive.perception.vit_wrapper import FrozenStaticPairViT
 from skydive.protocol.effort import (
     ModelFamily,
@@ -63,20 +64,21 @@ def _default_gate_config() -> Dict[str, Any]:
         "k_sigma_lossy": 1.82,
         "keyframe_dirty_ratio": 0.25,
         "keyframe_max_dirty_quads": 48,
+        "force_corner_anchors": False,
     }
 
 
 def _default_modes() -> Dict[str, Dict[str, Any]]:
     return {
         "gui": {
-            "grid_hw": [22, 40],
-            "resolution": [1280, 704],
+            "grid_hw": None,
+            "resolution": None,
             "system_prompt": DEFAULT_GUI_SYSTEM_PROMPT,
             "fps": 30.0,
         },
         "video": {
-            "grid_hw": [11, 20],
-            "resolution": [640, 352],
+            "grid_hw": None,
+            "resolution": None,
             "system_prompt": DEFAULT_VIDEO_SYSTEM_PROMPT,
             "fps": 2.0,
             "max_stale_keyframes": 0,
@@ -907,6 +909,10 @@ def _build_runtime_metadata(
     if loaded_metadata is not None:
         if not loaded_metadata.protocol_tokens:
             loaded_metadata.protocol_tokens = dict(pt.token_to_id)
+        if not loaded_metadata.gate_config.get("force_corner_anchors") and detect_checkpoint_corner_anchors(
+            model_id_or_path, model=model
+        ):
+            loaded_metadata.gate_config["force_corner_anchors"] = True
         return loaded_metadata
 
     family = infer_model_family(model)
@@ -920,12 +926,15 @@ def _build_runtime_metadata(
     default_effort = _infer_effort_from_loaded_checkpoint(tokenizer, model_id_or_path, family)
     cfg_dict = model.config.to_dict() if hasattr(getattr(model, "config", None), "to_dict") else None
     clean_base = infer_clean_base_model_id(base_model if base_model is not None else model_id_or_path, cfg_dict)
+    gate_cfg = _default_gate_config()
+    gate_cfg["force_corner_anchors"] = detect_checkpoint_corner_anchors(model_id_or_path, model=model)
 
     return SkyDuplexMetadata(
         schema_version=1,
         model_family=family,
         base_model_id=clean_base,
         protocol_tokens=dict(pt.token_to_id),
+        gate_config=gate_cfg,
         default_reasoning_effort=default_effort,
     )
 

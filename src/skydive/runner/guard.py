@@ -25,13 +25,13 @@ Blueprint §4.3 exact invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Sequence, Tuple
-
-import torch
-import torch.nn.functional as F
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 from skydive.protocol.ir import ActionStep, ActionType, CoordConfig
 from skydive.protocol.ticks import AckStatus, format_ack_text
+
+if TYPE_CHECKING:
+    import torch
 
 # Blueprint §4.3 exact exponential backoff wait heartbeat schedule (seconds).
 BACKOFF_SCHEDULE_SEC: Tuple[float, ...] = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
@@ -121,8 +121,8 @@ class FreshFrameGuard:
         self,
         step: ActionStep,
         timestamp_sec: float,
-        pre_act_embeds: Optional[torch.Tensor],
-        fresh_embeds: Optional[torch.Tensor],
+        pre_act_embeds: Optional["torch.Tensor"],
+        fresh_embeds: Optional["torch.Tensor"],
         user_input_pending: bool = False,
         pixel_changed_override: Optional[bool] = None,
     ) -> GuardDecision:
@@ -154,6 +154,9 @@ class FreshFrameGuard:
             target_changed = False
             if step.has_point or step.bbox is not None:
                 if pre_act_embeds is not None and fresh_embeds is not None:
+                    import torch
+                    import torch.nn.functional as F
+
                     h_dim, w_dim, _ = fresh_embeds.shape
                     target_cells = _target_grid_cells(step, (h_dim, w_dim))
                     if target_cells:
@@ -189,63 +192,6 @@ class FreshFrameGuard:
             target_cells=target_cells,
             ack_text=ack_text,
         )
-
-    def evaluate_compound(
-        self,
-        step: ActionStep,
-        timestamp_sec: float,
-        pre_act_embeds: Optional[torch.Tensor],
-        fresh_embeds: Optional[torch.Tensor],
-        user_input_pending: bool = False,
-    ) -> List[GuardDecision]:
-        """Backward-compatible helper splitting `click_and_type` into 2 sequential acks.
-
-        Note: Online inference and Bucket 1 training use `evaluate()` (1 ack per `<|act|>` block)
-        as the canonical default. Keep this method only for legacy callers/tests expecting split acks.
-        """
-        if step.action_type != ActionType.CLICK_AND_TYPE.value:
-            return [
-                self.evaluate(
-                    step=step,
-                    timestamp_sec=timestamp_sec,
-                    pre_act_embeds=pre_act_embeds,
-                    fresh_embeds=fresh_embeds,
-                    user_input_pending=user_input_pending,
-                )
-            ]
-
-        click_sub = ActionStep(
-            action_type=ActionType.CLICK,
-            width=step.width,
-            height=step.height,
-            x=step.x,
-            y=step.y,
-            bbox=step.bbox,
-        )
-        d_click = self.evaluate(
-            step=click_sub,
-            timestamp_sec=timestamp_sec,
-            pre_act_embeds=pre_act_embeds,
-            fresh_embeds=fresh_embeds,
-            user_input_pending=user_input_pending,
-        )
-        if not d_click.dispatched:
-            return [d_click]
-
-        type_sub = ActionStep(
-            action_type=ActionType.TYPE,
-            width=step.width,
-            height=step.height,
-            params={"text": step.params.get("text", "")},
-        )
-        d_type = self.evaluate(
-            step=type_sub,
-            timestamp_sec=timestamp_sec,
-            pre_act_embeds=fresh_embeds,
-            fresh_embeds=fresh_embeds,
-            user_input_pending=user_input_pending,
-        )
-        return [d_click, d_type]
 
     def recent_ledger_text(self, limit: Optional[int] = None) -> str:
         entries = self.ledger if limit is None else self.ledger[-limit:]

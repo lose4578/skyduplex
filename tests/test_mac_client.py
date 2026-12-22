@@ -1416,7 +1416,7 @@ def test_local_gguf_launch_cmd_and_stale_keyframe_compaction() -> None:
         assert "[ACTION_LEDGER]" in p_c2
         b_c2.close()
 
-        # 2. Explicit legacy C1 mode: stale_keyframes >= 2 triggers compaction
+        # 2. Explicit legacy C1 mode: stale_keyframes >= 2 triggers compaction on safe point (<|wait|>)
         b = LocalGGUFBackend(
             llama_url=base_url,
             ctx_size=16384,
@@ -1424,16 +1424,17 @@ def test_local_gguf_launch_cmd_and_stale_keyframe_compaction() -> None:
             max_stale_keyframes=2,
         )
         b.connect(goal="Watch screen transitions", mode="gui")
-        # 3 distinct full-screen frames -> 1st anchor, 2nd stale=1, 3rd stale=2 -> 4th compacts!
+        # 3 distinct full-screen frames -> 1st anchor, 2nd stale=1, 3rd stale=2 -> post-<|wait|> compacts!
         b.step_frame(_make_solid_image((10, 10, 10)), 0.0)
         b.step_frame(_make_solid_image((200, 10, 10)), 1.0)
-        b.step_frame(_make_solid_image((10, 200, 10)), 2.0)
-        t4 = b.step_frame(_make_solid_image((10, 10, 200)), 3.0)
-        assert t4.compacted is True
+        t3 = b.step_frame(_make_solid_image((10, 200, 10)), 2.0)
+        assert t3.compacted is True
         assert b.compaction_count == 1
-        assert "[GOAL_STACK]" in prompts_seen[-1]
-        assert "Watch screen transitions" in prompts_seen[-1]
-        assert "[DIALOGUE_HISTORY]" not in prompts_seen[-1]
+        assert "[GOAL_STACK]" in b._prompt_history
+        assert "Watch screen transitions" in b._prompt_history
+        assert "[DIALOGUE_HISTORY]" not in b._prompt_history
+        assert "</note><2.0 seconds>" in b._prompt_history  # NO extra newline after </note>!
+        b.step_frame(_make_solid_image((10, 10, 200)), 3.0)
 
         # Also check user_input_pending guard rejection
         step = ActionStep(action_type=ActionType.CLICK, x=0.5, y=0.5)

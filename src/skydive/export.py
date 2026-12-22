@@ -24,11 +24,13 @@ from skydive.model_loader import (
     SKYDUPLEX_CONFIG_FILENAME,
     SkyDuplexMetadata,
     _build_from_pretrained_kwargs,
+    _default_gate_config,
     _load_tokenizer,
     _strip_visual_prefix,
     checkpoint_has_visual_weights,
     infer_clean_base_model_id,
 )
+from skydive.perception.gate import detect_checkpoint_corner_anchors
 from skydive.protocol.effort import (
     ModelFamily,
     ReasoningEffort,
@@ -306,6 +308,7 @@ def inspect_source_checkpoint(
     has_mtp_in_sft = any(k.startswith("mtp.") or ".mtp." in k for k in sft_tensors)
 
     effort_enabled, inferred_effort, effort_source = _inspect_source_effort(sft_dir, model_family)
+    force_corner_anchors = detect_checkpoint_corner_anchors(sft_dir)
     protocol_tokens = _extract_protocol_tokens_from_dir(sft_dir)
 
     base_cfg_dict: Optional[Dict[str, Any]] = None
@@ -328,6 +331,7 @@ def inspect_source_checkpoint(
         "sft_visual_tensor_count": len(sft_visual_keys),
         "base_visual_tensor_count": len(base_visual_keys),
         "has_mtp_in_sft": has_mtp_in_sft,
+        "force_corner_anchors": force_corner_anchors,
         "effort_enabled_in_source": effort_enabled,
         "inferred_default_reasoning_effort": inferred_effort,
         "effort_detection_source": effort_source,
@@ -727,6 +731,7 @@ def export_hf_checkpoint(
     max_shard_size: str | int = "5GB",
     patch_effort_template: Literal["auto", "always", "never"] = "auto",
     default_reasoning_effort: Optional[str] = None,
+    force_corner_anchors: Optional[bool] = None,
     base_model_id: Optional[str] = None,
     merge_lora: bool = True,
     write_model_card: bool = False,
@@ -849,11 +854,19 @@ def export_hf_checkpoint(
 
     clean_base_id = base_model_id if base_model_id is not None else info["base_model_id"]
     protocol_tokens = info["protocol_tokens"] or _extract_protocol_tokens_from_dir(out_dir)
+    effective_corners = (
+        bool(info["force_corner_anchors"])
+        if force_corner_anchors is None
+        else bool(force_corner_anchors)
+    )
+    gate_cfg = _default_gate_config()
+    gate_cfg["force_corner_anchors"] = effective_corners
     metadata = SkyDuplexMetadata(
         schema_version=1,
         model_family=model_family,
         base_model_id=clean_base_id,
         protocol_tokens=protocol_tokens,
+        gate_config=gate_cfg,
         default_reasoning_effort=effective_effort,
     )
     (out_dir / SKYDUPLEX_CONFIG_FILENAME).write_text(
@@ -888,6 +901,7 @@ def export_hf_checkpoint(
         "total_size_bytes": int(total_size),
         "chat_template_patched": chat_tpl_patched,
         "default_reasoning_effort": effective_effort,
+        "force_corner_anchors": effective_corners,
         "protocol_tokens": protocol_tokens,
     }
 

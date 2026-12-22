@@ -22,16 +22,17 @@ Blueprint §4.4 exact specification:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, List, Literal, Optional, Sequence, Tuple
-
-import torch
+from typing import TYPE_CHECKING, Any, List, Literal, Optional, Sequence, Tuple
 
 from skydive.protocol.effort import ModelFamily, ReasoningEffort
-from skydive.protocol.mrope import MRoPECursor, MRoPEMode
 from skydive.protocol.rendering import render_compaction_prefix_before_visual
 from skydive.protocol.ticks import build_visual_tick, full_grid_quad_coords
 from skydive.protocol.tokens import ProtocolTokens
 from skydive.runner.guard import ActionLedgerEntry
+
+if TYPE_CHECKING:
+    import torch
+    from skydive.protocol.mrope import MRoPEMode
 
 CompactionMode = Literal[
     "c1_legacy_stale3",
@@ -117,8 +118,8 @@ class CompactedPrefix:
 
     token_ids: List[int]
     ple_input_ids: List[int]
-    position_ids: torch.Tensor  # [4, L_prefix], starts at s=0
-    visual_embeds: torch.Tensor  # [H_merged * W_merged, D_llm]
+    position_ids: "torch.Tensor"  # [4, L_prefix], starts at s=0
+    visual_embeds: "torch.Tensor"  # [H_merged * W_merged, D_llm]
     visual_coords: List[Tuple[int, int]]
     next_cursor: int
     next_seq_pos: int
@@ -178,11 +179,11 @@ class SyncCompactor:
         goal_stack: Sequence[str],
         ledger_entries: Sequence[ActionLedgerEntry],
         note_text: str,
-        latest_keyframe_embeds: torch.Tensor,
+        latest_keyframe_embeds: "torch.Tensor",
         timestamp_sec: float,
         tokenizer: Any,
         protocol_tokens: ProtocolTokens,
-        mrope_mode: MRoPEMode = "full_canvas",
+        mrope_mode: "MRoPEMode" = "full_canvas",
         unclosed_tail_text: Optional[str] = None,
         reason: str = "soft_safe_point",
         reasoning_effort: Optional[ReasoningEffort] = None,
@@ -250,6 +251,8 @@ class SyncCompactor:
             token_ids = token_ids + tail_ids
 
         # Fresh s = 0 M-RoPE computation
+        from skydive.protocol.mrope import MRoPECursor
+
         cursor = MRoPECursor(grid_hw=(h_merged, w_merged), mode=mrope_mode)
         mrope_res = cursor.step(token_ids, visual_coords=vis_tick.visual_coords)
 

@@ -24,7 +24,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
-import math
 import re
 import time
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple, Union
@@ -36,19 +35,22 @@ import uuid
 import numpy as np
 from PIL import Image
 
+from skydive.perception.resize import (
+    MERGED_PATCH_PIXELS,
+    QUAD_WIDTH_PIXELS,
+    smart_resize_128x32,
+)
 from skydive.protocol.effort import (
     ReasoningEffort,
-    build_streaming_system_prefix,
     infer_model_family,
     normalize_reasoning_effort,
     validate_effort_for_model_family,
 )
 from skydive.protocol.ir import ActionStep, CoordConfig, parse_action_text
 from skydive.protocol.rendering import (
-    build_deterministic_progress_note,
-    render_action_ledger_section,
-    render_dialogue_history_section,
-    render_goal_stack_section,
+    DEFAULT_GUI_SYSTEM_PROMPT,
+    DEFAULT_PROACTIVE_SYSTEM_PROMPT,
+    render_compaction_prefix_text,
     render_system_prefix,
 )
 from skydive.protocol.ticks import AckStatus, format_ack_text, format_timestamp
@@ -67,6 +69,13 @@ from skydive.protocol.tokens import (
     VISION_START_TOKEN,
     WAIT_TOKEN,
 )
+from skydive.runner.compaction import CompactionConfig, SyncCompactor
+from skydive.runner.guard import (
+    BACKOFF_SCHEDULE_SEC,
+    ActionLedgerEntry,
+    DualSilenceController,
+    SilenceTransition,
+)
 from skydive.server.protocol import encode_frame_jpeg_b64
 
 try:
@@ -74,12 +83,9 @@ try:
 except ImportError:  # pragma: no cover - fallback tested explicitly
     httpx = None
 
-# Exact SkyDuplex system prompts (mirrored without importing torch-backed runner modules).
-GUI_SYSTEM_PROMPT: str = "You are Skydive, a real-time full-duplex GUI agent."
-VIDEO_SYSTEM_PROMPT: str = "You are Skydive, a real-time full-duplex proactive visual assistant."
-
-# Exact Blueprint §4.3 exponential backoff schedule (seconds).
-BACKOFF_SCHEDULE_SEC: Tuple[float, ...] = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
+# Canonical system prompts shared with training & StatefulSessionRunner.
+GUI_SYSTEM_PROMPT: str = DEFAULT_GUI_SYSTEM_PROMPT
+VIDEO_SYSTEM_PROMPT: str = DEFAULT_PROACTIVE_SYSTEM_PROMPT
 
 # Exact SkyDuplex micro-turn stop strings for SGLang / OpenAI sampling_params.
 SKYDIV_STOP_STRINGS: Tuple[str, ...] = (
@@ -89,21 +95,6 @@ SKYDIV_STOP_STRINGS: Tuple[str, ...] = (
     SLEEP_TOKEN,
     NOTE_END,
     "<|im_end|>",
-)
-
-MERGED_PATCH_PIXELS: int = 32
-QUAD_WIDTH_PIXELS: int = 128
-
-_PRESET_AREA_TARGETS = {
-    "default": 1280 * 704,
-    "low_res": 640 * 352,
-    "zero_distortion": 1536 * 864,
-}
-_CANONICAL_DEFAULT_TABLE = (
-    (1.72, 1.85, 1280, 704),
-    (1.55, 1.65, 1280, 800),
-    (1.28, 1.38, 1024, 768),
-    (0.52, 0.60, 512, 896),
 )
 
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
@@ -186,56 +177,6 @@ def build_sglang_launch_command(
     return cmd
 
 
-def _smart_resize_128x32_pure(
-    width: int,
-    height: int,
-    *,
-    preset: Literal["default", "low_res", "zero_distortion"] = "default",
-    target_size: Optional[Tuple[int, int]] = None,
-) -> Tuple[int, int]:
-    """Pure-Python 128x32 pure-scale resize calculation (zero letterbox, zero crop, zero torch)."""
-    if target_size is not None:
-        tw, th = int(target_size[0]), int(target_size[1])
-        if tw <= 0 or th <= 0 or tw % QUAD_WIDTH_PIXELS != 0 or th % MERGED_PATCH_PIXELS != 0:
-            raise ValueError(
-                f"target_size=({tw}, {th}) must have width % 128 == 0 and height % 32 == 0"
-            )
-        return (tw, th)
-
-    ar = width / float(height)
-    if preset == "default":
-        for lo, hi, cw, ch in _CANONICAL_DEFAULT_TABLE:
-            if lo <= ar <= hi:
-                return (cw, ch)
-    elif preset == "low_res" and 1.72 <= ar <= 1.85:
-        return (640, 352)
-    elif preset == "zero_distortion" and 1.72 <= ar <= 1.85:
-        return (1536, 864)
-
-    target_area = _PRESET_AREA_TARGETS[preset]
-    ideal_w = math.sqrt(target_area * ar)
-    ideal_h = math.sqrt(target_area / ar)
-    w_lo = max(1, int(math.floor(ideal_w / QUAD_WIDTH_PIXELS)))
-    w_hi = max(1, int(math.ceil(ideal_w / QUAD_WIDTH_PIXELS)))
-    h_lo = max(1, int(math.floor(ideal_h / MERGED_PATCH_PIXELS)))
-    h_hi = max(1, int(math.ceil(ideal_h / MERGED_PATCH_PIXELS)))
-
-    best_pair: Optional[Tuple[int, int]] = None
-    best_cost = float("inf")
-    for wk in range(max(1, w_lo - 1), w_hi + 2):
-        cw = wk * QUAD_WIDTH_PIXELS
-        for hm in range(max(1, h_lo - 1), h_hi + 2):
-            ch = hm * MERGED_PATCH_PIXELS
-            area = cw * ch
-            cand_ar = cw / float(ch)
-            cost = abs(math.log(cand_ar / ar)) + 0.25 * abs(math.log(area / float(target_area)))
-            if cost < best_cost:
-                best_cost = cost
-                best_pair = (cw, ch)
-    assert best_pair is not None
-    return best_pair
-
-
 def _to_pil_rgb(frame: Union[Image.Image, np.ndarray]) -> Image.Image:
     if isinstance(frame, Image.Image):
         return frame.convert("RGB")
@@ -277,95 +218,6 @@ def _target_grid_cells(step: ActionStep, grid_hw: Tuple[int, int]) -> List[Tuple
                 if 0 <= nr < h_dim and 0 <= nc < w_dim:
                     cells.add((nr, nc))
     return sorted(cells)
-
-
-@dataclass
-class SGLangActionLedgerEntry:
-    """Engine-maintained action receipt entry matching `[Action Receipt Ledger]` S4 format."""
-
-    ack_id: int
-    timestamp_sec: float
-    action_text: str
-    status: AckStatus
-
-    def format_line(self) -> str:
-        return (
-            f"{format_ack_text(self.ack_id, self.status)} "
-            f"t={self.timestamp_sec * 1000.0:.0f}ms {self.action_text}"
-        )
-
-
-@dataclass
-class SGLangSilenceTransition:
-    """State transition result from pure-Python `DualSilenceController`."""
-
-    effective_mode: str
-    next_heartbeat_delay_sec: Optional[float]
-    overridden_sleep_to_wait: bool = False
-
-
-class DualSilenceController:
-    """Pure-Python exponential-backoff `<|wait|>` (`250ms->30s`) + goal-stack-guarded `<|sleep|>`."""
-
-    def __init__(self, schedule_sec: Sequence[float] = BACKOFF_SCHEDULE_SEC) -> None:
-        if not schedule_sec:
-            raise ValueError("schedule_sec must be non-empty")
-        self.schedule_sec: Tuple[float, ...] = tuple(float(x) for x in schedule_sec)
-        self._backoff_idx: int = 0
-        self.mode: str = "active"
-        self.goal_stack: List[str] = []
-
-    def reset(self) -> None:
-        self._backoff_idx = 0
-        self.mode = "active"
-        self.goal_stack.clear()
-
-    @property
-    def next_wait_delay_sec(self) -> float:
-        return float(self.schedule_sec[self._backoff_idx])
-
-    @property
-    def has_active_goals(self) -> bool:
-        return len(self.goal_stack) > 0
-
-    def push_goal(self, user_goal: str) -> None:
-        self.goal_stack.append(user_goal)
-        self.on_real_event()
-
-    def clear_goals(self) -> None:
-        self.goal_stack.clear()
-
-    def on_real_event(self) -> None:
-        self._backoff_idx = 0
-        self.mode = "active"
-
-    def on_wait_emitted(self) -> SGLangSilenceTransition:
-        delay = self.schedule_sec[self._backoff_idx]
-        if self._backoff_idx < len(self.schedule_sec) - 1:
-            self._backoff_idx += 1
-        self.mode = "wait"
-        return SGLangSilenceTransition(
-            effective_mode="wait",
-            next_heartbeat_delay_sec=delay,
-            overridden_sleep_to_wait=False,
-        )
-
-    def on_sleep_emitted(self, awaiting_user_reply: bool = False) -> SGLangSilenceTransition:
-        if self.has_active_goals and not awaiting_user_reply:
-            self.mode = "wait"
-            self._backoff_idx = len(self.schedule_sec) - 1
-            return SGLangSilenceTransition(
-                effective_mode="wait",
-                next_heartbeat_delay_sec=self.schedule_sec[-1],
-                overridden_sleep_to_wait=True,
-            )
-        self.mode = "sleep"
-        self._backoff_idx = 0
-        return SGLangSilenceTransition(
-            effective_mode="sleep",
-            next_heartbeat_delay_sec=None,
-            overridden_sleep_to_wait=False,
-        )
 
 
 @dataclass
@@ -432,10 +284,11 @@ class SGLangConfig:
     ] = "c2_watermark_rich_dialogue"
     context_window: int = 16384
     soft_watermark_ratio: float = 0.75
+    hard_watermark_ratio: float = 0.95
     max_stale_keyframes: int = 3
+    max_note_tokens: int = 150
     max_ledger_entries: int = 32
     max_dialogue_entries: int = 32
-    max_note_chars: int = 600
     sparse_mrope_extension: bool = False
     prefer_httpx: bool = True
 
@@ -663,7 +516,20 @@ class SGLangSessionEngine:
 
         self.session_id: str = uuid.uuid4().hex
         self.silence = DualSilenceController()
-        self.action_ledger: List[SGLangActionLedgerEntry] = []
+        self.compactor = SyncCompactor(
+            CompactionConfig(
+                compaction_mode=self.config.compaction_mode,
+                context_window=self.config.context_window,
+                soft_watermark_ratio=self.config.soft_watermark_ratio,
+                hard_watermark_ratio=self.config.hard_watermark_ratio,
+                max_stale_keyframes=self.config.max_stale_keyframes,
+                max_note_tokens=self.config.max_note_tokens,
+                max_ledger_entries=self.config.max_ledger_entries,
+                max_dialogue_entries=self.config.max_dialogue_entries,
+            )
+        )
+        self.action_ledger: List[ActionLedgerEntry] = []
+        self.completed_goals: List[str] = []
         self.dialogue_history: List[str] = []
         self._next_ack_id: int = 1
         self.last_note: str = ""
@@ -777,7 +643,9 @@ class SGLangSessionEngine:
         """Reset state and initialize a new SGLang session with system prefix and optional goal."""
         self.session_id = uuid.uuid4().hex
         self.silence.reset()
+        self.compactor.metrics.reset()
         self.action_ledger.clear()
+        self.completed_goals.clear()
         self.dialogue_history.clear()
         self._next_ack_id = 1
         self.last_note = ""
@@ -794,7 +662,7 @@ class SGLangSessionEngine:
         self._latest_frame_b64 = None
         self._last_action_results.clear()
 
-        sys_prefix = build_streaming_system_prefix(
+        sys_prefix = render_system_prefix(
             self.config.system_prompt or GUI_SYSTEM_PROMPT,
             reasoning_effort=self.config.reasoning_effort,
             model_family=self.model_family,
@@ -821,6 +689,15 @@ class SGLangSessionEngine:
         if not self._started:
             self.start_session(goal=text, timestamp_s=ts)
             return
+        had_prior_goal = len(self.silence.goal_stack) > 0
+        if had_prior_goal and self._latest_frame_b64 is not None:
+            should_comp, comp_reason = self._should_compact(incoming_keyframe=False, goal_switched=True)
+            if should_comp:
+                self.compact(
+                    latest_frame_b64=self._latest_frame_b64,
+                    timestamp_s=ts,
+                    reason=comp_reason,
+                )
         self.silence.push_goal(text)
         ts_str = format_timestamp(ts)
         self.dialogue_history.append(f"{ts_str} User: {text}")
@@ -854,7 +731,7 @@ class SGLangSessionEngine:
         """Pure-scale `128x32` bicubic resize to locked `(grid_w*32, grid_h*32)` (ZERO letterbox/crop)."""
         pil_img = _to_pil_rgb(frame)
         target_w, target_h = self.recommended_size
-        out_w, out_h = _smart_resize_128x32_pure(
+        out_w, out_h = smart_resize_128x32(
             pil_img.width,
             pil_img.height,
             target_size=(target_w, target_h),
@@ -897,17 +774,21 @@ class SGLangSessionEngine:
                     dirty_quads.append((r, c0))
         return True, dirty_quads
 
-    def _should_compact(self, *, incoming_keyframe: bool = False) -> Tuple[bool, str]:
-        del incoming_keyframe
+    def _should_compact(
+        self,
+        *,
+        incoming_keyframe: bool = False,
+        goal_switched: bool = False,
+    ) -> Tuple[bool, str]:
         est_tokens = max(self.kv_len, self._estimate_tokens())
-        if est_tokens >= self.config.soft_watermark_tokens:
-            return True, "soft_watermark"
-        # c2/c3 are strictly watermark-driven (disable legacy stale_keyframes=3 eviction).
-        if self.config.compaction_mode in ("c2_watermark_rich_dialogue", "c3_watermark_model_note"):
-            return False, ""
-        if self.config.max_stale_keyframes > 0 and self.stale_keyframes >= self.config.max_stale_keyframes:
-            return True, "stale_keyframes"
-        return False, ""
+        return self.compactor.should_compact(
+            seq_len=est_tokens,
+            is_safe_point=True,
+            incoming_keyframe=incoming_keyframe,
+            stale_keyframes=self.stale_keyframes,
+            is_qwen4=(self.model_family == "qwen4"),
+            goal_switched=goal_switched,
+        )
 
     def compact(
         self,
@@ -929,50 +810,26 @@ class SGLangSessionEngine:
         # Rotate session_id cleanly so SGLang opens a fresh MambaRadixCache branch.
         self.session_id = uuid.uuid4().hex
 
-        # Section 1: Fixed system prompt (preserving leading reasoning effort header)
-        sec1 = render_system_prefix(
-            self.config.system_prompt or GUI_SYSTEM_PROMPT,
+        ledger_lines = [e.format_line() for e in self.action_ledger]
+        kept_dialogue = self.dialogue_history if self.compactor.config.preserves_dialogue_history else ()
+        prefix_before_vis = render_compaction_prefix_text(
+            system_prompt=self.config.system_prompt or GUI_SYSTEM_PROMPT,
+            goal_stack=self.silence.goal_stack,
+            ledger_lines=ledger_lines,
+            note_text=self.last_note,
             reasoning_effort=self.config.reasoning_effort,
             model_family=self.model_family,
+            max_ledger_entries=self.compactor.config.max_ledger_entries,
+            max_note_tokens=self.compactor.config.max_note_tokens,
+            completed_goals=self.completed_goals,
+            dialogue_lines=kept_dialogue,
+            max_dialogue_entries=self.compactor.config.max_dialogue_entries,
         )
-
-        # Section 2: Verbatim original user goal stack (NEVER paraphrased!)
-        sec2 = render_goal_stack_section(self.silence.goal_stack)
-
-        # Optional C2/C3 verbatim User + Assistant <|say|> dialogue history
-        sec_dlg = (
-            render_dialogue_history_section(
-                self.dialogue_history,
-                max_entries=self.config.max_dialogue_entries,
-            )
-            if self.config.preserves_dialogue_history
-            else ""
-        )
-
-        # Section 3: Structured action receipt ledger
-        ledger_lines = [e.format_line() for e in self.action_ledger]
-        sec3 = render_action_ledger_section(
-            ledger_lines,
-            max_entries=self.config.max_ledger_entries,
-        )
-
-        # Section 4: Past-tense progress summary <note>...</note>
-        note_clean = self.last_note.strip()
-        if note_clean.startswith(NOTE_START):
-            note_clean = note_clean[len(NOTE_START) :]
-        if note_clean.endswith(NOTE_END):
-            note_clean = note_clean[: -len(NOTE_END)]
-        note_clean = note_clean.strip()
-        if not note_clean:
-            note_clean = build_deterministic_progress_note(ledger_lines=ledger_lines)
-        note_clean = note_clean[: self.config.max_note_chars]
-        sec4 = f"{NOTE_START}{note_clean}{NOTE_END}\n"
 
         # Section 5: Latest full-screen keyframe anchor
         ts_str = format_timestamp(ts)
         sec5 = f"{ts_str}{VISION_START_TOKEN}{IMAGE_PAD_TOKEN}{VISION_END_TOKEN}"
 
-        prefix_before_vis = sec1 + sec2 + sec_dlg + sec3 + sec4
         self._prompt_text = prefix_before_vis + sec5
         self._images_b64 = [img_b64]
 
@@ -994,6 +851,7 @@ class SGLangSessionEngine:
         self.stale_keyframes = 0
         self.compaction_count += 1
         self.kv_len = self._estimate_tokens()
+        self.compactor.metrics.record_compaction(self.kv_len)
         compaction_ms = (time.perf_counter() - t0) * 1000.0
         return True, compaction_ms
 
@@ -1331,7 +1189,7 @@ class SGLangSessionEngine:
         ack_text = format_ack_text(ack_id, status)
         dispatched = status == AckStatus.DISPATCHED
         self.action_ledger.append(
-            SGLangActionLedgerEntry(
+            ActionLedgerEntry(
                 ack_id=ack_id,
                 timestamp_sec=ts,
                 action_text=action_text,
@@ -1385,16 +1243,16 @@ class SGLangSessionEngine:
 
 
 __all__ = [
+    "ActionLedgerEntry",
     "BACKOFF_SCHEDULE_SEC",
     "DualSilenceController",
     "GUI_SYSTEM_PROMPT",
-    "SGLangActionLedgerEntry",
     "SGLangConfig",
     "SGLangGuardDecision",
     "SGLangSessionEngine",
-    "SGLangSilenceTransition",
     "SGLangStepResult",
     "SKYDIV_STOP_STRINGS",
+    "SilenceTransition",
     "VIDEO_SYSTEM_PROMPT",
     "build_sglang_launch_command",
 ]

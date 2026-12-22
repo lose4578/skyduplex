@@ -48,16 +48,14 @@ from skydive.mac.capture import (
 from skydive.protocol.effort import (
     ModelFamily,
     ReasoningEffort,
-    build_streaming_system_prefix,
     normalize_reasoning_effort,
     validate_effort_for_model_family,
 )
 from skydive.protocol.ir import ActionStep, ActionType, CoordConfig, map_zoom_to_global, parse_action_text
 from skydive.protocol.rendering import (
-    build_deterministic_progress_note,
-    render_action_ledger_section,
-    render_dialogue_history_section,
-    render_goal_stack_section,
+    DEFAULT_GUI_SYSTEM_PROMPT,
+    DEFAULT_PROACTIVE_SYSTEM_PROMPT,
+    render_compaction_prefix_text,
     render_system_prefix,
 )
 from skydive.protocol.ticks import AckStatus, format_ack_text, format_timestamp
@@ -73,9 +71,15 @@ from skydive.protocol.tokens import (
     THINK_START_TOKEN,
     WAIT_TOKEN,
 )
+from skydive.runner.compaction import CompactionConfig, SyncCompactor
+from skydive.runner.guard import (
+    BACKOFF_SCHEDULE_SEC,
+    ActionLedgerEntry,
+    DualSilenceController,
+)
 
-GUI_SYSTEM_PROMPT: str = "You are Skydive, a real-time full-duplex GUI agent."
-VIDEO_SYSTEM_PROMPT: str = "You are Skydive, a real-time full-duplex proactive visual assistant."
+GUI_SYSTEM_PROMPT: str = DEFAULT_GUI_SYSTEM_PROMPT
+VIDEO_SYSTEM_PROMPT: str = DEFAULT_PROACTIVE_SYSTEM_PROMPT
 
 SKYDUPLEX_STOP_SEQUENCES: Tuple[str, ...] = (
     ACT_END,
@@ -85,8 +89,6 @@ SKYDUPLEX_STOP_SEQUENCES: Tuple[str, ...] = (
     NOTE_END,
     "<|im_end|>",
 )
-
-BACKOFF_SCHEDULE_SEC: Tuple[float, ...] = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -147,27 +149,13 @@ class BackendGuardResult:
     max_target_cos_dist: float
 
 
-@dataclass
-class _LedgerEntry:
-    ack_id: int
-    timestamp_s: float
-    action_text: str
-    status: AckStatus
-
-    def format_line(self) -> str:
-        return (
-            f"{format_ack_text(self.ack_id, self.status)} "
-            f"t={self.timestamp_s * 1000.0:.0f}ms {self.action_text}"
-        )
-
-
 def encode_frame_jpeg_b64(
     image: Image.Image,
     *,
-    target_size: Tuple[int, int] = DEFAULT_TARGET_SIZE,
+    target_size: Optional[Tuple[int, int]] = None,
     quality: int = 80,
 ) -> str:
-    """Pure-scale resize image to ``target_size`` and base64-encode as JPEG."""
+    """Pure-scale resize image to exact 128x32 grid (native aspect ratio if None) and base64-encode as JPEG."""
     resized = resize_to_grid(image, target_size=target_size)
     buf = io.BytesIO()
     resized.save(buf, format="JPEG", quality=int(quality))
@@ -584,7 +572,7 @@ class WebSocketBackend(MacAgentBackend):
         url: str = "ws://127.0.0.1:8765/ws",
         *,
         api_key: Optional[str] = None,
-        target_size: Tuple[int, int] = DEFAULT_TARGET_SIZE,
+        target_size: Optional[Tuple[int, int]] = None,
         jpeg_quality: int = 80,
         temperature: float = 0.0,
         timeout_s: float = 30.0,
@@ -592,8 +580,15 @@ class WebSocketBackend(MacAgentBackend):
     ) -> None:
         self.url = url
         self.api_key = api_key
-        self.target_size = validate_target_size(target_size)
-        self.grid_hw: Tuple[int, int] = (self.target_size[1] // 32, self.target_size[0] // 32)
+        self._explicit_target_size: Optional[Tuple[int, int]] = (
+            validate_target_size(target_size) if target_size is not None else None
+        )
+        self.target_size: Optional[Tuple[int, int]] = self._explicit_target_size
+        self.grid_hw: Tuple[int, int] = (
+            (self.target_size[1] // 32, self.target_size[0] // 32)
+            if self.target_size is not None
+            else (22, 40)
+        )
         self.jpeg_quality = int(jpeg_quality)
         self.temperature = float(temperature)
         self.timeout_s = float(timeout_s)
@@ -659,7 +654,7 @@ class WebSocketBackend(MacAgentBackend):
         if reasoning_effort is not None:
             reasoning_effort = normalize_reasoning_effort(reasoning_effort)
 
-        grid_hw = [self.grid_hw[0], self.grid_hw[1]]
+        grid_hw = [self.grid_hw[0], self.grid_hw[1]] if self._explicit_target_size is not None else None
         self._send_json(
             {
                 "type": "session_start",
@@ -677,18 +672,19 @@ class WebSocketBackend(MacAgentBackend):
             mtype = msg.get("type")
             if mtype == "session_ready":
                 self.session_info = msg
-                rec_size = msg.get("recommended_size")
-                if isinstance(rec_size, (list, tuple)) and len(rec_size) == 2:
-                    try:
-                        self.target_size = validate_target_size((int(rec_size[0]), int(rec_size[1])))
-                        self.grid_hw = (self.target_size[1] // 32, self.target_size[0] // 32)
-                    except ValueError:
-                        pass
-                elif isinstance(msg.get("grid_hw"), (list, tuple)) and len(msg["grid_hw"]) == 2:
-                    gh, gw = int(msg["grid_hw"][0]), int(msg["grid_hw"][1])
-                    if gh > 0 and gw > 0 and gw % 4 == 0:
-                        self.grid_hw = (gh, gw)
-                        self.target_size = (gw * 32, gh * 32)
+                if self._explicit_target_size is not None:
+                    rec_size = msg.get("recommended_size")
+                    if isinstance(rec_size, (list, tuple)) and len(rec_size) == 2:
+                        try:
+                            self.target_size = validate_target_size((int(rec_size[0]), int(rec_size[1])))
+                            self.grid_hw = (self.target_size[1] // 32, self.target_size[0] // 32)
+                        except ValueError:
+                            pass
+                    elif isinstance(msg.get("grid_hw"), (list, tuple)) and len(msg["grid_hw"]) == 2:
+                        gh, gw = int(msg["grid_hw"][0]), int(msg["grid_hw"][1])
+                        if gh > 0 and gw > 0 and gw % 4 == 0:
+                            self.grid_hw = (gh, gw)
+                            self.target_size = (gw * 32, gh * 32)
                 return msg
             if mtype == "error":
                 raise RuntimeError(
@@ -727,10 +723,12 @@ class WebSocketBackend(MacAgentBackend):
                     action_obj = ActionStep.from_dict(raw_action)
                 elif msg.get("action_text"):
                     try:
+                        eff_w = self.target_size[0] if self.target_size is not None else self.grid_hw[1] * 32
+                        eff_h = self.target_size[1] if self.target_size is not None else self.grid_hw[0] * 32
                         action_obj = parse_action_text(
                             str(msg["action_text"]),
-                            width=self.target_size[0],
-                            height=self.target_size[1],
+                            width=eff_w,
+                            height=eff_h,
                         )
                     except ValueError:
                         action_obj = None
@@ -773,9 +771,11 @@ class WebSocketBackend(MacAgentBackend):
     ) -> BackendTurn:
         self._seq += 1
         seq = self._seq
+        resized = resize_to_grid(image, target_size=self.target_size)
+        self.grid_hw = (resized.height // 32, resized.width // 32)
         data_b64 = encode_frame_jpeg_b64(
-            image,
-            target_size=self.target_size,
+            resized,
+            target_size=resized.size,
             quality=self.jpeg_quality,
         )
         self._send_json(
@@ -930,6 +930,11 @@ class WebSocketBackend(MacAgentBackend):
 # ---------------------------------------------------------------------------
 
 
+def _is_loopback_url(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
 def _http_request_json(
     method: str,
     url: str,
@@ -938,13 +943,14 @@ def _http_request_json(
     timeout_s: float = 60.0,
 ) -> Tuple[int, Dict[str, Any]]:
     """Send an HTTP GET/POST JSON request using ``httpx`` if installed, else ``urllib.request``."""
+    bypass_proxy = _is_loopback_url(url)
     try:
         import httpx  # type: ignore[import-not-found]
     except ImportError:
         httpx = None
 
     if httpx is not None:
-        with httpx.Client(timeout=timeout_s) as client:
+        with httpx.Client(timeout=timeout_s, trust_env=not bypass_proxy) as client:
             if method.upper() == "GET":
                 resp = client.get(url)
             else:
@@ -960,8 +966,13 @@ def _http_request_json(
     data_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if payload is not None else {}
     req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        if bypass_proxy
+        else urllib.request.build_opener()
+    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with opener.open(req, timeout=timeout_s) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             status_code = int(resp.status)
     except urllib.error.HTTPError as exc:
@@ -1016,7 +1027,7 @@ class LocalGGUFBackend(MacAgentBackend):
         port: int = 8080,
         ctx_size: int = 16384,
         n_gpu_layers: int = -1,
-        target_size: Tuple[int, int] = DEFAULT_TARGET_SIZE,
+        target_size: Optional[Tuple[int, int]] = None,
         jpeg_quality: int = 80,
         temperature: float = 0.0,
         max_tokens: int = 128,
@@ -1026,7 +1037,9 @@ class LocalGGUFBackend(MacAgentBackend):
             "c3_watermark_model_note",
         ] = "c2_watermark_rich_dialogue",
         soft_watermark_ratio: float = 0.75,
+        hard_watermark_ratio: float = 0.95,
         max_stale_keyframes: int = 3,
+        max_note_tokens: int = 150,
         max_ledger_entries: int = 32,
         max_dialogue_entries: int = 32,
         tau_target_changed: float = 0.06,
@@ -1055,20 +1068,34 @@ class LocalGGUFBackend(MacAgentBackend):
         self.port = int(port)
         self.ctx_size = int(ctx_size)
         self.n_gpu_layers = int(n_gpu_layers)
-        self.target_size = validate_target_size(target_size)
-        self.grid_hw: Tuple[int, int] = (self.target_size[1] // 32, self.target_size[0] // 32)
+        self.target_size: Optional[Tuple[int, int]] = (
+            validate_target_size(target_size) if target_size is not None else None
+        )
+        self.grid_hw: Tuple[int, int] = (
+            (self.target_size[1] // 32, self.target_size[0] // 32)
+            if self.target_size is not None
+            else (22, 40)
+        )
         self.jpeg_quality = int(jpeg_quality)
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
-        self.compaction_mode: Literal[
-            "c1_legacy_stale3",
-            "c2_watermark_rich_dialogue",
-            "c3_watermark_model_note",
-        ] = compaction_mode
-        self.soft_watermark_ratio = float(soft_watermark_ratio)
-        self.max_stale_keyframes = int(max_stale_keyframes)
-        self.max_ledger_entries = int(max_ledger_entries)
-        self.max_dialogue_entries = int(max_dialogue_entries)
+        self.compactor = SyncCompactor(
+            CompactionConfig(
+                compaction_mode=compaction_mode,
+                context_window=int(ctx_size),
+                soft_watermark_ratio=float(soft_watermark_ratio),
+                hard_watermark_ratio=float(hard_watermark_ratio),
+                max_stale_keyframes=int(max_stale_keyframes),
+                max_note_tokens=int(max_note_tokens),
+                max_ledger_entries=int(max_ledger_entries),
+                max_dialogue_entries=int(max_dialogue_entries),
+            )
+        )
+        self.compaction_mode = self.compactor.config.compaction_mode
+        self.soft_watermark_ratio = self.compactor.config.soft_watermark_ratio
+        self.max_stale_keyframes = self.compactor.config.max_stale_keyframes
+        self.max_ledger_entries = self.compactor.config.max_ledger_entries
+        self.max_dialogue_entries = self.compactor.config.max_dialogue_entries
         self.tau_target_changed = float(tau_target_changed)
         self.coord_config = coord_config
         self.startup_timeout_s = float(startup_timeout_s)
@@ -1092,6 +1119,7 @@ class LocalGGUFBackend(MacAgentBackend):
             keyframe_dirty_ratio=keyframe_dirty_ratio,
             tau_target_changed=tau_target_changed,
         )
+        self.silence = DualSilenceController()
 
         # Managed subprocess state
         self._proc: Optional[subprocess.Popen[bytes]] = None
@@ -1100,9 +1128,9 @@ class LocalGGUFBackend(MacAgentBackend):
         self.mode: str = "gui"
         self.system_prompt: str = system_prompt or GUI_SYSTEM_PROMPT
         self.reasoning_effort: Optional[ReasoningEffort] = None
-        self.goal_stack: List[str] = []
+        self.completed_goals: List[str] = []
         self.dialogue_history: List[str] = []
-        self.action_ledger: List[_LedgerEntry] = []
+        self.action_ledger: List[ActionLedgerEntry] = []
         self._progress_note: str = ""
         self._prompt_history: str = ""
         self._multimodal_data: List[str] = []
@@ -1115,11 +1143,17 @@ class LocalGGUFBackend(MacAgentBackend):
         self._stale_keyframes: int = 0
         self._keyframes_since_compact: int = 0
         self.compaction_count: int = 0
-        self._backoff_idx: int = 0
         self._last_image: Optional[Image.Image] = None
         self._last_timestamp_s: float = 0.0
-        self._pending_compaction_image: Optional[Image.Image] = None
         self._active_zoom_bbox: Optional[Tuple[float, float, float, float]] = None
+
+    @property
+    def goal_stack(self) -> List[str]:
+        return self.silence.goal_stack
+
+    @goal_stack.setter
+    def goal_stack(self, value: List[str]) -> None:
+        self.silence.goal_stack = list(value)
 
     def build_llama_server_command(self) -> List[str]:
         """Build the Apple Silicon Metal ``llama-server`` launch command."""
@@ -1209,22 +1243,13 @@ class LocalGGUFBackend(MacAgentBackend):
 
     @property
     def _soft_watermark_tokens(self) -> int:
-        return int(self.ctx_size * self.soft_watermark_ratio)
-
-    def _reset_backoff(self) -> None:
-        self._backoff_idx = 0
-
-    def _advance_backoff(self) -> float:
-        delay = BACKOFF_SCHEDULE_SEC[self._backoff_idx]
-        if self._backoff_idx < len(BACKOFF_SCHEDULE_SEC) - 1:
-            self._backoff_idx += 1
-        return delay
+        return self.compactor.config.soft_watermark_tokens
 
     def _estimate_text_tokens(self, text: str) -> int:
         return max(1, (len(text) + 3) // 4) if text else 0
 
     def _build_initial_prompt(self) -> str:
-        prefix = build_streaming_system_prefix(
+        prefix = render_system_prefix(
             self.system_prompt,
             reasoning_effort=self.reasoning_effort,
             model_family=self.model_family,
@@ -1234,10 +1259,6 @@ class LocalGGUFBackend(MacAgentBackend):
             for g in self.goal_stack:
                 prefix += f"{ts0}{g}\n"
         return prefix
-
-    @property
-    def _preserves_dialogue_history(self) -> bool:
-        return self.compaction_mode in ("c2_watermark_rich_dialogue", "c3_watermark_model_note")
 
     def _record_assistant_say(self, raw_text: str, timestamp_s: float) -> None:
         if SAY_START in raw_text:
@@ -1249,44 +1270,25 @@ class LocalGGUFBackend(MacAgentBackend):
                 )
 
     def _build_5_section_prefix(self, timestamp_s: float, *, include_media_marker: bool) -> str:
-        """Build deterministic 5-section compacted prefix matching ``SyncCompactor``."""
-        sec1 = render_system_prefix(
-            self.system_prompt,
+        """Build deterministic 5-section compacted prefix via canonical ``render_compaction_prefix_text``."""
+        ledger_lines = [e.format_line() for e in self.action_ledger]
+        kept_dialogue = self.dialogue_history if self.compactor.config.preserves_dialogue_history else ()
+        prefix_before_vis = render_compaction_prefix_text(
+            system_prompt=self.system_prompt,
+            goal_stack=self.goal_stack,
+            ledger_lines=ledger_lines,
+            note_text=self._progress_note,
             reasoning_effort=self.reasoning_effort,
             model_family=self.model_family,
+            max_ledger_entries=self.compactor.config.max_ledger_entries,
+            max_note_tokens=self.compactor.config.max_note_tokens,
+            completed_goals=self.completed_goals,
+            dialogue_lines=kept_dialogue,
+            max_dialogue_entries=self.compactor.config.max_dialogue_entries,
         )
-        sec2 = render_goal_stack_section(self.goal_stack)
-        sec_dlg = (
-            render_dialogue_history_section(
-                self.dialogue_history,
-                max_entries=self.max_dialogue_entries,
-            )
-            if self._preserves_dialogue_history
-            else ""
-        )
-
-        ledger_lines = [e.format_line() for e in self.action_ledger]
-        sec3 = render_action_ledger_section(
-            ledger_lines,
-            max_entries=self.max_ledger_entries,
-        )
-
-        note_clean = self._progress_note.strip()
-        if note_clean.startswith(NOTE_START):
-            note_clean = note_clean[len(NOTE_START) :]
-        if note_clean.endswith(NOTE_END):
-            note_clean = note_clean[: -len(NOTE_END)]
-        note_clean = note_clean.strip()
-        if not note_clean:
-            note_clean = build_deterministic_progress_note(ledger_lines=ledger_lines)
-        sec4 = f"{NOTE_START}{note_clean}{NOTE_END}\n"
-
         ts_str = format_timestamp(timestamp_s)
-        if include_media_marker:
-            sec5 = f"{ts_str}{self._media_marker}"
-        else:
-            sec5 = f"{ts_str}"
-        return sec1 + sec2 + sec_dlg + sec3 + sec4 + sec5
+        sec5 = f"{ts_str}{self._media_marker}" if include_media_marker else ts_str
+        return prefix_before_vis + sec5
 
     def _perform_compaction(
         self,
@@ -1297,16 +1299,19 @@ class LocalGGUFBackend(MacAgentBackend):
         self.compaction_count += 1
         self._stale_keyframes = 0
         self._keyframes_since_compact = 1 if anchor_image is not None else 0
+        self._active_zoom_bbox = None
 
         b64_jpeg: Optional[str] = None
         img_id: Optional[int] = None
         use_media_marker = False
         self._multimodal_data = []
         if anchor_image is not None:
-            self.gate.update(anchor_image, force_keyframe=True)
+            resized_anchor = resize_to_grid(anchor_image, target_size=self.target_size)
+            self.grid_hw = (resized_anchor.height // 32, resized_anchor.width // 32)
+            self.gate.update(resized_anchor, force_keyframe=True)
             b64_jpeg = encode_frame_jpeg_b64(
-                anchor_image,
-                target_size=self.target_size,
+                resized_anchor,
+                target_size=resized_anchor.size,
                 quality=self.jpeg_quality,
             )
             if self.provider == "llama_cpp" and self.api_mode == "completion":
@@ -1321,6 +1326,7 @@ class LocalGGUFBackend(MacAgentBackend):
 
         dense_vis = self.grid_hw[0] * self.grid_hw[1]
         self._estimated_tokens = self._estimate_text_tokens(prefix) + (dense_vis if b64_jpeg else 0)
+        self.compactor.metrics.record_compaction(self._estimated_tokens)
         return b64_jpeg, img_id
 
     def connect(
@@ -1342,7 +1348,11 @@ class LocalGGUFBackend(MacAgentBackend):
         )
 
         self.gate.reset()
-        self.goal_stack = [goal] if goal else []
+        self.silence.reset()
+        self.compactor.metrics.reset()
+        self.completed_goals.clear()
+        if goal:
+            self.silence.push_goal(goal)
         self.dialogue_history = [f"{format_timestamp(0.0)} User: {goal}"] if goal else []
         self.action_ledger.clear()
         self._progress_note = ""
@@ -1352,7 +1362,6 @@ class LocalGGUFBackend(MacAgentBackend):
         self._stale_keyframes = 0
         self._keyframes_since_compact = 0
         self.compaction_count = 0
-        self._backoff_idx = 0
         self._last_image = None
         self._last_timestamp_s = 0.0
         self._active_zoom_bbox = None
@@ -1371,7 +1380,7 @@ class LocalGGUFBackend(MacAgentBackend):
             "api_mode": self.api_mode,
             "base_url": self.base_url,
             "grid_hw": list(self.grid_hw),
-            "recommended_size": list(self.target_size),
+            "recommended_size": list(self.target_size) if self.target_size is not None else [self.grid_hw[1] * 32, self.grid_hw[0] * 32],
             "ctx_size": self.ctx_size,
             "media_marker": self._media_marker,
         }
@@ -1549,6 +1558,7 @@ class LocalGGUFBackend(MacAgentBackend):
         on_token: Optional[Callable[[str, str], None]] = None,
     ) -> BackendTurn:
         resized = resize_to_grid(image, target_size=self.target_size)
+        self.grid_hw = (resized.height // 32, resized.width // 32)
         self._last_image = resized
         self._last_timestamp_s = float(timestamp_s)
 
@@ -1559,25 +1569,28 @@ class LocalGGUFBackend(MacAgentBackend):
         img_id: Optional[int] = None
         vis_tokens_fed = 0
 
-        # Check proactive 5-section compaction triggers BEFORE ingesting frame.
-        # c2/c3 are strictly watermark-driven (disable legacy stale_keyframes=3 eviction).
-        watermark_hit = self._estimated_tokens >= self._soft_watermark_tokens
-        stale_hit = (
-            self.compaction_mode == "c1_legacy_stale3"
-            and self.max_stale_keyframes > 0
-            and self._stale_keyframes >= self.max_stale_keyframes
-        )
-        should_compact = watermark_hit or stale_hit
+        gate_res = self.gate.update(resized, force_keyframe=force_keyframe)
 
-        if should_compact:
+        # Canonical SyncCompactor trigger BEFORE ingesting an incoming keyframe or at hard watermark (95%).
+        should_pre, pre_reason = self.compactor.should_compact(
+            seq_len=self._estimated_tokens,
+            is_safe_point=True,
+            incoming_keyframe=gate_res.is_keyframe,
+            stale_keyframes=self._stale_keyframes,
+            is_qwen4=(self.model_family == "qwen4"),
+        )
+        should_compact_now = should_pre and (
+            gate_res.is_keyframe or pre_reason == "hard_watermark"
+        )
+
+        if should_compact_now:
             t_comp = time.perf_counter()
             b64_jpeg, img_id = self._perform_compaction(resized, timestamp_s)
             compaction_ms = (time.perf_counter() - t_comp) * 1000.0
             compacted = True
             vis_tokens_fed = dense_vis
-            self._reset_backoff()
+            self.silence.on_real_event()
         else:
-            gate_res = self.gate.update(resized, force_keyframe=force_keyframe)
             ts_str = format_timestamp(timestamp_s)
             if gate_res.is_clean:
                 # Pure text heartbeat: ZERO new media markers -> 100% KV prefix reuse!
@@ -1587,7 +1600,7 @@ class LocalGGUFBackend(MacAgentBackend):
             else:
                 b64_jpeg = encode_frame_jpeg_b64(
                     resized,
-                    target_size=self.target_size,
+                    target_size=resized.size,
                     quality=self.jpeg_quality,
                 )
                 if self.provider == "llama_cpp" and self.api_mode == "completion":
@@ -1599,7 +1612,7 @@ class LocalGGUFBackend(MacAgentBackend):
                     self._prompt_history += f"{ts_str}"
                 vis_tokens_fed = dense_vis
                 self._estimated_tokens += self._estimate_text_tokens(ts_str) + dense_vis
-                self._reset_backoff()
+                self.silence.on_real_event()
                 if gate_res.is_keyframe:
                     if self._keyframes_since_compact >= 1:
                         self._stale_keyframes += 1
@@ -1627,26 +1640,24 @@ class LocalGGUFBackend(MacAgentBackend):
         mode, stop_reason, think, text, action, action_text, note_text = _parse_model_turn(
             content,
             stopping_word=stopping_word,
-            width=self.target_size[0],
-            height=self.target_size[1],
+            width=resized.width,
+            height=resized.height,
             coord_config=self.coord_config,
         )
         action, self._active_zoom_bbox = _resolve_zoom_action_step(action, self._active_zoom_bbox)
 
-        # Anti-deadlock dual-silence rule: override <|sleep|> -> 30s <|wait|> when goals remain
+        # Canonical DualSilenceController (anti-deadlock <|sleep|> -> 30s <|wait|> when goals remain)
         if mode == "wait":
-            next_wait_sec = self._advance_backoff()
+            trans = self.silence.on_wait_emitted()
+            mode = trans.effective_mode
+            next_wait_sec = float(trans.next_heartbeat_delay_sec or 0.0)
         elif mode == "sleep":
-            if self.goal_stack:
-                mode = "wait"
-                self._backoff_idx = len(BACKOFF_SCHEDULE_SEC) - 1
-                next_wait_sec = BACKOFF_SCHEDULE_SEC[-1]
-            else:
-                self._backoff_idx = 0
-                next_wait_sec = 0.0
+            trans = self.silence.on_sleep_emitted(awaiting_user_reply=False)
+            mode = trans.effective_mode
+            next_wait_sec = float(trans.next_heartbeat_delay_sec or 0.0)
         else:
-            self._reset_backoff()
-            next_wait_sec = BACKOFF_SCHEDULE_SEC[0]
+            self.silence.on_real_event()
+            next_wait_sec = self.silence.next_wait_delay_sec
 
         if note_text:
             self._progress_note = note_text
@@ -1658,9 +1669,24 @@ class LocalGGUFBackend(MacAgentBackend):
             if self.api_mode == "openai":
                 self._openai_messages.append({"role": "assistant", "content": raw_text})
         self._estimated_tokens = max(
-            kv_len,
+            int(kv_len),
             self._estimated_tokens + self._estimate_text_tokens(raw_text),
         )
+
+        # Post-turn safe-point compaction on <|wait|> / <|sleep|> (matching StatefulSessionRunner).
+        if not compacted and stop_reason in ("wait", "sleep") and self._last_image is not None:
+            should_post, _ = self.compactor.should_compact(
+                seq_len=self._estimated_tokens,
+                is_safe_point=True,
+                incoming_keyframe=False,
+                stale_keyframes=self._stale_keyframes,
+                is_qwen4=(self.model_family == "qwen4"),
+            )
+            if should_post:
+                t_post = time.perf_counter()
+                self._perform_compaction(self._last_image, timestamp_s)
+                compaction_ms += (time.perf_counter() - t_post) * 1000.0
+                compacted = True
 
         if on_token is not None and raw_text:
             on_token(raw_text, mode)
@@ -1741,8 +1767,24 @@ class LocalGGUFBackend(MacAgentBackend):
             self._prompt_history += f"{header}{self._media_marker}"
         else:
             self._prompt_history += header
+        compacted = False
+        compaction_ms = 0.0
+        should_hard, hard_reason = self.compactor.should_compact(
+            seq_len=self._estimated_tokens,
+            is_safe_point=True,
+            incoming_keyframe=False,
+            stale_keyframes=self._stale_keyframes,
+            is_qwen4=(self.model_family == "qwen4"),
+        )
+        if should_hard and hard_reason == "hard_watermark" and self._last_image is not None:
+            t_comp = time.perf_counter()
+            self._perform_compaction(self._last_image, timestamp_s)
+            compaction_ms += (time.perf_counter() - t_comp) * 1000.0
+            compacted = True
+            self._active_zoom_bbox = norm_bbox
+
         self._estimated_tokens += self._estimate_text_tokens(header) + zoom_vis_tokens
-        self._reset_backoff()
+        self.silence.on_real_event()
 
         if self.provider == "ollama":
             content, stopping_word, kv_len, decode_ms = self._infer_ollama_generate(
@@ -1793,11 +1835,13 @@ class LocalGGUFBackend(MacAgentBackend):
             )
 
         raw_text = content + stopping_word if (stopping_word and not content.endswith(stopping_word)) else content
+        eff_w = self._last_image.width if self._last_image is not None else self.grid_hw[1] * 32
+        eff_h = self._last_image.height if self._last_image is not None else self.grid_hw[0] * 32
         mode, stop_reason, think, text, action, action_text, note_text = _parse_model_turn(
             content,
             stopping_word=stopping_word,
-            width=self.target_size[0],
-            height=self.target_size[1],
+            width=eff_w,
+            height=eff_h,
             coord_config=self.coord_config,
         )
         action, self._active_zoom_bbox = _resolve_zoom_action_step(action, self._active_zoom_bbox)
@@ -1808,7 +1852,23 @@ class LocalGGUFBackend(MacAgentBackend):
             self._prompt_history += raw_text
             if self.api_mode == "openai":
                 self._openai_messages.append({"role": "assistant", "content": raw_text})
-        self._estimated_tokens = max(kv_len, self._estimated_tokens + self._estimate_text_tokens(raw_text))
+        self._estimated_tokens = max(
+            int(kv_len),
+            self._estimated_tokens + self._estimate_text_tokens(raw_text),
+        )
+        if not compacted and stop_reason in ("wait", "sleep") and self._last_image is not None:
+            should_post, _ = self.compactor.should_compact(
+                seq_len=self._estimated_tokens,
+                is_safe_point=True,
+                incoming_keyframe=False,
+                stale_keyframes=self._stale_keyframes,
+                is_qwen4=(self.model_family == "qwen4"),
+            )
+            if should_post:
+                t_post = time.perf_counter()
+                self._perform_compaction(self._last_image, timestamp_s)
+                compaction_ms += (time.perf_counter() - t_post) * 1000.0
+                compacted = True
         if on_token is not None and raw_text:
             on_token(raw_text, mode)
 
@@ -1828,13 +1888,13 @@ class LocalGGUFBackend(MacAgentBackend):
             action_text=action_text,
             action_seq=action_seq,
             needs_fresh_frame=(action is not None and action.action_type not in _NON_GUARD_ACTIONS),
-            compacted=False,
+            compacted=compacted,
             vis_tokens_fed=zoom_vis_tokens,
             vis_tokens_dense=zoom_vis_tokens,
             kv_len=int(self._estimated_tokens),
             decode_ms=float(decode_ms),
             next_wait_sec=float(BACKOFF_SCHEDULE_SEC[0]),
-            compaction_ms=0.0,
+            compaction_ms=float(compaction_ms),
         )
 
     def verify_action(
@@ -1868,9 +1928,9 @@ class LocalGGUFBackend(MacAgentBackend):
 
         action_text = action.render_action_text(self.coord_config, wrap_tags=False)
         self.action_ledger.append(
-            _LedgerEntry(
+            ActionLedgerEntry(
                 ack_id=ack_id,
-                timestamp_s=float(timestamp_s),
+                timestamp_sec=float(timestamp_s),
                 action_text=action_text,
                 status=status,
             )
@@ -1883,7 +1943,7 @@ class LocalGGUFBackend(MacAgentBackend):
         self._estimated_tokens += self._estimate_text_tokens(ack_line)
         if self.api_mode == "openai":
             self._openai_messages.append({"role": "user", "content": ack_line.strip()})
-        self._reset_backoff()
+        self.silence.on_real_event()
 
         if status == AckStatus.REJECTED_TARGET_CHANGED:
             # Update gate reference to fresh screen so next turn sees post-shift state cleanly
@@ -1900,7 +1960,22 @@ class LocalGGUFBackend(MacAgentBackend):
         cleaned = str(text).strip()
         if not cleaned:
             return
-        self.goal_stack.append(cleaned)
+        self._last_timestamp_s = float(timestamp_s)
+        had_prior_goal = len(self.goal_stack) > 0
+        if had_prior_goal and self._last_image is not None:
+            # Compact PRIOR state before pushing/appending the incoming live user utterance
+            # so the new utterance ALWAYS lands as the active trailing tick right after Section 5!
+            should_comp, _ = self.compactor.should_compact(
+                seq_len=self._estimated_tokens,
+                is_safe_point=True,
+                incoming_keyframe=False,
+                stale_keyframes=self._stale_keyframes,
+                is_qwen4=(self.model_family == "qwen4"),
+                goal_switched=True,
+            )
+            if should_comp:
+                self._perform_compaction(self._last_image, timestamp_s)
+        self.silence.push_goal(cleaned)
         ts_str = format_timestamp(timestamp_s)
         self.dialogue_history.append(f"{ts_str} User: {cleaned}")
         line = f"{ts_str}{cleaned}\n"
@@ -1908,7 +1983,6 @@ class LocalGGUFBackend(MacAgentBackend):
         self._estimated_tokens += self._estimate_text_tokens(line)
         if self.api_mode == "openai":
             self._openai_messages.append({"role": "user", "content": line.strip()})
-        self._reset_backoff()
 
     def report_action_result(
         self,
@@ -1992,7 +2066,9 @@ class LocalPyTorchBackend(MacAgentBackend):
         device: str = "auto",
         dtype: str = "auto",
         temperature: float = 0.0,
-        target_size: Tuple[int, int] = DEFAULT_TARGET_SIZE,
+        target_size: Optional[Tuple[int, int]] = None,
+        ctx_size: int = 16384,
+        pixel_pregate_max_diff: int = 2,
         agent: Optional[Any] = None,
     ) -> None:
         self.model_path = model_path
@@ -2000,8 +2076,16 @@ class LocalPyTorchBackend(MacAgentBackend):
         self.device = device
         self.dtype = dtype
         self.temperature = float(temperature)
-        self.target_size = validate_target_size(target_size)
-        self.grid_hw: Tuple[int, int] = (self.target_size[1] // 32, self.target_size[0] // 32)
+        self.target_size: Optional[Tuple[int, int]] = (
+            validate_target_size(target_size) if target_size is not None else None
+        )
+        self.grid_hw: Optional[Tuple[int, int]] = (
+            (self.target_size[1] // 32, self.target_size[0] // 32)
+            if self.target_size is not None
+            else None
+        )
+        self.ctx_size = int(ctx_size)
+        self.pixel_pregate_max_diff = max(0, int(pixel_pregate_max_diff))
         self._agent: Optional[Any] = agent
         self._session: Optional[Any] = None
         self._next_action_seq: int = 1
@@ -2034,13 +2118,16 @@ class LocalPyTorchBackend(MacAgentBackend):
             reasoning_effort=reasoning_effort,
             grid_hw=self.grid_hw,
             temperature=self.temperature,
+            context_window=self.ctx_size,
+            pixel_pregate_max_diff=self.pixel_pregate_max_diff,
         )
         self._session.__enter__()
         self._next_action_seq = 1
         return {
             "engine": "local_pytorch",
-            "grid_hw": list(self.grid_hw),
-            "recommended_size": list(self.target_size),
+            "grid_hw": list(self.grid_hw) if self.grid_hw is not None else None,
+            "recommended_size": list(self.target_size) if self.target_size is not None else None,
+            "ctx_size": self.ctx_size,
         }
 
     def step_frame(

@@ -201,7 +201,7 @@ def _drive(runner: StatefulSessionRunner, script: _Script, tok: _Tok) -> Dict[st
     out_act = runner.decode_micro_turn()
     events["act_stop"] = out_act.stop_reason
     assert out_act.parsed_action is not None
-    gdec, _ = runner.verify_and_ack(out_act.parsed_action, timestamp_sec=0.5, fresh_embeds=f0)
+    gdec, _ = runner.verify_and_ack(out_act.parsed_action, timestamp_sec=0.5, fresh_frame_embeds=f0)
     events["ack_status"] = gdec.status
     ts = 0.5
     for _ in range(6):  # noise history for the k*sigma key -> clean frames become heartbeats

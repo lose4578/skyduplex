@@ -277,7 +277,7 @@ class SessionRecorder:
                 "session_mode": cfg.mode,
                 "dry_run": bool(cfg.dry_run),
                 "fps": cfg.fps,
-                "target_size": list(cfg.target_size),
+                "target_size": list(cfg.target_size) if cfg.target_size is not None else None,
                 "capture_backend": getattr(capturer, "backend", None),
                 "display": agent.display.to_dict(),
             }
