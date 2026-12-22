@@ -2299,6 +2299,7 @@ class LocalPyTorchBackend(MacAgentBackend):
                 self._session.push_user_input(
                     f"[action #{int(action_seq)} aborted before OS dispatch: {reason}]",
                     timestamp_sec=float(timestamp_s),
+                    push_goal=False,
                 )
             except Exception:
                 pass

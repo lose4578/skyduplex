@@ -949,8 +949,17 @@ class LlamaVocabTokenizer:
     def __len__(self) -> int:
         return int(self._engine.n_vocab)
 
-    def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
-        return self._engine.tokenize(text, add_special=bool(add_special_tokens), parse_special=True)
+    def encode(
+        self,
+        text: str,
+        add_special_tokens: bool = False,
+        split_special_tokens: bool = False,
+    ) -> List[int]:
+        return self._engine.tokenize(
+            text,
+            add_special=bool(add_special_tokens),
+            parse_special=not bool(split_special_tokens),
+        )
 
     def decode(self, ids: Sequence[int], skip_special_tokens: bool = False) -> str:
         data = b"".join(self._engine.token_bytes(int(i), special=not skip_special_tokens) for i in ids)

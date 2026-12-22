@@ -53,6 +53,8 @@ BUCKET_TRUST_TIER: dict[str, TrustTier] = {
     "ablation_c_s4_c3": "clean",
     "full_duplex_chat_pack_v1": "clean",
     "zoom_foveation_pack_v1": "clean",
+    "real_os_streaming_grounding": "clean",
+    "real_os_streaming_agentnet": "clean",
     "bucket2_onestreamer": "research_only",
     "bucket4_showui": "research_only",
     "tier_b_uground_v1": "research_only",

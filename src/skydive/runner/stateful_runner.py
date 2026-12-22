@@ -982,7 +982,12 @@ class StatefulSessionRunner:
                 cur_rgb.astype(np.int16) - self._last_belief_rgb.astype(np.int16)
             ).max(axis=-1)
             cell_counts = (diff > 12).reshape(h_px, 32, w_px, 32).sum(axis=(1, 3))
-            pixel_dirty_mask = torch.from_numpy(cell_counts >= 4)
+            min_dirty_px = (
+                max(1, int(round(float(self.config.gate_config.pixel_dirty_cell_floor) * 1024.0)))
+                if float(self.config.gate_config.pixel_dirty_cell_floor) > 0.0
+                else 4
+            )
+            pixel_dirty_mask = torch.from_numpy(cell_counts >= min_dirty_px)
             if (
                 self.config.pixel_pregate_max_diff > 0
                 and self.last_seen_frame_embeds is not None
@@ -1050,23 +1055,32 @@ class StatefulSessionRunner:
             self.maybe_compact(self.last_seen_frame_embeds, timestamp_sec=timestamp_sec)
         return tick
 
-    def ingest_user_input(self, timestamp_sec: float, user_text: str) -> TickSegment:
-        """Append a streaming user-input tick, push onto verbatim goal stack, and optionally compact on goal switch."""
+    def ingest_user_input(
+        self,
+        timestamp_sec: float,
+        user_text: str,
+        *,
+        push_goal: bool = True,
+    ) -> TickSegment:
+        """Append a streaming user-input tick, optionally pushing onto verbatim goal stack and compacting on goal switch."""
         self.last_timestamp_sec = float(timestamp_sec)
-        had_prior_goal = len(self.silence.goal_stack) > 0
-        if (
-            had_prior_goal
-            and self.last_seen_frame_embeds is not None
-            and self.is_safe_point
-        ):
-            # Compact PRIOR state before recording/appending the incoming live user utterance
-            # so the new utterance ALWAYS lands as the active trailing tick right after Section 5!
-            self.maybe_compact(
-                latest_frame_embeds=self.last_seen_frame_embeds,
-                timestamp_sec=timestamp_sec,
-                goal_switched=True,
-            )
-        self.silence.push_goal(user_text)
+        if push_goal:
+            had_prior_goal = len(self.silence.goal_stack) > 0
+            if (
+                had_prior_goal
+                and self.last_seen_frame_embeds is not None
+                and self.is_safe_point
+            ):
+                # Compact PRIOR state before recording/appending the incoming live user utterance
+                # so the new utterance ALWAYS lands as the active trailing tick right after Section 5!
+                self.maybe_compact(
+                    latest_frame_embeds=self.last_seen_frame_embeds,
+                    timestamp_sec=timestamp_sec,
+                    goal_switched=True,
+                )
+            self.silence.push_goal(user_text)
+        else:
+            self.silence.on_real_event()
         self.dialogue_history.append(f"{format_timestamp(timestamp_sec)} User: {user_text}")
         tick = build_user_input_tick(timestamp_sec, user_text, self.tokenizer)
         self.ingest_tick(tick)

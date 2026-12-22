@@ -319,7 +319,7 @@ class StreamSession:
         self._closed: bool = False
         self._start_monotonic: Optional[float] = None
         self._last_timestamp_sec: float = 0.0
-        self._pending_initial_inputs: List[Tuple[Optional[float], str]] = []
+        self._pending_initial_inputs: List[Tuple[Optional[float], str, bool]] = []
 
         self.cum_vis_fed: int = 0
         self.cum_vis_dense: int = 0
@@ -361,13 +361,19 @@ class StreamSession:
         if gate_decision is not None:
             self.cum_vis_fed += 4 * len(gate_decision.quad_coords)
 
-    def push_user_input(self, text: str, timestamp_sec: Optional[float] = None) -> None:
+    def push_user_input(
+        self,
+        text: str,
+        timestamp_sec: Optional[float] = None,
+        *,
+        push_goal: bool = True,
+    ) -> None:
         """Inject a streaming user message/goal mid-session (or queue it before the first frame)."""
         if not self._started:
-            self._pending_initial_inputs.append((timestamp_sec, text))
+            self._pending_initial_inputs.append((timestamp_sec, text, bool(push_goal)))
             return
         ts = self._resolve_timestamp(timestamp_sec)
-        self._runner.ingest_user_input(ts, text)
+        self._runner.ingest_user_input(ts, text, push_goal=bool(push_goal))
 
     def step(
         self,
@@ -391,12 +397,16 @@ class StreamSession:
 
         if not self._started:
             initial_goal = self._goal
-            extra_inputs: List[Tuple[Optional[float], str]] = list(self._pending_initial_inputs)
+            extra_inputs: List[Tuple[Optional[float], str, bool]] = list(self._pending_initial_inputs)
             self._pending_initial_inputs.clear()
 
             if initial_goal is None and extra_inputs:
-                _, initial_goal = extra_inputs.pop(0)
-            elif initial_goal is None and user_input is not None:
+                for idx, (_, txt, is_goal) in enumerate(extra_inputs):
+                    if is_goal:
+                        initial_goal = txt
+                        extra_inputs.pop(idx)
+                        break
+            if initial_goal is None and user_input is not None:
                 initial_goal = user_input
                 user_input = None
 
@@ -412,9 +422,9 @@ class StreamSession:
                 force_keyframe=True,
                 emit_heartbeat_if_clean=False,
             )
-            for inp_ts, inp_text in extra_inputs:
+            for inp_ts, inp_text, inp_push_goal in extra_inputs:
                 eff_ts = self._resolve_timestamp(inp_ts if inp_ts is not None else ts)
-                self._runner.ingest_user_input(eff_ts, inp_text)
+                self._runner.ingest_user_input(eff_ts, inp_text, push_goal=inp_push_goal)
             if user_input is not None:
                 self._runner.ingest_user_input(ts, user_input)
         else:
@@ -754,6 +764,10 @@ class SkyDuplex:
         overrides["temperature"] = float(temperature)
         if grid_hw is not None:
             overrides["grid_hw"] = (int(grid_hw[0]), int(grid_hw[1]))
+        elif "grid_hw" not in overrides:
+            # Default `grid_hw=None` means dynamic native aspect ratio via smart_resize_128x32;
+            # never let legacy checkpoint metadata `modes.<mode>.grid_hw` squish Retina / 16:10 / 4:3 screens.
+            overrides["grid_hw"] = None
         if system_prompt is not None:
             overrides["system_prompt"] = system_prompt
 
