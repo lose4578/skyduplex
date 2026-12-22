@@ -705,6 +705,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Unified lightweight macOS desktop client (WS / local GGUF llama-server / Ollama / MPS).",
     )
 
+    # 8b. console (= mac --console; opens the settings window first when nothing is configured)
+    sub.add_parser(
+        "console",
+        add_help=False,
+        help="Resident macOS console (same as `mac --console`); first run opens the settings window.",
+    )
+
     # 9. live
     p_live = sub.add_parser("live", help="Run a live streaming loop over desktop screen or webcam.")
     _add_model_args(p_live)
@@ -754,6 +761,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             from skydive.mac.client import main as mac_main
 
             ret = mac_main(raw_args[1:])
+            return int(ret) if isinstance(ret, int) else 0
+        if cmd == "console":
+            from skydive.mac.client import main as mac_main
+
+            ret = mac_main(["--console", *raw_args[1:]])
             return int(ret) if isinstance(ret, int) else 0
 
     parser = build_parser()

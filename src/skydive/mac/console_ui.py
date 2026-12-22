@@ -20,6 +20,8 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from skydive.mac.i18n import tr
+
 if TYPE_CHECKING:  # pragma: no cover
     from skydive.mac.client import MacDesktopAgent, TickEvent, TickTelemetry
     from skydive.mac.console import ConsoleCore
@@ -151,6 +153,11 @@ class Timeline:
         self._close_wait(None)
         return self._add(Card("system", text))
 
+    def clear(self) -> None:
+        """Drop every card (the \"clear & new task\" button, ``/clear``)."""
+        self.cards = []
+        self.changed += 1
+
     def note(self, text: str, level: str = "info") -> Card:
         return self._add(Card("note", text, level=level))
 
@@ -229,6 +236,120 @@ class Timeline:
         if secs >= 10.0:
             return f"Waited {secs:.0f} s{checks}"
         return f"Waited {secs:.1f} s{checks}" if secs >= 0.1 else f"Waited briefly{checks}"
+
+
+class InputHistory:
+    """Shell-style history for the input box (Up / Down), persisted as a JSON list.
+
+    ``prev(current)`` on the first Up saves ``current`` as the draft and returns the newest entry;
+    ``next(current)`` walks forward and returns the saved draft after the newest entry. ``add``
+    resets the cursor, drops consecutive duplicates and keeps the last ``limit`` entries."""
+
+    def __init__(self, path: Optional[Any] = None, limit: int = 100) -> None:
+        self.path = path
+        self.limit = int(limit)
+        self.items: List[str] = []
+        self._pos: Optional[int] = None  # index into items while browsing, None = editing the draft
+        self._draft = ""
+        if path is not None:
+            self._load()
+
+    def _load(self) -> None:
+        import json
+        from pathlib import Path
+
+        try:
+            data = json.loads(Path(self.path).expanduser().read_text())
+            if isinstance(data, list):
+                self.items = [str(x) for x in data if isinstance(x, str) and x.strip()][-self.limit:]
+        except Exception:
+            self.items = []
+
+    def _save(self) -> None:
+        if self.path is None:
+            return
+        import json
+        from pathlib import Path
+
+        try:
+            p = Path(self.path).expanduser()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.items[-self.limit:], ensure_ascii=False, indent=0))
+            tmp.replace(p)
+        except Exception:
+            pass
+
+    @property
+    def browsing(self) -> bool:
+        return self._pos is not None
+
+    def add(self, text: str) -> None:
+        text = (text or "").strip()
+        self._pos = None
+        self._draft = ""
+        if not text:
+            return
+        if not self.items or self.items[-1] != text:
+            self.items.append(text)
+            del self.items[: max(0, len(self.items) - self.limit)]
+            self._save()
+
+    def prev(self, current: str) -> Optional[str]:
+        if not self.items:
+            return None
+        if self._pos is None:
+            self._draft = current
+            self._pos = len(self.items) - 1
+        elif self._pos > 0:
+            self._pos -= 1
+        else:
+            return None  # already at the oldest entry
+        return self.items[self._pos]
+
+    def next(self, current: str) -> Optional[str]:
+        if self._pos is None:
+            return None
+        if self._pos < len(self.items) - 1:
+            self._pos += 1
+            return self.items[self._pos]
+        self._pos = None
+        return self._draft
+
+    def reset(self) -> None:
+        self._pos = None
+        self._draft = ""
+
+
+def action_desc(step: Any) -> str:
+    """Short text for an action awaiting confirmation: ``hotkey cmd+enter``, ``type “hi⏎”``."""
+    t = str(getattr(step, "action_type", "") or "action")
+    p = getattr(step, "params", {}) or {}
+    if p.get("keys"):
+        keys = p["keys"]
+        return f"{t} {'+'.join(map(str, keys)) if isinstance(keys, (list, tuple)) else keys}"
+    if p.get("key"):
+        return f"{t} {p['key']}"
+    if p.get("text"):
+        txt = str(p["text"]).replace("\n", "⏎").replace("\r", "⏎")
+        return f"{t} “{txt[:40]}{'…' if len(txt) > 40 else ''}”"
+    name = getattr(step, "name", None)
+    return f"{t} “{name}”" if name else t
+
+
+def confirm_label(step: Any, why: str, seconds: float) -> str:
+    """English label (translated at render time) for a pending confirmation."""
+    tail = "Esc or click cancels" if seconds > 0 else "Enter allows · Esc cancels"
+    return f"{action_desc(step)} · {why} — {tail}"
+
+
+def history_path() -> Any:
+    from pathlib import Path
+
+    env = os.environ.get("SKYDUPLEX_INPUT_HISTORY")
+    if env:
+        return Path(env).expanduser()
+    return Path("~/.config/skyduplex/input-history.json").expanduser()
 
 
 def status_model(core: "ConsoleCore", *, compose_detail: str, wait_text: str, now: float) -> Tuple[str, str, str]:
@@ -341,6 +462,7 @@ def _classes() -> Dict[str, Any]:
         return AppKit.NSFont.systemFontOfSize_weight_(size, wt)
 
     def attr(text: str, font: Any, color: Any, *, wrap: bool = True, align: int = 0, line: float = 0.0) -> Any:
+        text = tr(text)  # UI strings are English in code; rendered in the --lang language
         para = AppKit.NSMutableParagraphStyle.alloc().init()
         para.setLineBreakMode_(AppKit.NSLineBreakByWordWrapping if wrap else AppKit.NSLineBreakByTruncatingTail)
         para.setAlignment_(align)
@@ -472,11 +594,22 @@ def _classes() -> Dict[str, Any]:
         def controlTextDidChange_(self, _note: Any) -> None:
             self.ui.on_text_changed()
 
-        def control_textView_doCommandBySelector_(self, _control: Any, _tv: Any, sel: Any) -> bool:
-            if str(sel) == "cancelOperation:":
+        def control_textView_doCommandBySelector_(self, _control: Any, tv: Any, sel: Any) -> bool:
+            name = str(sel)
+            if name == "cancelOperation:":
                 self.ui.on_escape()
                 return True
+            if name in ("moveUp:", "moveDown:"):
+                try:
+                    if tv is not None and tv.hasMarkedText():
+                        return False  # IME candidate navigation
+                except Exception:
+                    pass
+                return bool(self.ui.on_history(-1 if name == "moveUp:" else 1))
             return False
+
+        def clearNewTask_(self, _sender: Any) -> None:
+            self.ui.on_new_task()
 
         def windowShouldClose_(self, _win: Any) -> bool:
             self.ui.core.quit()
@@ -633,6 +766,8 @@ class ConsoleUI:
         self.AppKit = self.c["AppKit"]
         self.window: Any = None
         self.timeline = Timeline()
+        self.history = InputHistory(history_path())
+        self._approval: Optional[Dict[str, Any]] = None  # pending sensitive-action confirmation
         self._esc_released = False
         self._last_edit_s: Optional[float] = None
         self._focus_since_s: Optional[float] = None
@@ -662,7 +797,8 @@ class ConsoleUI:
         b.setBordered_(False)
         b.setImagePosition_(AppKit.NSImageOnly)
         b.setImage_(self.c["symbol"](symbol, size, self.c["white"](0.78), "medium"))
-        b.setToolTip_(tip)
+        b.setToolTip_(tr(tip))
+        self.__dict__.setdefault("_tips", {})[id(b)] = (b, tip)
         b.setTarget_(self.target)
         b.setAction_(action)
         return b
@@ -675,7 +811,8 @@ class ConsoleUI:
         cache[id(button)] = key
         button.setImage_(self.c["symbol"](symbol, size, color or self.c["white"](0.78), "medium", palette))
         if tip:
-            button.setToolTip_(tip)
+            button.setToolTip_(tr(tip))
+            self.__dict__.setdefault("_tips", {})[id(button)] = (button, tip)
 
     def build(self) -> None:
         AppKit = self.AppKit
@@ -756,7 +893,7 @@ class ConsoleUI:
         self._set_placeholder("Describe a task for the agent…")
         self.pause_btn = self._icon_button("pause.fill", "Pause the agent (/pause)", "pauseResume:")
         self.stop_btn = self._icon_button("stop.fill", "Stop the task (Esc Esc, /stop)", "stopTask:")
-        self.new_btn = self._icon_button("square.and.pencil", "New task: type a goal and press Enter", "newTask:")
+        self.new_btn = self._icon_button("square.and.pencil", "Clear the history and start a new task", "newTask:")
         for b in (self.pause_btn, self.stop_btn, self.new_btn):
             root.addSubview_(b)
         self.send_btn = self._icon_button("arrow.up.circle.fill", "Send (Enter)", "send:", 24.0)
@@ -782,6 +919,7 @@ class ConsoleUI:
 
     def _set_placeholder(self, text: str) -> None:
         c = self.c
+        self._placeholder_text = text
         self.input.setPlaceholderAttributedString_(c["attr"](text, c["sf"](14.0), c["white"](0.42), wrap=False))
 
     def _home_rect(self) -> Any:
@@ -814,15 +952,15 @@ class ConsoleUI:
         app_item = AppKit.NSMenuItem.alloc().init()
         bar.addItem_(app_item)
         app_menu = AppKit.NSMenu.alloc().init()
-        q = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("Quit SkyDuplex Console", "quitConsole:", "q")
+        q = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(tr("Quit SkyDuplex Console"), "quitConsole:", "q")
         q.setTarget_(self.target)
         app_menu.addItem_(q)
         app_item.setSubmenu_(app_menu)
         edit_item = AppKit.NSMenuItem.alloc().init()
         bar.addItem_(edit_item)
-        edit = AppKit.NSMenu.alloc().initWithTitle_("Edit")
+        edit = AppKit.NSMenu.alloc().initWithTitle_(tr("Edit"))
         for title, sel, key in (("Undo", "undo:", "z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")):
-            edit.addItem_(AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, sel, key))
+            edit.addItem_(AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(tr(title), sel, key))
         edit_item.setSubmenu_(edit)
         AppKit.NSApplication.sharedApplication().setMainMenu_(bar)
 
@@ -1152,21 +1290,34 @@ class ConsoleUI:
 
         def _on_global(ev: Any) -> None:
             try:
-                if int(ev.keyCode()) == esc and self.core.running:
-                    sm.record_escape_press()
+                if int(ev.keyCode()) == esc:
+                    if self._approval is not None:
+                        self.answer_approval(False)
+                    if self.core.running:
+                        sm.record_escape_press()
             except Exception:
                 pass
 
         def _on_local(ev: Any) -> Any:
             try:
-                if int(ev.keyCode()) == esc and self.core.running:
-                    sm.record_escape_press()
+                if int(ev.keyCode()) == esc:
+                    if self._approval is not None:
+                        self.answer_approval(False)
+                    if self.core.running:
+                        sm.record_escape_press()
             except Exception:
                 pass
             return ev
 
+        def _on_global_click(_ev: Any) -> None:
+            # a click anywhere else cancels a countdown (approval waits for Enter / the Allow chip)
+            if self._approval is not None and self._approval.get("seconds", 0.0) > 0:
+                self.answer_approval(False)
+
         self._monitors.append(AppKit.NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(AppKit.NSEventMaskKeyDown, _on_global))
         self._monitors.append(AppKit.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(AppKit.NSEventMaskKeyDown, _on_local))
+        self._monitors.append(AppKit.NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
+            AppKit.NSEventMaskLeftMouseDown | AppKit.NSEventMaskRightMouseDown, _on_global_click))
 
     def close(self) -> None:
         AppKit = self.AppKit
@@ -1396,8 +1547,17 @@ class ConsoleUI:
 
     def on_send(self) -> None:
         text = str(self.input.stringValue() or "").strip()
+        if not text and self._approval is not None:
+            self.answer_approval(True)
+            return
         if not text:
             self.on_escape()
+            return
+        self.history.add(text)
+        if text.lower() == "/clear":
+            self.input.setStringValue_("")
+            self.clear_history()
+            self._release_input()
             return
         if self._new_task_mode and not text.startswith("/"):
             kind = "task" if self.core.new_task(text) else "ignored"
@@ -1423,7 +1583,74 @@ class ConsoleUI:
             self.core.resume()
         self._relayout_timeline()
 
+    # -- sensitive-action confirmation (worker thread asks, main thread answers) ------------------
+
+    def confirm_action(self, step: Any, why: str, seconds: float, point: Optional[Tuple[float, float]]) -> bool:
+        """Worker thread (``GatedController.confirm_action``): countdown (``seconds > 0``; runs out =
+        go ahead) or approval (``0``; Enter / Allow = go, Esc = cancel). Stop / quit cancels."""
+        ev = threading.Event()
+        box: Dict[str, Any] = {"ok": None}
+        label = confirm_label(step, why, seconds)
+        if point is None:
+            from skydive.mac.console import current_cursor
+
+            point = current_cursor()
+
+        def show() -> None:
+            self._approval = {"ev": ev, "box": box, "seconds": float(seconds), "label": label, "t0": time.monotonic()}
+            if self.overlay is not None:
+                try:
+                    self.overlay.set_countdown(point, seconds, tr(label))
+                except Exception:
+                    pass
+            self.on_approval_changed()
+
+        self._post(show)
+        deadline = time.monotonic() + seconds if seconds > 0 else None
+        while not ev.wait(0.05):
+            if self.core.safety_monitor.is_stopped or getattr(self.core, "_quitting", False):
+                box["ok"] = False
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                box["ok"] = True
+                break
+
+        def hide() -> None:
+            self._approval = None
+            if self.overlay is not None:
+                try:
+                    self.overlay.clear_countdown()
+                except Exception:
+                    pass
+            self.on_approval_changed()
+
+        self._post(hide)
+        ok = bool(box["ok"])
+        self.core.log(f"[console] confirmation ({why}): {'allowed' if ok else 'cancelled'}")
+        return ok
+
+    def answer_approval(self, ok: bool) -> None:
+        a = self._approval
+        if a is None:
+            return
+        if a["box"]["ok"] is None:
+            a["box"]["ok"] = bool(ok)
+        a["ev"].set()
+
+    def on_approval_changed(self) -> None:
+        """Main thread: show / hide the pending confirmation (the overlay UI adds a toast + chip)."""
+        a = self._approval
+        if a is not None:
+            self.timeline.note(a["label"], "warn")
+            if a["seconds"] <= 0:
+                self._set_placeholder("Enter allows · Esc cancels")
+        else:
+            self._set_placeholder("Message the agent…" if self.core.running else "Describe a task for the agent…")
+        self.refresh(force=True)
+
     def on_escape(self) -> None:
+        if self._approval is not None:
+            self.answer_approval(False)
         self._esc_released = True
         self._release_input()
         self.core.resume()
@@ -1438,16 +1665,61 @@ class ConsoleUI:
         self.core.stop_task("console_stop")
 
     def on_new_task(self) -> None:
+        """\"Clear & new task\": wipe the timeline; start the typed goal (stopping the running task,
+        each task gets a fresh model session) or wait for one in new-task mode."""
         text = str(self.input.stringValue() or "").strip()
-        if text:
+        if text and not text.startswith("/"):
             if self.core.new_task(text):
+                self.history.add(text)
+                self.clear_history()
                 self.timeline.user(text, caption="New task")
                 self.input.setStringValue_("")
+                self._new_task_mode = False
                 self._release_input()
             return
+        self.clear_history()
+        self.timeline.system("Timeline cleared — type the new task")
         self._new_task_mode = True
         self._set_placeholder("New task goal… (Enter starts it)")
         self.window.makeFirstResponder_(self.input)
+
+    def clear_history(self) -> None:
+        """Drop the timeline cards (``/clear``); the model's own context is per task."""
+        self.timeline.clear()
+        self._layout_cache.clear()
+        self._wait_since = self._next_check = None
+        self._relayout_timeline(force=True, stick=True)
+
+    def on_history(self, step: int) -> bool:
+        """Up (``-1``) / Down (``+1``) in the input box: walk the sent-message history."""
+        cur = str(self.input.stringValue() or "")
+        val = self.history.prev(cur) if step < 0 else self.history.next(cur)
+        if val is None:
+            return step < 0 and bool(self.history.items)  # swallow Up at the oldest entry
+        self.input.setStringValue_(val)
+        ed = self.input.currentEditor()
+        if ed is not None:
+            ed.setSelectedRange_((len(val), 0))
+        self._last_edit_s = time.monotonic()
+        self._esc_released = False
+        return True
+
+    def relocalize(self) -> None:
+        """Main thread: re-apply translated tooltips / placeholder / menus after a language switch."""
+        for b, tip in list(self.__dict__.get("_tips", {}).values()):
+            b.setToolTip_(tr(tip))
+        if getattr(self, "_placeholder_text", None):
+            self._set_placeholder(self._placeholder_text)
+        self._layout_cache.clear()
+        self._build_menu()
+        try:
+            self.layout()
+        except Exception:
+            pass
+        self.refresh(force=True)
+        for v in (getattr(self, n, None) for n in ("header", "root", "doc", "hint", "box")):
+            if v is not None:
+                v.setNeedsDisplay_(True)
 
     def toggle_mode(self) -> None:
         AppKit = self.AppKit
@@ -1460,14 +1732,14 @@ class ConsoleUI:
                         "Model clicks could land on the console. Relaunch with --allow-console-on-target to override.")
             return
         alert = AppKit.NSAlert.alloc().init()
-        alert.setMessageText_("Switch to Execute?")
-        alert.setInformativeText_(
+        alert.setMessageText_(tr("Switch to Execute?"))
+        alert.setInformativeText_(tr(
             f"The model's clicks and typing will be sent to the display "
             f"{self.target_display.width_pt:.0f}×{self.target_display.height_pt:.0f} pt. "
             "Typing in the console pauses it; Esc Esc stops the task."
-        )
-        alert.addButtonWithTitle_("Execute")
-        alert.addButtonWithTitle_("Cancel")
+        ))
+        alert.addButtonWithTitle_(tr("Execute"))
+        alert.addButtonWithTitle_(tr("Cancel"))
         alert.window().setSharingType_(AppKit.NSWindowSharingNone)
 
         def done(resp: int) -> None:
@@ -1479,8 +1751,8 @@ class ConsoleUI:
 
     def _alert(self, title: str, text: str) -> None:
         a = self.AppKit.NSAlert.alloc().init()
-        a.setMessageText_(title)
-        a.setInformativeText_(text)
+        a.setMessageText_(tr(title))
+        a.setInformativeText_(tr(text))
         a.window().setSharingType_(self.AppKit.NSWindowSharingNone)
         a.beginSheetModalForWindow_completionHandler_(self.window, None)
 
@@ -1520,7 +1792,7 @@ class ConsoleUI:
 
         def _apply() -> None:
             self._wait_since = self._next_check = None
-            self.timeline.system(f"Task {n} started · {'Dry-run' if dry else 'Execute'} · recording")
+            self.timeline.system(f"Task {n} started · {'Dry-run' if dry else 'Execute'}" + (" · recording" if self.core.record else ""))
             self._set_placeholder("Message the agent…")
             self.layout()
 
@@ -1573,7 +1845,7 @@ class ConsoleUI:
 
         def _apply() -> None:
             self._wait_since = self._next_check = None
-            self.timeline.end(f"Task {n} {nice} · {len(history)} ticks · open replay ›")
+            self.timeline.end(f"Task {n} {nice} · {len(history)} ticks" + (" · open replay ›" if self.core.record else ""))
             self._set_placeholder("Describe a task for the agent…")
 
         self._post(_apply)

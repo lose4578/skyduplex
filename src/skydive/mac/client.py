@@ -430,6 +430,9 @@ class MacDesktopAgent:
                 # now (e.g. keys while the console window has focus) through the guard, so the model
                 # gets a rejection ack instead of "dispatched" followed by a silent local block.
                 pre_block: Optional[str] = None
+                note_turn = getattr(self._controller, "note_turn", None)  # optional: the turn's think / say text
+                if callable(note_turn):
+                    note_turn(turn)
                 precheck = getattr(self._controller, "pre_dispatch_block_reason", None)
                 if callable(precheck):
                     pre_block = precheck(action)
@@ -720,6 +723,9 @@ def build_mac_parser() -> argparse.ArgumentParser:
         "status capsule and toasts top-right). auto (default): split when another display exists, "
         "else overlay.",
     )
+    parser.add_argument("--lang", choices=("auto", "zh", "en"), default="auto", help="Console UI language (auto: follow the macOS preferred language).")
+    parser.add_argument("--setup", action="store_true", default=False, help="Console: open the settings window first (saved to ~/.config/skyduplex/console.json), then launch.")
+    parser.add_argument("--dock-icon", action="store_true", default=False, help="Console: also show a Dock icon (the menu-bar icon is always there).")
     return parser
 
 
@@ -742,10 +748,50 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.console:
+        import os
+
         from skydive.mac.console import run_console
+        from skydive.mac.console_config import (
+            ENV_PREFER,
+            config_exists,
+            effective,
+            explicit_dests,
+            load_config,
+            merge_into_args,
+            needs_setup,
+            normalise,
+        )
 
         raw = list(argv) if argv is not None else sys.argv[1:]
-        return run_console(args, backend_explicit=any(a == "--backend" or a.startswith("--backend=") for a in raw))
+        explicit = explicit_dests(parser, raw)
+        prefer = os.environ.pop(ENV_PREFER, "") == "1"  # set by "Restart now" in the settings window
+        saved = load_config() if config_exists() else {}
+        if args.setup or needs_setup(explicit, config_exists()):
+            from skydive.mac.console_settings import run_setup
+
+            chosen = run_setup(effective(args, normalise(saved), explicit), lang=args.lang if "lang" in explicit else saved.get("lang"))
+            if chosen is None:
+                return 0
+            saved, prefer = chosen, True
+        taken = merge_into_args(args, saved, explicit, prefer_config=prefer)
+        backend_explicit = "backend" in explicit or "backend" in taken
+        if not args.setup:
+            # model files missing / unreadable: open the settings window instead of failing
+            from skydive.mac.console_health import model_items
+
+            eff = {"backend": args.backend if backend_explicit else ("gguf" if args.llama_url and not (args.gguf and args.mmproj) else "llamacpp"),
+                   "gguf": args.gguf or "", "mmproj": args.mmproj or "", "llama_url": args.llama_url or "", "model": args.model or ""}
+            bad = [i for i in model_items(eff) if i.ok is False]
+            if bad:
+                print("[console] " + "; ".join(f"{i.label}: {i.detail}" for i in bad) + " -> opening the settings window", flush=True)
+                from skydive.mac.console_settings import run_setup
+
+                chosen = run_setup({**normalise(saved), **{k: v for k, v in eff.items() if v}}, lang=args.lang if "lang" in explicit else saved.get("lang"))
+                if chosen is None:
+                    return 0
+                taken = merge_into_args(args, chosen, explicit, prefer_config=True)
+                backend_explicit = True
+        return run_console(args, backend_explicit=backend_explicit)
 
     if not args.goal:
         parser.error("--goal is required unless --doctor, --replay or --console is specified.")

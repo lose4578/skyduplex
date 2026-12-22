@@ -149,6 +149,10 @@ class ToastStack:
     def clear_sticky(self, ident: str) -> None:
         self.items = [t for t in self.items if t.ident != ident]
 
+    def clear(self) -> None:
+        """Drop the transient toasts (sticky hold notes follow the live state and stay)."""
+        self.items = [t for t in self.items if t.ttl <= 0]
+
     def _prune(self, now: float) -> None:
         self.items = [t for t in self.items if t.ttl <= 0 or now - t.created < t.ttl]
         transient = [t for t in self.items if t.ttl > 0]
@@ -517,7 +521,8 @@ class OverlayConsoleUI(ConsoleUI):
         self.pause_btn = self._icon_button("pause.fill", "Pause the agent (/pause)", "pauseResume:", 14.0)
         self.stop_btn = self._icon_button("stop.fill", "Stop the task (Esc Esc, /stop)", "stopTask:", 14.0)
         self.expand_btn = self._icon_button("chevron.up", "Show the timeline", "toggleExpand:", 13.0)
-        for b in (self.send_btn, self.pause_btn, self.stop_btn, self.expand_btn):
+        self.clear_btn = self._icon_button("square.and.pencil", "Clear the history and start a new task", "newTask:", 14.0)
+        for b in (self.send_btn, self.clear_btn, self.pause_btn, self.stop_btn, self.expand_btn):
             self.bar.addSubview_(b)
 
         # Expanded panel (timeline)
@@ -539,7 +544,7 @@ class OverlayConsoleUI(ConsoleUI):
         self.panel_root.addSubview_(sv)
         self.scroll, self.doc = sv, doc
         self.replay_btn = self._icon_button("play.rectangle", "Open the replay of the current / last task", "openReplay:", 13.0)
-        self.new_btn = self._icon_button("square.and.pencil", "New task: type a goal and press Enter", "newTask:", 13.0)
+        self.new_btn = self._icon_button("square.and.pencil", "Clear the history and start a new task", "newTask:", 13.0)
         self.collapse_btn = self._icon_button("chevron.down", "Hide the timeline", "toggleExpand:", 12.0)
         for b in (self.replay_btn, self.new_btn, self.collapse_btn):
             self.panel_root.addSubview_(b)
@@ -674,7 +679,8 @@ class OverlayConsoleUI(ConsoleUI):
         self.expand_btn.setFrame_(((right - 28.0, (H - 28.0) / 2.0), (28.0, 28.0)))
         self.stop_btn.setFrame_(((right - 60.0, (H - 28.0) / 2.0), (28.0, 28.0)))
         self.pause_btn.setFrame_(((right - 92.0, (H - 28.0) / 2.0), (28.0, 28.0)))
-        self._chip_rect = (right - 92.0 - 10.0 - 78.0, (H - 26.0) / 2.0, 78.0, 26.0)
+        self.clear_btn.setFrame_(((right - 124.0, (H - 28.0) / 2.0), (28.0, 28.0)))
+        self._chip_rect = (right - 124.0 - 10.0 - 78.0, (H - 26.0) / 2.0, 78.0, 26.0)
         in_x = 54.0
         in_r = self._chip_rect[0] - 14.0
         self.send_btn.setFrame_(((in_r - 30.0, (H - 30.0) / 2.0), (30.0, 30.0)))
@@ -860,9 +866,38 @@ class OverlayConsoleUI(ConsoleUI):
         self.window.makeKeyWindow()
         self.window.makeFirstResponder_(self.input)
 
+    def on_approval_changed(self) -> None:
+        a = self._approval
+        if a is not None:
+            icon = "timer" if a["seconds"] > 0 else "hand.raised.fill"
+            self.toasts.set_sticky("confirm", a["label"], "held", icon)
+        else:
+            self.toasts.clear_sticky("confirm")
+        self._placeholder_key = ""
+        self._bar_sig = self._hud_sig = None
+        self.refresh(force=True)
+
+    def clear_history(self) -> None:
+        super().clear_history()
+        self.toasts.clear()
+        self._last_toast_card = None
+        self._hud_sig = None
+        hv = getattr(self, "hud_view", None)
+        if hv is not None:
+            hv.setNeedsDisplay_(True)
+
+    def relocalize(self) -> None:
+        self._placeholder_key = ""
+        self._bar_sig = self._hud_sig = None
+        super().relocalize()
+        for v in (getattr(self, n, None) for n in ("bar", "panel_root", "hud_view")):
+            if v is not None:
+                v.setNeedsDisplay_(True)
+
     def on_send(self) -> None:
         text = str(self.input.stringValue() or "").strip()
         if text.lower() in ("/replay", "/timeline", "/expand"):
+            self.history.add(text)
             self.input.setStringValue_("")
             if text.lower() == "/replay":
                 self.on_open_replay()
@@ -897,6 +932,9 @@ class OverlayConsoleUI(ConsoleUI):
     def _on_bar_click(self, x: float, y: float) -> bool:
         cx, cy, cw, ch = getattr(self, "_chip_rect", (0.0, 0.0, 0.0, 0.0))
         if cx - 4 <= x <= cx + cw + 4 and cy - 6 <= y <= cy + ch + 6:
+            if self._approval is not None:  # the chip reads "Allow ⏎" while an action waits
+                self.answer_approval(True)
+                return True
             self.toggle_mode()
             return True
         if x >= 54.0 and x <= cx - 14.0:  # empty part of the input area: focus the box
@@ -964,7 +1002,10 @@ class OverlayConsoleUI(ConsoleUI):
         c["rrect"]((cx - 10.0, H / 2.0 - 12.0, 1.0, 24.0), 0.5, fill=c["white"](1.0, 0.12))
         dry = self.core.controller.dry_run
         armed = time.monotonic() < self._mode_armed_until
-        if armed:
+        if self._approval is not None:
+            c["rrect"]((cx, cy, cw, ch), ch / 2.0, fill=c["col"]("accent", 0.95))
+            s = c["attr"]("Allow ⏎" if self._approval.get("seconds", 0.0) <= 0 else "Go now ⏎", c["sf"](11.5, "bold"), c["on_accent"](1.0), wrap=False, align=1)
+        elif armed:
             c["rrect"]((cx, cy, cw, ch), ch / 2.0, fill=c["col"]("exec", 0.16), stroke=c["col"]("exec", 0.9), width=1.2)
             s = c["attr"]("Confirm?", c["sf"](11.5, "bold"), c["col"]("exec", 1.0), wrap=False, align=1)
         elif dry:
@@ -1091,6 +1132,10 @@ class OverlayConsoleUI(ConsoleUI):
 
     def _placeholder_for_state(self) -> Tuple[str, str]:
         st = self.core.state
+        if self._approval is not None:
+            if self._approval.get("seconds", 0.0) > 0:
+                return "countdown", "Esc or click cancels · Enter: go now"
+            return "approval", "Enter allows · Esc cancels"
         if self._new_task_mode:
             return "new", "New task goal… (Enter starts it)"
         if st in ("starting", "selftest"):
@@ -1158,11 +1203,13 @@ class OverlayConsoleUI(ConsoleUI):
         for btn, sym, size in ((self.replay_btn, "play.rectangle", 13.0), (self.new_btn, "square.and.pencil", 13.0), (self.collapse_btn, "chevron.down", 12.0)):
             self._set_icon(btn, sym, size)  # follows the ink theme
         self.new_btn.setEnabled_(ready)
+        self._set_icon(self.clear_btn, "square.and.pencil", 14.0)
+        self.clear_btn.setEnabled_(ready)
         self.replay_btn.setEnabled_(bool(core.current_run_dir or core.last_run_dir))
         # repaint only what changed (orb animation runs at 30 Hz on the small bar)
         self._frame_n = getattr(self, "_frame_n", 0) + 1
         animating = ORB.get(self._orb, ORB["idle"])[2] > 0 or self._orb == "loading"
-        bar_sig = (self._orb, self._input_focused(), core.controller.dry_run, now < self._mode_armed_until)
+        bar_sig = (self._orb, self._input_focused(), core.controller.dry_run, now < self._mode_armed_until, self._approval is not None)
         if force or bar_sig != self._bar_sig:
             self._bar_sig = bar_sig
             self.bar.setNeedsDisplay_(True)
@@ -1246,11 +1293,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--expanded", action="store_true", help="Open the timeline panel.")
     p.add_argument("--shareable", action="store_true", help="Make the windows capturable (for screenshots of the demo).")
     p.add_argument("--state", choices=("running", "paused", "idle"), default="running", help="State to end the demo in.")
+    p.add_argument("--speed", type=float, default=1.0, help="Scale the scripted delays (e.g. 0.15 for a quick screenshot).")
+    p.add_argument("--lang", choices=("auto", "zh", "en"), default="auto", help="UI language.")
+    p.add_argument("--confirm", choices=("none", "countdown", "each"), default="none", help="End with a pending sensitive-action confirmation.")
     p.add_argument("--snapshot-cmd", default=None, help="Shell command run after the script (e.g. screencapture); {ids} = window ids.")
     args = p.parse_args(list(argv) if argv is not None else None)
     if not args.demo:
         p.error("pass --demo")
 
+    from skydive.mac.i18n import set_lang
+
+    set_lang(args.lang)
     status = check_macos_permissions(prompt=False)
     display = _select_display(status, args.display)
 
@@ -1296,13 +1349,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return OverlayController.call_on_main(fn, *a)
 
         core.state = "loading"
-        time.sleep(1.2)
+        time.sleep(1.2 * args.speed)
         core.goal = "Make a shopping list in Notes: milk, eggs, coffee"
         core.state = "running"
         core.current_run_dir = Path("/tmp/skyduplex-overlay-demo/run")
         on_main(lambda: (ui.timeline.user(core.goal or "", caption="New task"), ui.timeline.system("Task 1 started · Dry-run · recording")))
         for delay, rec in _demo_script(display):
-            time.sleep(delay)
+            time.sleep(delay * args.speed)
             on_main(ui.feed_demo, rec)
         if args.state == "paused":
             core.gate.set_explicit(True)
@@ -1311,6 +1364,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             core.current_run_dir = None
             core.last_end_reason = "terminate"
             on_main(ui.timeline.end, "Task 1 finished · 9 ticks · open replay ›")
+        if args.confirm != "none":
+            from skydive.protocol.ir import ActionStep
+
+            step = ActionStep(action_type="hotkey", params={"keys": ["cmd", "enter"]})
+            secs = 3.0 if args.confirm == "countdown" else 0.0
+            why = "presses Enter" if secs else "every action"
+            pt = display.norm_to_logical_point(0.62, 0.55)
+            threading.Thread(target=ui.confirm_action, args=(step, why, secs, pt), daemon=True).start()
+            time.sleep(0.4)
         time.sleep(1.0)
         if args.snapshot_cmd:
             import subprocess

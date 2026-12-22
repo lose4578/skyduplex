@@ -64,6 +64,7 @@ from pathlib import Path
 import queue
 import re
 import signal
+import os
 import sys
 import threading
 import time
@@ -306,6 +307,24 @@ class GatedController(MacInputController):
         # raising means "could not get out of the way" and blocks the action.
         self.dodge: Callable[[List[Tuple[float, float]]], Optional[Callable[[], None]]] = lambda pts: None
         self.last_hold: Optional[Tuple[float, str]] = None  # (monotonic, reason)
+        # Sensitive-action confirmation (Execute only; see skydive.mac.console_confirm).
+        self.confirm_mode = "off"
+        self.confirm_seconds = 3.0
+        # UI: (step, why, seconds (0 = wait for approval), logical point or None) -> True = go ahead.
+        # Called on the worker thread; blocks until answered / the countdown ran out.
+        self.confirm_action: Callable[[ActionStep, str, float, Optional[Tuple[float, float]]], bool] = lambda *a: True
+        self._turn_text: Tuple[str, ...] = ()
+        self.approved_step: Optional[ActionStep] = None
+        self.pre_action_delay_s = 0.0  # "slow" action pace: pause before each real action
+
+    def note_turn(self, turn: Any) -> None:
+        """Agent hook (before dispatch): remember the model's think / say text of this turn."""
+        self._turn_text = tuple(str(x) for x in (getattr(turn, "think", None), getattr(turn, "text", None)) if x)
+
+    def confirm_reason(self, step: ActionStep) -> Optional[str]:
+        from skydive.mac.console_confirm import confirm_needed
+
+        return confirm_needed(self.confirm_mode, step, self._turn_text, dry_run=self.dry_run)
 
     def _hold(self, reason: str) -> str:
         self.last_hold = (time.monotonic(), reason)
@@ -341,8 +360,25 @@ class GatedController(MacInputController):
         reason = self.block_reason(step)
         if reason is None:
             pts = step_points(self.display, step) if not self.dry_run else []
+            why = None if step is self.approved_step else self.confirm_reason(step)
+            self.approved_step = None
+            if why is not None:  # before dodging: the user may need the bar to approve
+                secs = 0.0 if self.confirm_mode == "each" else float(self.confirm_seconds)
+                try:
+                    ok = bool(self.confirm_action(step, why, secs, pts[0] if pts else None))
+                except Exception as exc:  # pragma: no cover - never dispatch on a broken prompt
+                    ok = False
+                    if self._log_fn is not None:
+                        self._log_fn(f"[CONSOLE] confirmation failed: {exc!r}")
+                if not ok:
+                    reason = "cancelled by you"
+                elif step.action_type in KEYBOARD_ACTIONS and self.console_active():
+                    try:
+                        self.reclaim_focus()
+                    except Exception:  # pragma: no cover
+                        pass
             restore: Optional[Callable[[], None]] = None
-            if pts:
+            if reason is None and pts:
                 try:
                     restore = self.dodge(pts)
                 except Exception as exc:
@@ -350,6 +386,8 @@ class GatedController(MacInputController):
                         self._log_fn(f"[CONSOLE] could not move the console UI aside: {exc!r}")
                     reason = self._hold("target under the console bar")
             if reason is None:
+                if self.pre_action_delay_s > 0 and not self.dry_run:
+                    time.sleep(self.pre_action_delay_s)
                 try:
                     return super().execute(step)
                 finally:
@@ -544,7 +582,10 @@ class ConsoleCore:
             permission_checker=permission_checker,
             sleep_fn=lambda s: self.gate.sleep(s, abort=lambda: self.safety_monitor.is_stopped),
             log_fn=log_fn,
+            # high-risk hotkeys / text: ask in the console (the client default reads stdin)
+            confirm_callback=self._confirm_risky,
         )
+        self.record = True  # one SessionRecorder (frames + replay.html) per task
         self.state = "starting"  # starting | loading | idle | running | stopping | error | closed
         self.error: Optional[str] = None
         self.goal: Optional[str] = None
@@ -555,6 +596,12 @@ class ConsoleCore:
         self._q: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
         self._worker: Optional[threading.Thread] = None
         self._quitting = False
+
+    def _confirm_risky(self, step: ActionStep) -> bool:
+        ok = bool(self.controller.confirm_action(step, "high-risk keys or text", 0.0, None))
+        if ok:
+            self.controller.approved_step = step  # don't ask again at the dispatch gate
+        return ok
 
     # -- lifecycle -------------------------------------------------------------------
 
@@ -632,14 +679,18 @@ class ConsoleCore:
         self.gate.set_explicit(False)
         self.safety_monitor.rebaseline(dispatching=not self.controller.dry_run)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        run_dir = self.runs_dir / f"{stamp}-{self.task_count:03d}-{_slug(goal)}"
-        while run_dir.exists():
-            run_dir = run_dir.with_name(run_dir.name + "x")
-        recorder = SessionRecorder(run_dir, log_fn=self.log)
+        run_dir: Optional[Path] = self.runs_dir / f"{stamp}-{self.task_count:03d}-{_slug(goal)}"
+        recorder: Optional[SessionRecorder] = None
+        if self.record:
+            while run_dir.exists():  # type: ignore[union-attr]
+                run_dir = run_dir.with_name(run_dir.name + "x")  # type: ignore[union-attr]
+            recorder = SessionRecorder(run_dir, log_fn=self.log)
+        else:
+            run_dir = None
         self.current_run_dir = run_dir
-        self.agent.observers = [*self.observers, recorder]
+        self.agent.observers = [*self.observers, *([recorder] if recorder is not None else [])]
         self.agent.inbox.clear()
-        self._set_state("running", goal=goal, run_dir=str(run_dir), task=self.task_count)
+        self._set_state("running", goal=goal, run_dir=str(run_dir) if run_dir else "", task=self.task_count)
         reason = "error"
         try:
             history = self.agent.run(goal=goal, max_ticks=self.max_ticks, interactive_stdin=False)
@@ -650,13 +701,14 @@ class ConsoleCore:
             else:
                 reason = f"max_ticks ({len(history)})"
         finally:
-            recorder.close()
-            self.last_run_dir = run_dir
+            if recorder is not None:
+                recorder.close()
+                self.last_run_dir = run_dir
             self.current_run_dir = None
             self.last_end_reason = reason
             self.agent.inbox.clear()
             self.gate.set_explicit(False)
-            self._emit("task_end", reason=reason, run_dir=str(run_dir), task=self.task_count)
+            self._emit("task_end", reason=reason, run_dir=str(run_dir) if run_dir else "", task=self.task_count)
             self._set_state("idle")
 
     # -- commands (any thread) --------------------------------------------------------------
@@ -835,6 +887,10 @@ def run_console(
     """
     if sys.platform != "darwin":
         raise SystemExit("--console requires macOS.")
+    from skydive.mac.i18n import set_lang
+
+    lang = set_lang(getattr(args, "lang", "auto"))
+    print(f"[console] UI language: {lang}", flush=True)
     from skydive.mac.capture import MacScreenCapturer
     from skydive.mac.console_ui import ConsoleUI
     from skydive.mac.visualizer import (
@@ -931,10 +987,16 @@ def run_console(
             ui_.on_log(msg)
 
     def on_event(kind: str, payload: Dict[str, Any]) -> None:
-        if kind == "state" and payload.get("state") == "closed":
-            from PyObjCTools import AppHelper  # type: ignore[import-not-found]
+        from PyObjCTools import AppHelper  # type: ignore[import-not-found]
 
+        if kind == "state" and payload.get("state") == "closed":
             AppHelper.callAfter(_stop_app, AppKit)
+        elif kind == "state" and payload.get("state") == "idle" and not holder.get("ready"):
+            holder["ready"] = True
+            if getattr(args, "start_mode", "dry") == "execute" and core.execute_allowed:
+                core.set_dry_run(False)
+        elif kind == "task_end" and holder.get("extras") is not None:
+            AppHelper.callAfter(holder["extras"].on_task_end, str(payload.get("reason") or ""), str(payload.get("run_dir") or ""), int(payload.get("task") or 0))
 
     overlay = OverlayController(target, show_hud=False, log_fn=log)
 
@@ -993,8 +1055,46 @@ def run_console(
     else:
         ui = ConsoleUI(core, console_display=console_display, target_display=target, overlay=overlay)
     holder["ui"] = ui
+    core.record = bool(getattr(args, "record", True))
     overlay.create_windows()
     ui.build()
+    core.controller.confirm_action = ui.confirm_action
+    try:  # environment check: say what is missing (and where to grant it) instead of failing later
+        from skydive.mac.console_health import permission_items
+
+        for it in permission_items():
+            if it.ok is False:
+                ui.timeline.note(f"{it.label} · Not granted — {it.detail}", "warn")
+                log(f"[console] {it.label}: not granted. {it.detail}")
+    except Exception:
+        pass
+    from skydive.mac.console_menubar import ConsoleExtras
+
+    def _restart() -> None:
+        holder["restart"] = True
+        core.quit()
+
+    extras = ConsoleExtras(
+        core, ui, overlay_mode=overlay_mode, base_execute_allowed=execute_allowed, displays=list(status.displays), log_fn=log,
+        request_restart=_restart,
+        prefs={
+            "lang": getattr(args, "lang", "auto") or "auto",
+            "allow_execute": getattr(args, "allow_execute", True),
+            "confirm_mode": getattr(args, "confirm_mode", None) or "countdown",
+            "confirm_seconds": getattr(args, "confirm_seconds", None) or 3,
+            "hotkey_focus": getattr(args, "hotkey_focus", "alt+space"),
+            "hotkey_pause": getattr(args, "hotkey_pause", "ctrl+alt+p"),
+            "notify": getattr(args, "notify", True),
+            "action_speed": getattr(args, "action_speed", "normal") or "normal",
+            "notify_sound": getattr(args, "notify_sound", True),
+            "dock_icon": bool(getattr(args, "dock_icon", False)),
+            "max_ticks": args.max_ticks,
+            "record": core.record,
+            "runs_dir": args.runs_dir,
+        },
+    )
+    extras.install()
+    holder["extras"] = extras
     core.controller.console_rect = ui.console_rect
     core.controller.console_active = ui.console_active
     core.controller.reclaim_focus = ui.reclaim_focus
@@ -1003,6 +1103,7 @@ def run_console(
     core.observers = [overlay, ui]
     ids = set(overlay.window_ids())
     ids.update(int(w) for w in ui.window_ids())
+    ids.update(extras.window_ids())
     for cap in (capturer, console_capturer):
         if cap is not None:
             cap.excluded_window_ids = set(ids)
@@ -1049,11 +1150,19 @@ def run_console(
             core.join(timeout=3.0)
         else:
             core.join(timeout=30.0)
+        extras.close()
         ui.close()
         overlay.close()
         for cap in (capturer, console_capturer):
             if cap is not None:
                 cap.close()
+    if holder.get("restart") and forced["n"] < 2:
+        from skydive.mac.console_config import ENV_PREFER
+
+        log("[console] restarting with the saved settings…")
+        os.environ[ENV_PREFER] = "1"
+        argv = list(getattr(sys, "orig_argv", []) or [sys.executable, *sys.argv])
+        os.execv(sys.executable, [sys.executable, *argv[1:]])
     if core.state == "error":
         return 3
     return 130 if forced["n"] >= 2 else 0

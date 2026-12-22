@@ -1,0 +1,439 @@
+"""Console UI localisation (English source strings, Simplified Chinese table).
+
+The console code keeps writing English; translation happens where text is *rendered*
+(:func:`skydive.mac.console_ui._classes` ``attr()``, placeholders, tooltips, alerts, menus, the
+overlay markers). :func:`tr` tries, in order:
+
+1. an exact entry of :data:`ZH`;
+2. a regex rule of :data:`ZH_RULES` (sentences with numbers / names inside);
+3. splitting on `` · `` / `` — `` and translating each segment (kept only if a segment matched);
+4. the text unchanged -- model output (``say`` / ``think`` / ``click(980,410)``) and anything
+   unknown passes through untouched.
+
+``--lang auto`` (default) follows the macOS preferred language (``zh*`` -> Chinese).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from typing import Callable, Dict, List, Optional, Pattern, Tuple, Union
+
+LANGS = ("auto", "zh", "en")
+
+_lang = "en"
+_cache: Dict[str, str] = {}
+_listeners: List[Callable[[str], None]] = []
+
+
+def system_lang() -> str:
+    """``zh`` when the first macOS preferred language (or ``LANG``) is Chinese, else ``en``."""
+    first = ""
+    try:
+        from Foundation import NSLocale  # type: ignore[import-not-found]
+
+        langs = NSLocale.preferredLanguages()
+        if langs is not None and len(langs):
+            first = str(langs[0])
+    except Exception:
+        try:
+            out = subprocess.run(["defaults", "read", "-g", "AppleLanguages"], capture_output=True, text=True, timeout=2)
+            m = re.search(r'"?([A-Za-z]{2}[-_A-Za-z]*)"?', out.stdout or "")
+            first = m.group(1) if m else ""
+        except Exception:
+            first = ""
+    if not first:
+        first = os.environ.get("LC_ALL") or os.environ.get("LANG") or ""
+    return "zh" if first.lower().startswith("zh") else "en"
+
+
+def resolve_lang(value: Optional[str]) -> str:
+    v = (value or "auto").strip().lower()
+    if v.startswith("zh"):
+        return "zh"
+    if v.startswith("en"):
+        return "en"
+    return system_lang()
+
+
+def set_lang(value: Optional[str]) -> str:
+    """Set the UI language (``auto`` / ``zh`` / ``en``); returns the resolved ``zh`` / ``en``."""
+    global _lang
+    lang = resolve_lang(value)
+    if lang != _lang:
+        _lang = lang
+        _cache.clear()
+        for fn in list(_listeners):
+            try:
+                fn(lang)
+            except Exception:
+                pass
+    return _lang
+
+
+def get_lang() -> str:
+    return _lang
+
+
+def on_change(fn: Callable[[str], None]) -> None:
+    _listeners.append(fn)
+
+
+# ---------------------------------------------------------------------------
+# Tables
+# ---------------------------------------------------------------------------
+
+ZH: Dict[str, str] = {
+    # orb / status
+    "Thinking": "思考中",
+    "Acting": "执行中",
+    "Watching": "观察中",
+    "Paused": "已暂停",
+    "Held": "暂缓",
+    "You have the mouse": "你在用鼠标",
+    "Stopping": "正在停止",
+    "Stopping…": "正在停止…",
+    "Error": "出错",
+    "Loading": "加载中",
+    "Ready": "就绪",
+    "Running": "运行中",
+    "Idle": "空闲",
+    "Done": "完成",
+    "Stopped": "已停止",
+    "Starting…": "启动中…",
+    "Closing…": "正在关闭…",
+    "Checking capture…": "正在检查截屏…",
+    "Loading model…": "正在加载模型…",
+    "Loading the model…": "正在加载模型…",
+    "Checking that the model can't see this bar…": "正在确认模型看不到这个输入条…",
+    # pill segments
+    "mouse": "鼠标",
+    "draft": "有草稿",
+    "composing": "正在输入",
+    "console focus": "控制台占着焦点",
+    "typing in the console": "在控制台打字",
+    "draft in the console": "控制台有草稿",
+    "mouse in use": "鼠标在用",
+    "console has keyboard focus": "控制台占着键盘焦点",
+    "Paused from the console": "已从控制台暂停",
+    # hold reasons
+    "you were typing": "你在打字",
+    "input box focused": "输入框有焦点",
+    "draft in the box": "输入框有草稿",
+    "paused": "已暂停",
+    "new message": "有新消息",
+    "console had focus": "控制台占着焦点",
+    "under the console": "在控制台下面",
+    "under the input bar": "在输入条下面",
+    "target under the console window": "目标在控制台窗口下面",
+    "target under the console bar": "目标在输入条下面",
+    # outcome badges / marker tags
+    "Executed": "已执行",
+    "Dry-run": "演练",
+    "Execute": "执行",
+    "● Execute": "● 执行",
+    "Declined": "已拒绝",
+    "Failed": "失败",
+    "Skipped": "已跳过",
+    "screen changed": "屏幕已变化",
+    "Blocked": "已拦截",
+    "executed": "已执行",
+    "dry-run": "演练",
+    "blocked": "已拦截",
+    "declined": "已拒绝",
+    "dispatch error": "发送出错",
+    "terminate": "结束",
+    "Confirm?": "确认？",
+    "DRY": "演练",
+    "EXEC": "执行",
+    "REC": "录制",
+    "TASK": "任务",
+    # timeline / toasts
+    "Context compacted": "上下文已压缩",
+    "open replay ›": "打开回放 ›",
+    "New task": "新任务",
+    "Sent": "已发送",
+    "waiting for the next tick": "等待下一步",
+    "Delivered to the model": "已送达模型",
+    "recording": "录制中",
+    "No task yet": "还没有任务",
+    "No task yet — type one below": "还没有任务——在下方输入一个",
+    "Waited briefly": "稍等了一下",
+    "Type a goal and press Enter to start": "输入目标后回车开始",
+    "Dry-run by default": "默认演练模式",
+    "While a task runs, typing pauses the agent": "任务运行时，打字会暂停模型",
+    "Enter sends": "回车发送",
+    "Esc resumes": "Esc 继续",
+    "Esc Esc stops": "连按两次 Esc 停止",
+    "Enter starts a new task": "回车开始新任务",
+    "Enter sends to the model": "回车发给模型",
+    "Enter starts the task": "回车开始任务",
+    "Gave keyboard focus back to the page so the agent can type.": "已把键盘焦点还给页面，模型可以继续打字。",
+    "Execute is disabled for this console.": "此控制台禁止执行模式。",
+    "Click Execute again to send real clicks and typing to this screen. Esc Esc stops.":
+        "再点一次「执行」会向这块屏幕发送真实的点击和输入。连按两次 Esc 停止。",
+    "Not ready yet (model still loading, or the console is in an error state).": "还没准备好（模型还在加载，或控制台出错了）。",
+    "The console moved onto the agent's display: switched to Dry-run.": "控制台被移到了模型操作的屏幕上：已切回演练模式。",
+    "The console overlaps the agent's display; actions aimed under it are blocked.": "控制台和模型操作的屏幕重叠：目标在它下面的动作会被拦截。",
+    "Mode → Dry-run (nothing is sent to the OS)": "模式 → 演练（不会向系统发送任何操作）",
+    "Mode → Execute (real clicks and typing)": "模式 → 执行（真实点击和输入）",
+    "Typing held: the console still had keyboard focus. Click the app the agent works in, or press Esc.":
+        "打字已暂缓：控制台还占着键盘焦点。点一下模型正在用的应用，或按 Esc。",
+    "Typing held: the console has keyboard focus. Click the app the agent works in, or press Esc.":
+        "打字已暂缓：控制台占着键盘焦点。点一下模型正在用的应用，或按 Esc。",
+    "Paused by you. Click ▶ (Resume) or type /go to continue.": "已被你暂停。点 ▶（继续）或输入 /go 继续。",
+    "Held: you moved the mouse on the agent's screen. Resumes as soon as the mouse is still.":
+        "已暂缓：你在模型操作的屏幕上动了鼠标。鼠标停下后自动继续。",
+    "Paused: unsent text in the box. Enter sends it": "已暂停：输入框里有未发送的文字。回车发送",
+    "Esc resumes now": "Esc 立即继续",
+    "Paused while the input box is focused. Type a hint and press Enter": "输入框有焦点，已暂停。输入提示后回车",
+    "Paused while you type. Enter sends it to the model": "你在打字，已暂停。回车发给模型",
+    "Esc resumes without sending.": "Esc 不发送直接继续。",
+    "Timeline cleared": "已清空历史",
+    "Timeline cleared — type the new task": "已清空历史——输入新任务",
+    # placeholders
+    "Describe a task for the agent…": "描述一个任务…",
+    "Message the agent…": "给模型发消息…",
+    "Message the agent": "给模型发消息",
+    "typing pauses it": "打字时会暂停它",
+    "Ask SkyDuplex to do something on this screen…": "让 SkyDuplex 在这块屏幕上做点什么…",
+    "New task goal… (Enter starts it)": "新任务目标…（回车开始）",
+    # tooltips
+    "Send (Enter)": "发送（回车）",
+    "Pause the agent (/pause)": "暂停（/pause）",
+    "Resume (Esc, /go)": "继续（Esc，/go）",
+    "Stop the task (Esc Esc, /stop)": "停止任务（连按两次 Esc，/stop）",
+    "Show the timeline": "展开明细",
+    "Hide the timeline": "收起明细",
+    "Open the replay of the current / last task": "打开当前／上一个任务的回放",
+    "New task: type a goal and press Enter": "新任务：输入目标后回车",
+    "Clear the history and start a new task": "清空历史并开始新任务",
+    # alerts
+    "Execute is disabled": "执行模式已禁用",
+    "The console has to share the agent's display (only one display). Model clicks could land on the console. Relaunch with --allow-console-on-target to override.":
+        "控制台只能和模型共用同一块屏幕，模型的点击可能落在控制台上。如需强制开启，请加 --allow-console-on-target 重新启动。",
+    "Switch to Execute?": "切换到执行模式？",
+    "Cancel": "取消",
+    "Replay opened": "已打开回放",
+    # task end reasons
+    "finished": "已完成",
+    "stopped by you": "被你停止",
+    "stopped (Esc Esc)": "已停止（连按两次 Esc）",
+    "replaced by a new task": "被新任务替换",
+    "console closed": "控制台已关闭",
+    # menus
+    "Quit SkyDuplex Console": "退出 SkyDuplex 控制台",
+    "Edit": "编辑",
+    "Undo": "撤销",
+    "Cut": "剪切",
+    "Copy": "拷贝",
+    "Paste": "粘贴",
+    "Select All": "全选",
+    "Pause": "暂停",
+    "Resume": "继续",
+    "Stop task": "停止任务",
+    "Clear & new task": "清空并新建任务",
+    "Show timeline": "展开明细",
+    "Hide timeline": "收起明细",
+    "Open replay": "打开回放",
+    "Settings…": "设置…",
+    "Language": "语言",
+    "Auto (system)": "自动（跟随系统）",
+    "Quit": "退出",
+    "Show console": "显示控制台",
+    # settings window
+    "SkyDuplex Console Settings": "SkyDuplex 控制台设置",
+    "Settings": "设置",
+    "Layout": "界面",
+    "Auto": "自动",
+    "Two windows (split)": "双窗口",
+    "Single screen (overlay)": "单屏悬浮",
+    "Backend": "推理后端",
+    "llama.cpp in-process (native, matches training; recommended)": "llama.cpp 进程内原生（与训练一致，推荐）",
+    "llama-server — compat mode (input differs from training; not recommended)": "llama-server 兼容模式（与训练输入不一致，不推荐）",
+    "PyTorch (local)": "PyTorch（本地）",
+    "GGUF model": "GGUF 模型",
+    "mmproj": "mmproj 视觉投影",
+    "llama-server URL": "llama-server 地址",
+    "PyTorch model dir": "PyTorch 模型目录",
+    "Choose…": "选择…",
+    "Start in": "启动模式",
+    "Allow Execute": "允许执行模式",
+    "Max ticks (0 = no limit)": "最大步数（0 = 不限）",
+    "Record each task": "录制每个任务",
+    "Runs dir": "录制目录",
+    "Console display": "控制台所在显示器",
+    "Dock icon": "Dock 图标",
+    "Show a Dock icon while running": "运行时在 Dock 显示图标",
+    "Launch": "启动",
+    "Save": "保存",
+    "Restart now": "立即重启",
+    "Saved.": "已保存。",
+    "Saved. Some changes apply after a restart.": "已保存。部分改动重启后生效。",
+    "Command-line flags override these settings.": "命令行参数优先于这里的设置。",
+    "Not set": "未设置",
+    "Display": "显示器",
+    "File not found": "文件不存在",
+    # sensitive-action confirmation
+    "presses Enter": "会按回车",
+    "high-risk keys or text": "高风险按键或文字",
+    "every action": "每步确认",
+    "Esc or click cancels": "Esc 或点击取消",
+    "Enter allows": "回车允许",
+    "Enter: go now": "回车立即执行",
+    "Esc cancels": "Esc 取消",
+    "cancelled by you": "被你取消",
+    "Allow ⏎": "允许 ⏎",
+    "Go now ⏎": "立即执行 ⏎",
+    "Allow": "允许",
+    "Sensitive actions": "敏感动作确认",
+    "Off": "关闭",
+    "Countdown": "倒计时",
+    "Confirm every action": "每步确认",
+    "Countdown seconds": "倒计时秒数",
+    "Focus input hotkey": "唤出输入条快捷键",
+    "Action pace": "动作速度",
+    "Normal": "正常",
+    "Slow (pause before each action)": "慢速（每个动作前稍停，便于看清）",
+    "Pause / resume hotkey": "暂停／继续快捷键",
+    "Notify when a task ends": "任务结束时通知",
+    "Play a sound when a task ends": "任务结束时播放提示音",
+    "e.g. alt+space, ctrl+alt+k; empty = off": "例如 alt+space、ctrl+alt+k；留空表示关闭",
+    "empty = off": "留空表示关闭",
+    "Execute only. Countdown: Enter / send / delete-like actions wait a few seconds (Esc or a click cancels; keyword heuristic).":
+        "仅执行模式生效。倒计时：回车、发送、删除这类动作先等几秒（Esc 或点击可取消；基于关键词的启发式判断）。",
+    "Environment check": "环境体检",
+    "Re-check": "重新检查",
+    "Granted": "已授权",
+    "Not granted": "未授权",
+    "Unknown": "未知",
+    "OK": "正常",
+    "Open System Settings": "打开系统设置",
+    "Fix the red items before launching.": "启动前请先处理红色项目。",
+    "Screen Recording": "屏幕录制",
+    "Accessibility": "辅助功能",
+    "Input Monitoring": "输入监控",
+    "Not readable": "无法读取",
+    "Not found": "未找到",
+    "main": "主屏",
+    "Grant it in System Settings, then restart the app that launched SkyDuplex": "请在系统设置中授权，然后重启启动 SkyDuplex 的应用",
+    "Recent tasks": "最近任务",
+    "Open runs folder": "打开录制目录",
+    "No recordings yet": "还没有录制",
+    "Copy timeline as Markdown": "复制时间线（Markdown）",
+    "Export timeline…": "导出时间线…",
+    "Timeline copied as Markdown": "时间线已复制为 Markdown",
+    "Allow the pending action": "允许待确认的动作",
+    "Pause / Resume": "暂停／继续",
+    "Some checks failed": "部分检查未通过",
+    "Task finished": "任务完成",
+    "Task stopped": "任务已停止",
+    "Task error": "任务出错",
+    "Replay: menu bar → Recent tasks": "回放：菜单栏 → 最近任务",
+}
+
+Rule = Tuple[Pattern[str], Union[str, Callable[["re.Match[str]"], str]]]
+
+ZH_RULES: List[Rule] = [
+    (re.compile(r"^Waiting for the screen to change… (\S+) s$"), r"等待屏幕变化… \1 秒"),
+    (re.compile(r"^(\d+) checks$"), r"已检查 \1 次"),
+    (re.compile(r"^Waited (\S+) s$"), r"等了 \1 秒"),
+    (re.compile(r"^Task (\d+) started$"), r"任务 \1 已开始"),
+    (re.compile(r"^(\d+) ticks$"), r"\1 步"),
+    (re.compile(r"^auto-resumes in (\d+) s\.$"), r"\1 秒后自动继续。"),
+    (re.compile(r"^resumes in (\d+) s if you don't type\.$"), r"不打字的话 \1 秒后继续。"),
+    (re.compile(r"^Context compacted → (\d+) tokens$"), r"上下文已压缩 → \1 tokens"),
+    (re.compile(r"^Gave keyboard focus back to (.+) so the agent can type\.$"),
+     lambda m: f"已把键盘焦点还给{_tr_name(m.group(1))}，模型可以继续打字。"),
+    (re.compile(r"^Not available: (.*)$", re.S), r"不可用：\1"),
+    (re.compile(r"^Could not build the replay: (.*)$", re.S), r"无法生成回放：\1"),
+    (re.compile(r"^The model's clicks and typing will be sent to the display (.+) pt\. Typing in the console pauses it; Esc Esc stops the task\.$"),
+     r"模型的点击和输入将发送到 \1 pt 的屏幕。在控制台打字会暂停它；连按两次 Esc 停止任务。"),
+    (re.compile(r"^Held · (.+)$"), lambda m: "暂缓 · " + tr(m.group(1))),
+    (re.compile(r"^Blocked · (.+)$"), lambda m: "已拦截 · " + tr(m.group(1))),
+    (re.compile(r"^Task (\d+) (finished|stopped by you|stopped \(Esc Esc\)|replaced by a new task|console closed|stopped: .+|max_ticks \(\d+\)|error)$"),
+     lambda m: f"任务 {m.group(1)} " + _tr_reason(m.group(2))),
+    (re.compile(r"^Display (\d+)$"), r"显示器 \1"),
+    (re.compile(r"^intent “(.+)”$"), r"意图「\1」"),
+    (re.compile(r"^Waiting (\d+) s$"), r"已等待 \1 秒"),
+    (re.compile(r"^next check in (\d+) s$"), r"\1 秒后再看"),
+    (re.compile(r"^Grant it to “(.+)” \(the app that launched SkyDuplex\), then restart it$"), r"请授权给「\1」（启动 SkyDuplex 的应用），然后重启它"),
+]
+
+
+def _tr_name(name: str) -> str:
+    return "模型正在用的应用" if name == "the agent's app" else name
+
+
+def _tr_reason(reason: str) -> str:
+    if reason in ZH:
+        return ZH[reason]
+    m = re.match(r"^max_ticks \((\d+)\)$", reason)
+    if m:
+        return f"已达步数上限（{m.group(1)}）"
+    if reason == "error":
+        return "出错"
+    return reason
+
+
+_SEP = re.compile(r"( · | — )")
+
+
+def _tr_zh(text: str) -> str:
+    hit = ZH.get(text)
+    if hit is not None:
+        return hit
+    stripped = text.strip()
+    if stripped != text and stripped in ZH:
+        return text.replace(stripped, ZH[stripped])
+    for pat, rep in ZH_RULES:
+        m = pat.match(text)
+        if m:
+            return rep(m) if callable(rep) else m.expand(rep)
+    parts = _SEP.split(text)
+    if len(parts) > 1:
+        out, changed = [], False
+        for i, seg in enumerate(parts):
+            if i % 2 == 1:
+                out.append(seg)
+                continue
+            t = _tr_zh(seg) if seg else seg
+            changed = changed or (t != seg)
+            out.append(t)
+        if changed:
+            return "".join(out)
+    # "<sentence>. <sentence>" banners formatted at runtime ("…Enter sends it · Esc resumes · auto-resumes in 7 s.")
+    return text
+
+
+def tr(text: Optional[str]) -> str:
+    """Translate a UI string for the current language (identity in English / for unknown text)."""
+    if text is None:
+        return ""
+    if _lang != "zh" or not isinstance(text, str) or not text:
+        return text if isinstance(text, str) else str(text)
+    hit = _cache.get(text)
+    if hit is not None:
+        return hit
+    out = _tr_zh(text)
+    if len(_cache) > 4000:
+        _cache.clear()
+    _cache[text] = out
+    return out
+
+
+def translated(text: str, lang: str = "zh") -> bool:
+    """True when ``text`` has a translation in ``lang`` (used by tests)."""
+    global _lang
+    prev = _lang
+    _lang = lang
+    try:
+        _cache.clear()
+        return tr(text) != text
+    finally:
+        _lang = prev
+        _cache.clear()
+
+
+__all__ = ["LANGS", "ZH", "ZH_RULES", "get_lang", "on_change", "resolve_lang", "set_lang", "system_lang", "tr", "translated"]

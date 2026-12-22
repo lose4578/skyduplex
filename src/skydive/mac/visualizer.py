@@ -549,7 +549,9 @@ def _appkit_classes() -> Dict[str, Any]:
             AppKit.NSForegroundColorAttributeName: AppKit.NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.95 * alpha),
             AppKit.NSParagraphStyleAttributeName: para,
         })
-        t = AppKit.NSAttributedString.alloc().initWithString_attributes_(tag, {
+        from skydive.mac.i18n import tr
+
+        t = AppKit.NSAttributedString.alloc().initWithString_attributes_(tr(tag), {
             AppKit.NSFontAttributeName: ui_font(11.5, AppKit.NSFontWeightSemibold),
             AppKit.NSForegroundColorAttributeName: rgba(key, alpha),
         })
@@ -577,7 +579,9 @@ def _appkit_classes() -> Dict[str, Any]:
 
     def banner(text: str, key: str, bounds_w: float) -> None:
         """Top-centre status capsule (paused / held / stopping)."""
-        s = AppKit.NSAttributedString.alloc().initWithString_attributes_(text, {
+        from skydive.mac.i18n import tr
+
+        s = AppKit.NSAttributedString.alloc().initWithString_attributes_(tr(text), {
             AppKit.NSFontAttributeName: ui_font(13.5, AppKit.NSFontWeightSemibold),
             AppKit.NSForegroundColorAttributeName: AppKit.NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.95),
         })
@@ -676,6 +680,21 @@ class OverlayController:
         self._status_probe: Optional[Callable[[], Optional[str]]] = None
         self._calib_hud = False
         self._had_markers = False
+        # sensitive-action countdown / approval ring: (logical point, t0, t_end (0 = until answered), label)
+        self.countdown: Optional[Tuple[Tuple[float, float], float, float, str]] = None
+
+    def set_countdown(self, point: Optional[Tuple[float, float]], seconds: float, label: str) -> None:
+        """Main thread: ring at ``point`` (logical pt; None = screen centre) that empties over
+        ``seconds`` (``0`` = static ring, waiting for approval), with ``label`` next to it."""
+        if point is None:
+            point = (self.display.origin_x_pt + self.display.width_pt / 2.0, self.display.origin_y_pt + self.display.height_pt * 0.42)
+        now = time.monotonic()
+        self.countdown = (point, now, now + seconds if seconds > 0 else 0.0, label)
+        self._redraw()
+
+    def clear_countdown(self) -> None:
+        self.countdown = None
+        self._redraw()
 
     # -- main-thread helpers ---------------------------------------------------
 
@@ -804,7 +823,11 @@ class OverlayController:
             if st and st != self.state.status:
                 self.state.status = st
                 self._hud_dirty = True
-        if self.state.is_animating() or self._had_markers:
+        if self.countdown is not None:
+            if self.overlay_view is not None:
+                self.overlay_view.setNeedsDisplay_(True)
+            self._had_markers = True
+        elif self.state.is_animating() or self._had_markers:
             if self.overlay_view is not None:
                 self.overlay_view.setNeedsDisplay_(True)
             self._had_markers = self.state.is_animating()
@@ -912,6 +935,44 @@ class OverlayController:
 
         if self.state.banner:
             k["banner"](self.state.banner, self.state.banner_key, bounds.size.width)
+        if self.countdown is not None:
+            self._draw_countdown(bounds)
+
+    def _draw_countdown(self, bounds: Any) -> None:
+        import math
+
+        k = self._kit
+        AppKit = self._AppKit
+        point, t0, t_end, label = self.countdown  # type: ignore[misc]
+        now = time.monotonic()
+        p = self._to_view(point)
+        r = 30.0
+        k["rgba"]("blocked", 0.20).setFill()
+        AppKit.NSBezierPath.bezierPathWithOvalInRect_(((p[0] - r, p[1] - r), (2 * r, 2 * r))).fill()
+        AppKit.NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.25).setStroke()
+        k["ring"](p, r, 4.0)
+        if t_end > 0:
+            frac = max(0.0, min(1.0, (t_end - now) / max(0.01, t_end - t0)))
+            secs = f"{max(0.0, t_end - now):.0f}" if t_end - now > 0.05 else "0"
+        else:
+            frac = 0.5 + 0.5 * math.sin(now * 3.0)
+            secs = "⏎"
+        arc = AppKit.NSBezierPath.bezierPath()
+        # flipped view: clockwise from 12 o'clock
+        arc.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise_(p, r, -90.0, -90.0 + 360.0 * frac, False)
+        arc.setLineWidth_(4.0)
+        arc.setLineCapStyle_(AppKit.NSLineCapStyleRound)
+        k["rgba"]("blocked", 0.95).setStroke()
+        arc.stroke()
+        s = AppKit.NSAttributedString.alloc().initWithString_attributes_(secs, {
+            AppKit.NSFontAttributeName: AppKit.NSFont.monospacedDigitSystemFontOfSize_weight_(20.0, AppKit.NSFontWeightBold),
+            AppKit.NSForegroundColorAttributeName: AppKit.NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.98),
+        })
+        sz = s.size()
+        s.drawAtPoint_((p[0] - sz.width / 2.0, p[1] - sz.height / 2.0))
+        left = p[0] > bounds.size.width - 460.0
+        at = (p[0] - r - 10.0, p[1]) if left else (p[0] + r + 10.0, p[1])
+        k["label_pill"](_one_line(label, 70), "", at, "blocked", 1.0, bounds.size.width, left)
 
     def _draw_hud(self, view: Any) -> None:
         k = self._kit
