@@ -139,6 +139,8 @@ def notify(title: str, body: str, *, sound: bool = True, banner: bool = True) ->
 def end_title(reason: str) -> str:
     if reason == "terminate":
         return "Task finished"
+    if reason == "refuse":
+        return "Task refused"
     if reason.startswith("stopped"):
         return "Task stopped"
     if reason == "error":

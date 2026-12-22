@@ -481,8 +481,26 @@ class TaskScopedBackend(MacAgentBackend):
     def verify_action(self, action: ActionStep, action_seq: int, pre_image: Optional[Image.Image], fresh_image: Image.Image, timestamp_s: float, *, user_input_pending: bool = False) -> BackendGuardResult:
         return self.wrapped_backend.verify_action(action, action_seq, pre_image, fresh_image, timestamp_s, user_input_pending=user_input_pending)
 
+    def step_zoom(
+        self,
+        bbox: Tuple[float, float, float, float],
+        crop_image: Image.Image,
+        timestamp_s: float,
+        *,
+        ack_id: Optional[int] = None,
+        on_token: Optional[Callable[[str, str], None]] = None,
+    ) -> BackendTurn:
+        return self.wrapped_backend.step_zoom(bbox, crop_image, timestamp_s, ack_id=ack_id, on_token=on_token)
+
     def send_user_input(self, text: str, timestamp_s: float) -> None:
         self.wrapped_backend.send_user_input(text, timestamp_s)
+
+    def __getattr__(self, name: str) -> Any:
+        # Anything not part of MacAgentBackend's explicit surface (backend-specific helpers added
+        # later) goes to the wrapped backend instead of silently hitting a base-class stub.
+        if name == "wrapped_backend":
+            raise AttributeError(name)
+        return getattr(self.wrapped_backend, name)
 
     def report_action_result(self, action_seq: int, timestamp_s: float, dispatched: bool, error: Optional[str] = None) -> None:
         self.wrapped_backend.report_action_result(action_seq, timestamp_s, dispatched=dispatched, error=error)
@@ -695,7 +713,7 @@ class ConsoleCore:
         try:
             history = self.agent.run(goal=goal, max_ticks=self.max_ticks, interactive_stdin=False)
             if self.agent._terminated:
-                reason = "terminate"
+                reason = "refuse" if getattr(self.agent, "_refused", None) is not None else "terminate"
             elif self.safety_monitor.is_stopped:
                 reason = f"stopped: {self.safety_monitor.stop_reason}"
             else:
