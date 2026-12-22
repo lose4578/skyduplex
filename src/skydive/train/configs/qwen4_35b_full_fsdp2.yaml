@@ -32,14 +32,14 @@ bucket_loss_scales:
   b1_composite_ops_v1: 10.0
   tier_b_deep_think_b1: 6.5
   ablation_c_s4_c2: 6.5
-  bucket2_onestreamer: 10.0
+  bucket2_onestreamer: 25.0
   bucket4_showui: 3.5
   tier_b_deep_think_desktop: 2.5
   zoom_foveation_pack_v1: 8.0
   full_duplex_chat_pack_v1: 1.0
   real_os_streaming_grounding: 6.0
   real_os_streaming_agentnet: 8.5
-  b1_gui_narration_pack_v1: 10.0
+  b1_gui_narration_pack_v1: 12.0
   # Group 2: Static Real-OS & Grounding/Docs (<tool_call> JSON, ALL 1.0x repeat)
   bucket3_agentnet: 0.85
   tier_b_os_atlas: 0.55
@@ -53,16 +53,16 @@ scenario_loss_scales:
   recovery_: 10.0
   s3_fork_neg: 8.5
   s3_fork_pos: 10.0
-  a1_: 4.0
-  a2_: 4.0
-  a3_: 4.0
+  a1_: 3.0
+  a2_: 3.0
+  a3_: 3.0
   b1_completion_narration: 1.5
-  b2_: 4.0
-  c_: 4.0
+  b2_: 3.0
+  c_: 3.0
 b2r_wait_weight_scale: 0.12
 b2r_say_open_weight_scale: 1.5
 gui_wait_weight_scale: 0.25
-gui_say_open_weight_scale: 1.5
+gui_say_open_weight_scale: 2.0
 normalize_loss_weights_global_mean: true
 
 max_seq_len: 16384
