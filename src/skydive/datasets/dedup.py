@@ -318,6 +318,11 @@ class VideoDedupIndex:
                     if tag == excl or (len(excl) >= 6 and excl in tag):
                         return True, f"streamingbench_conservative_subset:{excl}"
 
+        # Conservative exclusion for OVO-Bench overlapping sources (when caller opts in
+        # and exact clip IDs might be missing/renamed).
+        if src_low and src_low in OVOBENCH_OVERLAPPING_SOURCES and not self.ovo_exact_ids:
+            return True, f"ovobench_conservative_source:{src_low}"
+
         return False, ""
 
     def to_summary(self) -> dict[str, Any]:
@@ -467,6 +472,7 @@ def build_video_dedup_index(
     ovo_json_path: str | Path | None = None,
     streamingbench_dir: str | Path | None = None,
     streamingbench_id_map: str | Path | None = None,
+    require_files: bool = False,
 ) -> VideoDedupIndex:
     """Build combined OVO-Bench + StreamingBench index from ``dedup_root``."""
     root = Path(dedup_root)
@@ -485,6 +491,8 @@ def build_video_dedup_index(
                 break
     if ovo_json_path is not None and Path(ovo_json_path).exists():
         load_ovo_bench_index(ovo_json_path, idx)
+    elif require_files:
+        raise FileNotFoundError(f"OVO-Bench dedup JSON not found under {root}")
 
     if streamingbench_dir is None:
         candidates = [
@@ -502,6 +510,8 @@ def build_video_dedup_index(
             idx,
             upstream_id_map_path=streamingbench_id_map,
         )
+    elif require_files:
+        raise FileNotFoundError(f"StreamingBench dedup dir not found under {root}")
     return idx
 
 
@@ -823,12 +833,34 @@ class OSWorldInstructionDeduper:
         return DedupMatch(is_duplicate=False)
 
     def assert_zero_leaks(self, instructions: Iterable[str]) -> None:
-        """Raise ``RuntimeError`` if any surviving instruction matches OSWorld."""
+        """Raise ``RuntimeError`` if any surviving instruction matches OSWorld.
+
+        Performs BOTH ``self.check()`` AND an independent normalized-string exact
+        lookup against raw ``self.tasks`` so a regression in ``check()`` cannot
+        silently mask an exact leak (`P2`).
+        """
+        independent_exact = {
+            re.sub(r"[^a-z0-9]+", " ", str(t.instruction).lower()).strip(): t.task_id
+            for t in self.tasks
+            if str(t.instruction).strip()
+        }
         leaks = []
         for inst in instructions:
             m = self.check(inst)
             if m.is_duplicate:
                 leaks.append({"instruction": inst, "match": m.to_dict()})
+                continue
+            norm_ind = re.sub(r"[^a-z0-9]+", " ", str(inst).lower()).strip()
+            if norm_ind and norm_ind in independent_exact:
+                leaks.append(
+                    {
+                        "instruction": inst,
+                        "match": {
+                            "reason": "independent_exact_normalized",
+                            "matched_task_id": independent_exact[norm_ind],
+                        },
+                    }
+                )
         if leaks:
             raise RuntimeError(
                 f"OSWorld leakage detected: {len(leaks)} surviving instruction(s)! "

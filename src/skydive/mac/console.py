@@ -315,6 +315,7 @@ class GatedController(MacInputController):
         self.confirm_action: Callable[[ActionStep, str, float, Optional[Tuple[float, float]]], bool] = lambda *a: True
         self._turn_text: Tuple[str, ...] = ()
         self.approved_step: Optional[ActionStep] = None
+        self.post_wait_guard: Optional[Callable[[ActionStep], Optional[str]]] = None
         self.pre_action_delay_s = 0.0  # "slow" action pace: pause before each real action
 
     def note_turn(self, turn: Any) -> None:
@@ -388,14 +389,27 @@ class GatedController(MacInputController):
             if reason is None:
                 if self.pre_action_delay_s > 0 and not self.dry_run:
                     time.sleep(self.pre_action_delay_s)
-                try:
-                    return super().execute(step)
-                finally:
-                    if restore is not None:
-                        try:
-                            restore()
-                        except Exception:  # pragma: no cover
-                            pass
+                if not self.dry_run and self.post_wait_guard is not None:
+                    try:
+                        guard_reason = self.post_wait_guard(step)
+                    except Exception as exc:
+                        guard_reason = f"post-wait target check failed: {exc}"
+                    if guard_reason:
+                        reason = str(guard_reason)
+                if reason is None:
+                    try:
+                        return super().execute(step)
+                    finally:
+                        if restore is not None:
+                            try:
+                                restore()
+                            except Exception:  # pragma: no cover
+                                pass
+                elif restore is not None:
+                    try:
+                        restore()
+                    except Exception:  # pragma: no cover
+                        pass
         pt = self.display.norm_to_logical_point(step.x, step.y) if step.has_point else None  # type: ignore[arg-type]
         if self._log_fn is not None:
             self._log_fn(f"[CONSOLE] blocked {step.action_type}: {reason}")
@@ -467,33 +481,64 @@ def end_task_session(backend: MacAgentBackend) -> None:
 
 
 TARGET_GUARD_MODES = ("off", "pixel", "strict")
-TARGET_PIXEL_DIFF = 32  # per-pixel abs grey-level change that counts as "changed"
+TARGET_PIXEL_DIFF = 32  # per-pixel max RGB channel abs change that counts as "changed"
 TARGET_PIXEL_MIN = 6  # this many changed pixels in the target neighbourhood = target changed
+KEYBOARD_SCREEN_CHANGE_RATIO = 0.02  # >=2% screen shift during wait/confirm = modal/window change
 
 
 def target_pixels_changed(action: ActionStep, pre_image: Optional[Image.Image], fresh_image: Optional[Image.Image], *, cell: int = 32) -> bool:
     """Did the pixels around the action target really change between the decision frame and the
-    fresh frame? Same neighbourhood as the guard (target bbox, else the 3x3 cells around the point)
-    on the fresh frame's grid. Missing images count as changed (stay strict)."""
+    fresh frame? Uses full RGB max-channel diff (catching isoluminant red->green shifts), checks
+    both endpoints of ``drag`` actions, and detects >=2% modal/window shifts for keyboard actions.
+    Missing images count as changed (fail-closed)."""
     if pre_image is None or fresh_image is None:
         return True
     import numpy as np
 
     w, h = fresh_image.size
-    a = np.asarray(pre_image.convert("L").resize((w, h)) if pre_image.size != (w, h) else pre_image.convert("L"), dtype=np.int16)
-    b = np.asarray(fresh_image.convert("L"), dtype=np.int16)
+    pre_rgb = pre_image.convert("RGB")
+    if pre_rgb.size != (w, h):
+        pre_rgb = pre_rgb.resize((w, h))
+    a = np.asarray(pre_rgb, dtype=np.int16)
+    b = np.asarray(fresh_image.convert("RGB"), dtype=np.int16)
+    diff = np.abs(a - b).max(axis=-1)
     rows, cols = max(1, h // cell), max(1, w // cell)
+
+    def _point_changed(nx: float, ny: float) -> bool:
+        cr = min(rows - 1, max(0, int(ny * rows)))
+        cc = min(cols - 1, max(0, int(nx * cols)))
+        r0, r1 = max(0, cr - 1), min(rows - 1, cr + 1)
+        c0, c1 = max(0, cc - 1), min(cols - 1, cc + 1)
+        region = (slice(r0 * cell, (r1 + 1) * cell), slice(c0 * cell, (c1 + 1) * cell))
+        return int((diff[region] > TARGET_PIXEL_DIFF).sum()) >= TARGET_PIXEL_MIN
+
     if action.bbox is not None:
         x1, y1, x2, y2 = action.bbox
         r0, r1 = int(y1 * rows), min(rows - 1, int(y2 * rows))
         c0, c1 = int(x1 * cols), min(cols - 1, int(x2 * cols))
-    elif action.x is not None and action.y is not None:
-        cr, cc = min(rows - 1, max(0, int(action.y * rows))), min(cols - 1, max(0, int(action.x * cols)))
-        r0, r1, c0, c1 = max(0, cr - 1), min(rows - 1, cr + 1), max(0, cc - 1), min(cols - 1, cc + 1)
-    else:
+        region = (slice(r0 * cell, (r1 + 1) * cell), slice(c0 * cell, (c1 + 1) * cell))
+        return int((diff[region] > TARGET_PIXEL_DIFF).sum()) >= TARGET_PIXEL_MIN
+    if action.x is not None and action.y is not None:
+        if _point_changed(float(action.x), float(action.y)):
+            return True
+        params = action.params or {}
+        end_x = getattr(action, "end_x", None)
+        if end_x is None:
+            end_x = params.get("end_x", params.get("x2"))
+        end_y = getattr(action, "end_y", None)
+        if end_y is None:
+            end_y = params.get("end_y", params.get("y2"))
+        if end_x is not None and end_y is not None:
+            ex, ey = float(end_x), float(end_y)
+            if max(abs(ex), abs(ey)) > 1.0:
+                ex, ey = ex / 1000.0, ey / 1000.0
+            if _point_changed(ex, ey):
+                return True
         return False
-    region = (slice(r0 * cell, (r1 + 1) * cell), slice(c0 * cell, (c1 + 1) * cell))
-    return int((np.abs(a[region] - b[region]) > TARGET_PIXEL_DIFF).sum()) >= TARGET_PIXEL_MIN
+    # Non-coordinate keyboard actions (`type`, `key`, `hotkey`): ignore tiny blinking carets,
+    # reject if a modal / window change shifted >= 2% of screen pixels.
+    changed_ratio = float((diff > TARGET_PIXEL_DIFF).mean())
+    return changed_ratio >= KEYBOARD_SCREEN_CHANGE_RATIO
 
 
 class TaskScopedBackend(MacAgentBackend):
@@ -512,12 +557,21 @@ class TaskScopedBackend(MacAgentBackend):
     after the dispatch -- so the model's context gets the same ack, fresh frame and order as
     before, just after the click instead of before it."""
 
-    target_guard: str = "off"
+    target_guard: str = "pixel"
 
     def __init__(self, inner: MacAgentBackend) -> None:
         self.wrapped_backend = inner
         self._pending_guard: Optional[Tuple[ActionStep, int, Optional[Image.Image], Image.Image, float]] = None
         self.deferred_guards = 0
+
+    @property
+    def external_event_pending(self) -> Optional[Callable[[], bool]]:
+        return getattr(self.wrapped_backend, "external_event_pending", None)
+
+    @external_event_pending.setter
+    def external_event_pending(self, hook: Optional[Callable[[], bool]]) -> None:
+        if hasattr(self.wrapped_backend, "external_event_pending"):
+            self.wrapped_backend.external_event_pending = hook
 
     def _runner_guard(self) -> Any:
         sess = getattr(self.wrapped_backend, "_session", None)
@@ -525,8 +579,8 @@ class TaskScopedBackend(MacAgentBackend):
         guard = getattr(runner, "guard", None)
         return guard if hasattr(guard, "tau_target_changed") and hasattr(guard, "next_ack_id") else None
 
-    def flush_guard(self) -> None:
-        """Run a deferred guard (encode the fresh frame, ingest the "dispatched" ack)."""
+    def flush_guard(self, *, force_reject: bool = False) -> None:
+        """Run a deferred guard (encode the fresh frame, ingest the ack into model context)."""
         pending, self._pending_guard = self._pending_guard, None
         if pending is None:
             return
@@ -537,7 +591,9 @@ class TaskScopedBackend(MacAgentBackend):
         saved = guard.tau_target_changed
         guard.tau_target_changed = float("inf")
         try:
-            self.wrapped_backend.verify_action(action, seq, pre, fresh, ts, user_input_pending=False)
+            self.wrapped_backend.verify_action(
+                action, seq, pre, fresh, ts, user_input_pending=bool(force_reject)
+            )
         finally:
             guard.tau_target_changed = saved
 
@@ -585,7 +641,7 @@ class TaskScopedBackend(MacAgentBackend):
         return getattr(self.wrapped_backend, name)
 
     def report_action_result(self, action_seq: int, timestamp_s: float, dispatched: bool, error: Optional[str] = None) -> None:
-        self.flush_guard()
+        self.flush_guard(force_reject=not dispatched)
         self.wrapped_backend.report_action_result(action_seq, timestamp_s, dispatched=dispatched, error=error)
 
     def compact(self) -> None:
@@ -609,6 +665,13 @@ class ConsoleAgent(MacDesktopAgent):
         self.inbox: Deque[Tuple[str, str]] = deque()
         if isinstance(self.safety_monitor, ConsoleSafetyMonitor):
             self.safety_monitor.extra_pending = lambda: bool(self.inbox)
+        if hasattr(self.backend, "external_event_pending"):
+            try:
+                self.backend.external_event_pending = (
+                    lambda: bool(self.inbox) or self.safety_monitor.is_stopped
+                )
+            except Exception:
+                pass
 
     def run_tick(self, tick_idx: int, timestamp_s: float, *, interactive_stdin: bool = False, force_keyframe: bool = False) -> TickTelemetry:
         while self.inbox:
@@ -1189,7 +1252,7 @@ def run_console(
             "hotkey_pause": getattr(args, "hotkey_pause", "ctrl+alt+p"),
             "notify": getattr(args, "notify", True),
             "action_speed": getattr(args, "action_speed", "normal") or "normal",
-            "target_guard": getattr(args, "target_guard", None) or "off",
+            "target_guard": getattr(args, "target_guard", None) or "pixel",
             "notify_sound": getattr(args, "notify_sound", True),
             "dock_icon": bool(getattr(args, "dock_icon", False)),
             "max_ticks": args.max_ticks,

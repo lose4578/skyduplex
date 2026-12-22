@@ -616,6 +616,7 @@ def _build_from_pretrained_kwargs(
     local_files_only: bool,
     trust_remote_code: bool,
     output_loading_info: bool = False,
+    max_memory: Optional[Dict[Any, str]] = None,
 ) -> Dict[str, Any]:
     kwargs: Dict[str, Any] = {
         "trust_remote_code": trust_remote_code,
@@ -627,6 +628,8 @@ def _build_from_pretrained_kwargs(
         kwargs["token"] = token
     if device_map is not None:
         kwargs["device_map"] = device_map
+    if max_memory is not None:
+        kwargs["max_memory"] = max_memory
     if output_loading_info:
         kwargs["output_loading_info"] = True
 
@@ -950,6 +953,7 @@ def load_skyduplex_model(
     local_files_only: bool = False,
     trust_remote_code: bool = True,
     merge_lora: bool = False,
+    max_memory_gib: Optional[int] = None,
 ) -> LoadedSkyDuplex:
     """Load any SkyDuplex checkpoint (HF repo ID, ModelScope URI, or local directory).
 
@@ -960,6 +964,14 @@ def load_skyduplex_model(
 
     configure_sdpa_for_streaming()
     resolved_device, resolved_dtype, device_map = resolve_device_and_dtype(device=device, dtype=dtype)
+    max_memory: Optional[Dict[Any, str]] = None
+    if torch.cuda.is_available() and torch.cuda.device_count() > 1:
+        if max_memory_gib is not None:
+            if device_map is None and isinstance(device, str) and device.strip().lower() == "auto":
+                device_map = "auto"
+            n_gpus = torch.cuda.device_count()
+            max_memory = {i: f"{int(max_memory_gib)}GiB" for i in range(n_gpus)}
+            max_memory["cpu"] = "180GiB"
     resolved_source = _maybe_resolve_modelscope_source(model_id_or_path, revision=revision)
 
     loaded_metadata = load_skyduplex_metadata(
@@ -1025,6 +1037,7 @@ def load_skyduplex_model(
             token=token,
             local_files_only=local_files_only,
             trust_remote_code=trust_remote_code,
+            max_memory=max_memory,
         )
         base_loaded = AutoModelForImageTextToText.from_pretrained(base_source, **base_kwargs)
         if device_map is None:
@@ -1080,6 +1093,7 @@ def load_skyduplex_model(
         local_files_only=local_files_only,
         trust_remote_code=trust_remote_code,
         output_loading_info=True,
+        max_memory=max_memory,
     )
     loaded_res = AutoModelForImageTextToText.from_pretrained(resolved_source, **load_kwargs)
     if isinstance(loaded_res, tuple) and len(loaded_res) == 2 and isinstance(loaded_res[1], dict):

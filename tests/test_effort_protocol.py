@@ -412,12 +412,12 @@ def test_runner_config_for_mode_metadata_and_qwen4_reconciliation() -> None:
     assert gui_def.system_prompt == GUI_SYSTEM_PROMPT
     assert gui_def.gate_config.tau_sem_floor == pytest.approx(0.0274)
     assert gui_def.gate_config.fps == pytest.approx(30.0)
-    assert gui_def.max_uninterrupted_tokens == 128
+    assert gui_def.max_uninterrupted_tokens == 512
 
     gui_hi = RunnerConfig.for_mode("gui", model_family="qwen4", reasoning_effort="high")
     gui_xhi = RunnerConfig.for_mode("gui", model_family="qwen4", reasoning_effort="xhigh")
-    assert gui_hi.max_uninterrupted_tokens == 256
-    assert gui_xhi.max_uninterrupted_tokens == 256
+    assert gui_hi.max_uninterrupted_tokens == 768
+    assert gui_xhi.max_uninterrupted_tokens == 768
 
     # Video mode presets (grid_hw=None -> dynamic low_res aspect ratio)
     vid = RunnerConfig.for_mode("video")

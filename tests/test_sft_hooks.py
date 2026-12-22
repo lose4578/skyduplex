@@ -877,15 +877,39 @@ def test_relabel_32x32_decision_rule_and_flipped_output(tmp_path: Path) -> None:
     assert (tmp_path / "relabel" / "flipped_steps.jsonl").is_file()
 
 
-def test_yaml_configs_and_end_to_end_cpu_sft_loop(tmp_path: Path) -> None:
+def test_yaml_configs_and_end_to_end_cpu_sft_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg_dir = Path(__file__).resolve().parents[1] / "src" / "skydive" / "train" / "configs"
     for name in (
         "smoke_showui.yaml",
         "sft_v1_4b.yaml",
         "sft_v2_4b.yaml",
+        "tier_b_pp_4b_v2.yaml",
+        "qwen4_35b_full_fsdp2.yaml",
     ):
         cfg = SFTConfig.from_yaml(cfg_dir / name)
         cfg.validate()
+
+    # Verify ${SKY_OSS_CKPT} / ${SKY_OSS_DATA} / ${SKY_LOG_DIR} expansion (portable defaults + env overrides)
+    monkeypatch.delenv("SKY_OSS_CKPT", raising=False)
+    monkeypatch.delenv("SKY_OSS_DATA", raising=False)
+    monkeypatch.delenv("SKY_LOG_DIR", raising=False)
+    cfg_4b_def = SFTConfig.from_yaml(cfg_dir / "tier_b_pp_4b_v2.yaml")
+    assert cfg_4b_def.model_path == "./checkpoints/sft_v2/tier_b_pp_4b_full/final"
+    assert cfg_4b_def.output_dir == "./checkpoints/sft_v2/tier_b_pp_4b_v2"
+    assert cfg_4b_def.live_log_dir == "./logs/live_tier_b_pp_4b_v2"
+    assert cfg_4b_def.training_manifest == "./data/vit_cache_tier_b_pp_corners/tier_b_pp_4b_v2_manifest.json"
+    assert cfg_4b_def.force_corner_anchors is True
+
+    monkeypatch.setenv("SKY_OSS_CKPT", "/custom/ckpt")
+    monkeypatch.setenv("SKY_OSS_DATA", "/custom/data")
+    monkeypatch.setenv("SKY_LOG_DIR", "/custom/logs")
+    cfg_q4_env = SFTConfig.from_yaml(cfg_dir / "qwen4_35b_full_fsdp2.yaml")
+    cfg_q4_env.validate()
+    assert cfg_q4_env.model_path == "/custom/ckpt/models/Qwen4-35B-A3B"
+    assert cfg_q4_env.output_dir == "/custom/ckpt/sft_v2/qwen4_35b_full_fsdp2"
+    assert cfg_q4_env.live_log_dir == "/custom/logs/live_qwen4_35b_full_fsdp2"
+    assert cfg_q4_env.training_manifest == "/custom/data/vit_cache_qwen4_corners/qwen4_35b_full_corners_manifest.json"
+    assert cfg_q4_env.force_corner_anchors is True
 
     # SFT-v2 MUST reject non-zero think_drop_prob and SFT-v1 base checkpoint
     with pytest.raises(ValueError, match="think_drop_prob == 0.0"):

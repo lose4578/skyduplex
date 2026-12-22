@@ -529,6 +529,36 @@ class MacDesktopAgent:
                 guard_status = guard_res.status
 
                 if guard_res.dispatched and not self.safety_monitor.is_stopped:
+                    def _execute_with_post_wait_guard(act: ActionStep) -> ActionExecutionResult:
+                        # Close any TOCTOU window opened by controller confirm/countdown/dodge/slow-pace.
+                        has_hook = hasattr(self._controller, "post_wait_guard")
+                        use_guard = (
+                            has_hook
+                            and not self._controller.dry_run
+                            and getattr(self.backend, "target_guard", "pixel") != "off"
+                        )
+                        if not use_guard:
+                            return self._controller.execute(act)
+
+                        def _post_wait_check(step_to_run: ActionStep) -> Optional[str]:
+                            post_img = (
+                                self._capturer.capture_frame(target_size=self.config.target_size)
+                                if self.config.target_size is not None
+                                else self._capturer.capture_frame()
+                            )
+                            from skydive.mac.console import target_pixels_changed
+
+                            if target_pixels_changed(step_to_run, fresh_image, post_img):
+                                return "target_changed_during_wait"
+                            return None
+
+                        prev_hook = getattr(self._controller, "post_wait_guard", None)
+                        self._controller.post_wait_guard = _post_wait_check
+                        try:
+                            return self._controller.execute(act)
+                        finally:
+                            self._controller.post_wait_guard = prev_hook
+
                     if (
                         not self._controller.dry_run
                         and self.config.confirm_risky
@@ -544,19 +574,48 @@ class MacDesktopAgent:
                                 error="user_declined_risky_action",
                             )
                         else:
-                            exec_res = self._controller.execute(action)
-                            dispatched = exec_res.dispatched
-                            logical_pt = exec_res.logical_point or logical_pt
-                            self.backend.report_action_result(
-                                action_seq,
-                                fresh_ts,
-                                dispatched=exec_res.dispatched,
-                                error=exec_res.error,
-                            )
+                            # Fail-closed target pixel re-verify after confirmation wait.
+                            post_confirm_changed = False
+                            if getattr(self.backend, "target_guard", "pixel") != "off":
+                                try:
+                                    post_img = (
+                                        self._capturer.capture_frame(target_size=self.config.target_size)
+                                        if self.config.target_size is not None
+                                        else self._capturer.capture_frame()
+                                    )
+                                    from skydive.mac.console import target_pixels_changed
+
+                                    if target_pixels_changed(action, fresh_image, post_img):
+                                        post_confirm_changed = True
+                                except Exception as exc:
+                                    self._log(f"[GUARD] fail-closed post-confirm check error: {exc!r}")
+                                    post_confirm_changed = True
+                            if post_confirm_changed:
+                                guard_status = "rejected_target_changed"
+                                self.backend.report_action_result(
+                                    action_seq,
+                                    fresh_ts,
+                                    dispatched=False,
+                                    error="target_changed_during_confirm",
+                                )
+                            else:
+                                exec_res = _execute_with_post_wait_guard(action)
+                                dispatched = exec_res.dispatched
+                                logical_pt = exec_res.logical_point or logical_pt
+                                if not exec_res.dispatched and exec_res.error and "target_changed" in exec_res.error:
+                                    guard_status = "rejected_target_changed"
+                                self.backend.report_action_result(
+                                    action_seq,
+                                    fresh_ts,
+                                    dispatched=exec_res.dispatched,
+                                    error=exec_res.error,
+                                )
                     else:
-                        exec_res = self._controller.execute(action)
+                        exec_res = _execute_with_post_wait_guard(action)
                         dispatched = exec_res.dispatched
                         logical_pt = exec_res.logical_point or logical_pt
+                        if not exec_res.dispatched and exec_res.error and "target_changed" in exec_res.error:
+                            guard_status = "rejected_target_changed"
                         self.backend.report_action_result(
                             action_seq,
                             fresh_ts,

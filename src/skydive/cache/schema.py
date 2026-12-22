@@ -37,11 +37,27 @@ TrustTier = Literal["clean", "research_only"]
 # Canonical bucket registry -> physical trust tier directory
 BUCKET_TRUST_TIER: dict[str, TrustTier] = {
     "bucket1_farm": "clean",
+    "b1_composite_ops_v1": "clean",
+    "b1_gui_narration_pack_v1": "clean",
     "bucket2c_camera": "clean",
     "bucket3_agentnet": "clean",
     "bucket5_replay": "clean",
+    "tier_b_os_atlas": "clean",
+    "tier_b_os_atlas_extra_turns": "clean",
+    "tier_b_jedi": "clean",
+    "tier_b_deep_think_desktop": "clean",
+    "tier_b_deep_think_b1": "clean",
+    "ablation_b_unified_act": "clean",
+    "ablation_b_tool_call_ctrl": "clean",
+    "ablation_c_s4_c2": "clean",
+    "ablation_c_s4_c3": "clean",
+    "full_duplex_chat_pack_v1": "clean",
+    "zoom_foveation_pack_v1": "clean",
     "bucket2_onestreamer": "research_only",
     "bucket4_showui": "research_only",
+    "tier_b_uground_v1": "research_only",
+    "tier_b_uground_v1_hybrid": "research_only",
+    "tier_b_uground_v1_g3b_hybrid": "research_only",
 }
 
 CLEAN_BUCKETS: frozenset[str] = frozenset(
@@ -412,16 +428,28 @@ class CachedSample:
                 f"for sample {self.meta.sample_id!r}"
             )
 
-        if self.meta.bucket == "bucket3_agentnet":
+        if self.meta.bucket in (
+            "bucket3_agentnet",
+            "tier_b_os_atlas",
+            "tier_b_os_atlas_extra_turns",
+            "tier_b_jedi",
+            "tier_b_uground_v1",
+            "tier_b_uground_v1_hybrid",
+            "tier_b_uground_v1_g3b_hybrid",
+            "tier_b_deep_think_desktop",
+            "ablation_b_unified_act",
+        ):
             if self.meta.visual_token_id != IMAGE_TOKEN_ID:
                 raise ValueError(
-                    f"bucket3_agentnet must use IMAGE_TOKEN_ID ({IMAGE_TOKEN_ID}), "
+                    f"{self.meta.bucket} must use IMAGE_TOKEN_ID ({IMAGE_TOKEN_ID}), "
                     f"got {self.meta.visual_token_id}"
                 )
             if n_video_slots > 0 or bool((self.ple_input_ids == VIDEO_TOKEN_ID).any().item()):
                 raise ValueError(
-                    f"bucket3_agentnet must have zero VIDEO_TOKEN_ID slots (found {n_video_slots})"
+                    f"{self.meta.bucket} must have zero VIDEO_TOKEN_ID slots (found {n_video_slots})"
                 )
+
+        allow_mixed_zoom = self.meta.bucket == "zoom_foveation_pack_v1" and self.meta.visual_token_id == VIDEO_TOKEN_ID
 
         if n_vis_slots > 0:
             if not torch.equal(
@@ -432,7 +460,7 @@ class CachedSample:
                     f"ple_input_ids visual slots must match input_ids ({VIDEO_TOKEN_ID} streaming / "
                     f"{IMAGE_TOKEN_ID} static) in sample {self.meta.sample_id!r}"
                 )
-            if self.meta.visual_token_id == VIDEO_TOKEN_ID and n_image_slots > 0:
+            if self.meta.visual_token_id == VIDEO_TOKEN_ID and n_image_slots > 0 and not allow_mixed_zoom:
                 raise ValueError(
                     f"Streaming sample {self.meta.sample_id!r} (VIDEO_TOKEN_ID) unexpectedly "
                     f"contains {n_image_slots} IMAGE_TOKEN_ID slots"
@@ -449,6 +477,20 @@ class CachedSample:
             if n_quads != 0:
                 raise ValueError(
                     f"quad_coords must be empty when N_vis_tokens == 0, got {n_quads}"
+                )
+        elif allow_mixed_zoom:
+            # Streaming Option A zoom: Frame 0 uses 1x4 `<|video_pad|>` quads; Zoom crop uses `<|image_pad|>`.
+            if n_video_slots % 4 != 0:
+                raise ValueError(
+                    f"Streaming zoom sample video slots must be multiple of 4, got {n_video_slots}"
+                )
+            valid_q = {n_video_slots // 4}
+            if n_vis_embeds % 4 == 0:
+                valid_q.add(n_vis_embeds // 4)
+            if n_quads not in valid_q:
+                raise ValueError(
+                    f"Streaming zoom sample quad_coords.shape[0] ({n_quads}) not in {sorted(valid_q)} "
+                    f"for sample {self.meta.sample_id!r}"
                 )
         elif self.meta.visual_token_id == VIDEO_TOKEN_ID:
             if n_vis_embeds % 4 != 0:
@@ -529,6 +571,52 @@ class CachedSample:
                     f"Downweighted tokens (0 < w < 1) {downweighted_indices} do not exactly match "
                     f"s3_fork_token_indices {fork_indices} in sample {self.meta.sample_id!r}: "
                     f"all post-fork and non-fork supervised tokens must have weight 1.0"
+                )
+
+        # N1 + Blocker-B Hard Invariants (blueprint §4.3 / Fable 5.2 audit #539):
+        # 1. End-of-turn protocol tokens (<|wait|=248083, <|sleep|=248084, <|/act|=248080, <|/say|=248078)
+        #    IMMEDIATELY exit a micro-turn at inference! Therefore ANY supervised end-of-turn token
+        #    (loss_weights[i] > 0) MUST be immediately followed by an unsupervised environment token
+        #    (loss_weights[i + 1] == 0.0) or end-of-sequence — NEVER by another supervised decision!
+        # 2. Supervised <|wait|>/<|sleep|> (248083/248084) MUST NOT be immediately followed by <think>
+        #    (248068), even when <think> is masked (0.0) as in S3 mid-think splices!
+        if seq_len >= 2:
+            # Static chat turn stop tokens (<|im_end|>, <|endoftext|>) may legally carry loss=1.0
+            # immediately after <|/act|>/<|/say|> in static multi-turn chat/zoom samples.
+            chat_eos_next = (
+                (self.input_ids[1:] == 248046)
+                | (self.input_ids[1:] == 151645)
+                | (self.input_ids[1:] == 151643)
+                | (self.input_ids[1:] == 248044)
+            )
+            eot_mask = (
+                (self.input_ids[:-1] == 248083)
+                | (self.input_ids[:-1] == 248084)
+                | (self.input_ids[:-1] == 248080)
+                | (self.input_ids[:-1] == 248078)
+            ) & (self.loss_weights[:-1] > 0.0)
+            bad_next = eot_mask & (self.loss_weights[1:] > 0.0) & (~chat_eos_next)
+            if bool(bad_next.any().item()):
+                bad_pos = int(torch.nonzero(bad_next, as_tuple=False)[0].item())
+                raise ValueError(
+                    f"N1/EOT invariant violated in sample {self.meta.sample_id!r}: supervised "
+                    f"end-of-turn token (id={int(self.input_ids[bad_pos].item())}) at index "
+                    f"{bad_pos} is immediately followed by supervised token id="
+                    f"{int(self.input_ids[bad_pos + 1].item())} (loss_weight="
+                    f"{float(self.loss_weights[bad_pos + 1].item()):.3f}). "
+                    f"At most one decision per tick is allowed!"
+                )
+            wait_sleep_mask = (
+                ((self.input_ids[:-1] == 248083) | (self.input_ids[:-1] == 248084))
+                & (self.loss_weights[:-1] > 0.0)
+            )
+            bad_think_after_wait = wait_sleep_mask & (self.input_ids[1:] == 248068)
+            if bool(bad_think_after_wait.any().item()):
+                bad_pos = int(torch.nonzero(bad_think_after_wait, as_tuple=False)[0].item())
+                raise ValueError(
+                    f"N1 wait->think invariant violated in sample {self.meta.sample_id!r}: "
+                    f"supervised <|wait|>/<|sleep|> at index {bad_pos} is immediately followed "
+                    f"by <think> (248068)!"
                 )
 
         # Sync computed metadata stats
@@ -847,7 +935,13 @@ class CacheShardReader:
         self._records: list[tuple[Path, CacheSampleMeta]] = []
         self._handle_cache: OrderedDict[Path, Any] = OrderedDict()
 
+        dir_load_cache: dict[Path, tuple[CacheShardManifest, list[tuple[Path, CacheSampleMeta]]]] = {}
         for d in dirs:
+            if d in dir_load_cache:
+                manifest, cached_recs = dir_load_cache[d]
+                self.manifests.append(manifest)
+                self._records.extend(cached_recs)
+                continue
             manifest_path = d / "manifest.json"
             if not manifest_path.is_file():
                 raise FileNotFoundError(f"Missing cache manifest: {manifest_path}")
@@ -875,8 +969,10 @@ class CacheShardReader:
                 )
 
             self.manifests.append(manifest)
-            for shard in manifest.shards:
+
+            def _load_shard_index(shard: ShardInfo) -> list[tuple[Path, CacheSampleMeta]]:
                 idx_path = d / shard.index_file
+                recs: list[tuple[Path, CacheSampleMeta]] = []
                 with open(idx_path, "r", encoding="utf-8") as f:
                     for line in f:
                         line = line.strip()
@@ -887,7 +983,21 @@ class CacheShardReader:
                             raise ValueError(
                                 f"Sample bucket {meta.bucket!r} != manifest bucket {manifest.bucket!r}"
                             )
-                        self._records.append((d, meta))
+                        recs.append((d, meta))
+                return recs
+
+            dir_recs: list[tuple[Path, CacheSampleMeta]] = []
+            if len(manifest.shards) > 8:
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=min(16, len(manifest.shards))) as pool:
+                    for recs in pool.map(_load_shard_index, manifest.shards):
+                        dir_recs.extend(recs)
+            else:
+                for shard in manifest.shards:
+                    dir_recs.extend(_load_shard_index(shard))
+            dir_load_cache[d] = (manifest, dir_recs)
+            self._records.extend(dir_recs)
 
     def __len__(self) -> int:
         return len(self._records)

@@ -805,7 +805,7 @@ class WebSocketBackend(MacAgentBackend):
         zoom_size = (
             crop_image.size
             if (crop_image.size[0] % 128 == 0 and crop_image.size[1] % 32 == 0)
-            else DEFAULT_ZOOM_SIZE
+            else smart_resize_128x32(crop_image.width, crop_image.height, preset="default")
         )
         data_b64 = encode_frame_jpeg_b64(
             crop_image,
@@ -1744,7 +1744,7 @@ class LocalGGUFBackend(MacAgentBackend):
         zoom_size = (
             crop_image.size
             if (crop_image.size[0] % 128 == 0 and crop_image.size[1] % 32 == 0)
-            else DEFAULT_ZOOM_SIZE
+            else smart_resize_128x32(crop_image.width, crop_image.height, preset="default")
         )
         b64_jpeg = encode_frame_jpeg_b64(
             crop_image,
@@ -1752,25 +1752,20 @@ class LocalGGUFBackend(MacAgentBackend):
             quality=max(self.jpeg_quality, 90),
         )
         k = int(ack_id) if ack_id is not None else self._next_ack_id
-        if ack_id is None:
-            self._next_ack_id += 1
+        self._next_ack_id = max(self._next_ack_id, k + 1)
         header = (
             f"{format_timestamp(timestamp_s)}"
             f"[ack #{k}: zoom_ready bbox=({i_bbox[0]},{i_bbox[1]},{i_bbox[2]},{i_bbox[3]})]"
         )
         zoom_vis_tokens = (zoom_size[1] // 32) * (zoom_size[0] // 32)
-        img_id: Optional[int] = None
-        if self.provider == "llama_cpp" and self.api_mode == "completion":
-            img_id = self._next_img_id
-            self._next_img_id += 1
-            self._multimodal_data.append(b64_jpeg)
-            self._prompt_history += f"{header}{self._media_marker}"
-        else:
-            self._prompt_history += header
+        incoming_zoom_tokens = self._estimate_text_tokens(header) + zoom_vis_tokens
+
+        # Check hard-watermark compaction BEFORE appending the zoom observation so compaction
+        # never erases the active zoom crop from `_prompt_history` / `_multimodal_data`!
         compacted = False
         compaction_ms = 0.0
         should_hard, hard_reason = self.compactor.should_compact(
-            seq_len=self._estimated_tokens,
+            seq_len=self._estimated_tokens + incoming_zoom_tokens,
             is_safe_point=True,
             incoming_keyframe=False,
             stale_keyframes=self._stale_keyframes,
@@ -1781,9 +1776,18 @@ class LocalGGUFBackend(MacAgentBackend):
             self._perform_compaction(self._last_image, timestamp_s)
             compaction_ms += (time.perf_counter() - t_comp) * 1000.0
             compacted = True
-            self._active_zoom_bbox = norm_bbox
 
-        self._estimated_tokens += self._estimate_text_tokens(header) + zoom_vis_tokens
+        self._active_zoom_bbox = norm_bbox
+        img_id: Optional[int] = None
+        if self.provider == "llama_cpp" and self.api_mode == "completion":
+            img_id = self._next_img_id
+            self._next_img_id += 1
+            self._multimodal_data.append(b64_jpeg)
+            self._prompt_history += f"{header}{self._media_marker}"
+        else:
+            self._prompt_history += header
+
+        self._estimated_tokens += incoming_zoom_tokens
         self.silence.on_real_event()
 
         if self.provider == "ollama":
@@ -2089,6 +2093,8 @@ class LocalPyTorchBackend(MacAgentBackend):
         self._agent: Optional[Any] = agent
         self._session: Optional[Any] = None
         self._next_action_seq: int = 1
+        self._last_guard_dispatched: Dict[int, bool] = {}
+        self.external_event_pending: Optional[Callable[[], bool]] = None
 
     def connect(
         self,
@@ -2123,6 +2129,7 @@ class LocalPyTorchBackend(MacAgentBackend):
         )
         self._session.__enter__()
         self._next_action_seq = 1
+        self._last_guard_dispatched.clear()
         return {
             "engine": "local_pytorch",
             "grid_hw": list(self.grid_hw) if self.grid_hw is not None else None,
@@ -2156,6 +2163,7 @@ class LocalPyTorchBackend(MacAgentBackend):
             image,
             timestamp_sec=float(timestamp_s),
             force_keyframe=force_keyframe,
+            external_event_pending=self.external_event_pending,
             on_token=tok_cb,
         )
 
@@ -2207,7 +2215,7 @@ class LocalPyTorchBackend(MacAgentBackend):
         zoom_size = (
             crop_image.size
             if (crop_image.size[0] % 128 == 0 and crop_image.size[1] % 32 == 0)
-            else DEFAULT_ZOOM_SIZE
+            else smart_resize_128x32(crop_image.width, crop_image.height, preset="default")
         )
         res = self._session.step_zoom(
             bbox,
@@ -2215,6 +2223,7 @@ class LocalPyTorchBackend(MacAgentBackend):
             timestamp_sec=float(timestamp_s),
             ack_id=ack_id,
             target_size=zoom_size,
+            external_event_pending=self.external_event_pending,
             on_token=tok_cb,
         )
         action_seq: Optional[int] = None
@@ -2252,7 +2261,7 @@ class LocalPyTorchBackend(MacAgentBackend):
         *,
         user_input_pending: bool = False,
     ) -> BackendGuardResult:
-        del action_seq, pre_image
+        del pre_image
         if self._session is None:
             raise RuntimeError("LocalPyTorchBackend is not connected; call connect() first.")
         gdec = self._session.verify_and_ack(
@@ -2261,6 +2270,7 @@ class LocalPyTorchBackend(MacAgentBackend):
             timestamp_sec=float(timestamp_s),
             user_input_pending=user_input_pending,
         )
+        self._last_guard_dispatched[int(action_seq)] = bool(gdec.dispatched)
         return BackendGuardResult(
             ack_id=int(gdec.ack_id),
             status=str(gdec.status.value if hasattr(gdec.status, "value") else gdec.status),
@@ -2280,7 +2290,16 @@ class LocalPyTorchBackend(MacAgentBackend):
         dispatched: bool,
         error: Optional[str] = None,
     ) -> None:
-        del action_seq, timestamp_s, dispatched, error
+        was_guard_dispatched = self._last_guard_dispatched.pop(int(action_seq), False)
+        if not dispatched and was_guard_dispatched and self._session is not None:
+            reason = str(error or "action_not_dispatched")
+            try:
+                self._session.push_user_input(
+                    f"[action #{int(action_seq)} aborted before OS dispatch: {reason}]",
+                    timestamp_sec=float(timestamp_s),
+                )
+            except Exception:
+                pass
 
     def compact(self) -> None:
         if self._session is None:

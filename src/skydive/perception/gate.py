@@ -464,6 +464,7 @@ class DualKeyBeliefGate:
         timestamp_sec: float,
         is_gop_keyframe: bool = False,
         force_keyframe: bool = False,
+        pixel_dirty_mask: Optional["torch.Tensor"] = None,
     ) -> GateDecision:
         """Run dual-key belief gating on full-frame merged ViT embeddings `[H_merged, W_merged, D]`.
 
@@ -606,6 +607,26 @@ class DualKeyBeliefGate:
 
         with torch.inference_mode(False):
             self.prev_feats = frame_embeds.detach().clone()
+
+        # 4b. Hardware-verified pixel-cell floor against ViT global self-attention bleed (#65):
+        # When raw-frame pixel diffs are supplied, suppress distant static cells whose ViT cosine
+        # distance bled solely from a small localized animation (keeping a 3x3 halo around every
+        # pixel-changed cell so genuine UI edges/modals are never lost).
+        if pixel_dirty_mask is not None and pixel_dirty_mask.shape == (h_dim, w_dim):
+            px_mask = pixel_dirty_mask.to(device=device, dtype=torch.bool)
+            px_dilated = (
+                F.max_pool2d(
+                    px_mask.float().unsqueeze(0).unsqueeze(0),
+                    kernel_size=3,
+                    stride=1,
+                    padding=1,
+                )
+                .squeeze(0)
+                .squeeze(0)
+                > 0.5
+            )
+            effective_dirty = effective_dirty & px_dilated
+            settle_priority_mask = settle_priority_mask & px_dilated
 
         # 5. Scene-cut / modal / scroll keyframe fallback (dirty_ratio > threshold OR dirty quads > cap).
         dirty_ratio = float(effective_dirty.float().mean().item())

@@ -19,6 +19,7 @@ Implements Blueprint §5.2 Phase 2 invariants:
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
@@ -218,7 +219,8 @@ def render_script_phase2(
     plan = scenario_plan or plan_scenario(rng, num_steps=len(script.steps), eval_only_modal=template.eval_only)
     ms_per_tok = round(rng.uniform(*STUDENT_MS_PER_TOK_RANGE), 3)
     themes = ["light", "dark", "slate", "warm", "compact"]
-    theme = themes[(hash(f"{script.script_id}:{variant_id}") + seed_offset) % len(themes)]
+    _h = int(hashlib.sha256(f"{script.script_id}:{variant_id}".encode("utf-8")).hexdigest()[:8], 16)
+    theme = themes[(_h + seed_offset) % len(themes)]
     font_scale = rng.choice([0.92, 1.0, 1.08, 1.15])
 
     # Strictly pre-episode S4 prefix built at s=0 (ZERO current-episode future receipt leakage!)
@@ -251,6 +253,8 @@ def render_script_phase2(
 
         receipts: list[GuardReceipt] = []
         raw_timings: list[dict[str, Any]] = []
+        s1_reject_events: list[dict[str, Any]] = []
+        s3_modal_dismiss_events: list[dict[str, Any]] = []
         frame_timestamps_ms: list[float] = []
         ff_proc: subprocess.Popen[bytes] | None = None
         guard_rejected_any = False
@@ -410,8 +414,15 @@ def render_script_phase2(
                     think_toks = step.expected_tokens if step.use_cot else max(8, step.expected_tokens // 3)
                     decode_ms = (think_toks * ms_per_tok) + timing_offset_ms
                     _capture_for_ms(decode_ms)
+                    # P0-3: Freeze causal pre-dispatch timing edges STRICTLY BEFORE t_close_ms / action dispatch!
+                    # (Previously read AFTER _exec_playwright_action + 180ms capture, causing 75-84% causal inversions.)
+                    pre_dispatch_target_stable = max(t_enable_ms, float(frame_diff_state["last_target_change_ms"]))
+                    pre_dispatch_info_edge = max(t_enable_ms, float(frame_diff_state["last_info_change_ms"]))
                     # Measure t_close_ms AFTER decode capture finishes (guarantees t_close_ms <= t_fresh_ms!)
                     t_close_ms = round((time.monotonic() - t0_mono) * 1000.0, 2)
+                    # Cap pre-dispatch edge strictly before t_close_ms to prevent frame-poll race inversion
+                    pre_dispatch_target_stable = min(pre_dispatch_target_stable, max(0.0, t_close_ms - 1.0))
+                    pre_dispatch_info_edge = min(pre_dispatch_info_edge, max(0.0, t_close_ms - 1.0))
 
                     # Live +16.7ms fresh-frame guard wait (1st fresh frame after <|act|> close)
                     _capture_for_ms(FRESH_FRAME_AVG_WAIT_MS)
@@ -466,17 +477,44 @@ def render_script_phase2(
                         )
                         receipts.append(rec2)
                         can_dispatch = (rec2.status == "dispatched")
+                        s1_reject_events.append(
+                            {
+                                "step_idx": step.step_idx,
+                                "reject_seq": rec.seq,
+                                "retry_seq": rec2.seq,
+                                "t_reject_close_ms": rec.t_close_ms,
+                                "t_reject_fresh_ms": rec.t_fresh_frame_ms,
+                                "t_retry_close_ms": rec2.t_close_ms,
+                                "t_retry_fresh_ms": rec2.t_fresh_frame_ms,
+                                "reject_status": rec.status,
+                                "retry_status": rec2.status,
+                                "patch_diff": rec.patch_diff,
+                                "action_type": step.action_type,
+                                "point_norm": step.point_norm,
+                                "supervised_expansion": True,
+                            }
+                        )
 
-                    # Real UI recovery for S3 positive modal (NO backdoor s3_clear!): click modal button & log receipt!
+                    # P0-4: Explicit supervised S3 modal-dismissal action event (replaces silent un-supervised click!)
                     if plan.scenario == "s3" and plan.is_s3_positive and step.step_idx == 0:
                         try:
                             modal = page.locator('[data-testid="s3-modal"]')
                             if modal.count() > 0 and modal.is_visible():
+                                btn_m = page.locator('[data-testid="s3-modal-primary"]')
+                                m_box = btn_m.bounding_box(timeout=1500) if btn_m.count() > 0 else None
+                                m_pt_norm = (
+                                    [
+                                        round((m_box["x"] + m_box["width"] / 2.0) / active_script.width, 5),
+                                        round((m_box["y"] + m_box["height"] / 2.0) / active_script.height, 5),
+                                    ]
+                                    if m_box
+                                    else [0.5, 0.55]
+                                )
                                 t_m_close = round((time.monotonic() - t0_mono) * 1000.0, 2)
                                 _capture_for_ms(FRESH_FRAME_AVG_WAIT_MS)
                                 _capture_one_frame()
                                 t_m_fresh = round((time.monotonic() - t0_mono) * 1000.0, 2)
-                                page.locator('[data-testid="s3-modal-primary"]').click(timeout=2000)
+                                btn_m.click(timeout=2000)
                                 seq += 1
                                 receipts.append(
                                     GuardReceipt(
@@ -487,6 +525,20 @@ def render_script_phase2(
                                         status="dispatched",
                                         patch_diff=0.0,
                                     )
+                                )
+                                s3_modal_dismiss_events.append(
+                                    {
+                                        "step_idx": step.step_idx,
+                                        "receipt_seq": seq,
+                                        "t_close_ms": t_m_close,
+                                        "t_fresh_frame_ms": t_m_fresh,
+                                        "action_type": "click",
+                                        "selector": '[data-testid="s3-modal-primary"]',
+                                        "point_norm": m_pt_norm,
+                                        "modal_template_id": plan.s3_modal_template.template_id if plan.s3_modal_template else None,
+                                        "pivot_word": plan.s3_pivot_word,
+                                        "supervised": True,
+                                    }
                                 )
                                 _capture_for_ms(90.0)
                         except Exception:
@@ -509,14 +561,12 @@ def render_script_phase2(
 
                     _capture_for_ms(180.0)
                     settled_ms = round((time.monotonic() - t0_mono) * 1000.0, 2)
-                    measured_target_stable = max(t_enable_ms, float(frame_diff_state["last_target_change_ms"]))
-                    measured_info_edge = max(t_enable_ms, float(frame_diff_state["last_info_change_ms"]))
                     raw_timings.append(
                         {
                             "step_idx": step.step_idx,
                             "target_enabled_ms": t_enable_ms,
-                            "target_pixel_stable_ms": measured_target_stable,
-                            "last_info_change_ms": measured_info_edge,
+                            "target_pixel_stable_ms": pre_dispatch_target_stable,
+                            "last_info_change_ms": pre_dispatch_info_edge,
                             "prev_effect_settled_ms": prev_settled_ms,
                             "user_instruction_done_ms": 0.0,
                             "observed_exec_ms": t_fresh_ms,
@@ -603,6 +653,9 @@ def render_script_phase2(
                 "oversample_copies": plan.oversample_copies,
                 "s3_pivot_word": plan.s3_pivot_word,
                 "interrupt_phase": plan.interrupt_phase,
+                "s1_reject_events": s1_reject_events,
+                "s3_modal_dismiss_events": s3_modal_dismiss_events,
+                "completion_sleep_ms": round(prev_settled_ms + 350.0, 2),
                 "s4_prior_receipt_count": len(pre_episode_receipts),
                 "unique_captures": unique_captures,
                 "cfr_total_frames": cfr_total_frames,

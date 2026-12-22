@@ -80,7 +80,7 @@ class RunnerConfig:
     soft_budget_min: int = 12
     soft_budget_max: int = 16
     hard_act_budget: int = 28
-    max_uninterrupted_tokens: int = 128
+    max_uninterrupted_tokens: int = 512
     coord_config: CoordConfig = field(default_factory=CoordConfig)
     gate_config: DualKeyGateConfig = field(default_factory=DualKeyGateConfig)
     compaction_config: CompactionConfig = field(default_factory=CompactionConfig)
@@ -195,7 +195,7 @@ class RunnerConfig:
         gate_kwargs["fps"] = resolved_fps
 
         if mode_max_tokens is None:
-            mode_max_tokens = 256 if resolved_effort in ("high", "xhigh") else 128
+            mode_max_tokens = 768 if resolved_effort in ("high", "xhigh") else 512
 
         cfg_kwargs: Dict[str, Any] = {
             "mode": mode,
@@ -429,8 +429,10 @@ class StatefulSessionRunner:
         self.stale_keyframes: int = 0
         self.open_block: Optional[str] = None  # None | "think" | "say" | "act" | "note"
         self.unclosed_buffer: str = ""
+        self._say_buffer: str = ""
         self._note_buffer: str = ""
         self.last_seen_frame_embeds: Optional[torch.Tensor] = None
+        self._last_belief_rgb: Optional[np.ndarray] = None
         self.last_timestamp_sec: float = 0.0
         self.last_note: str = ""
         self.completed_goals: List[str] = []
@@ -505,8 +507,10 @@ class StatefulSessionRunner:
         self.stale_keyframes = 0
         self.open_block = None
         self.unclosed_buffer = ""
+        self._say_buffer = ""
         self._note_buffer = ""
         self.last_seen_frame_embeds = None
+        self._last_belief_rgb = None
         self.last_note = ""
         self.completed_goals.clear()
         self.dialogue_history.clear()
@@ -645,7 +649,7 @@ class StatefulSessionRunner:
 
         unclosed = (
             self.unclosed_buffer
-            if reason == "hard_watermark" and self.open_block is not None
+            if self.open_block is not None and self.unclosed_buffer
             else None
         )
         prefix = self.compactor.build_prefix(
@@ -671,6 +675,7 @@ class StatefulSessionRunner:
         self.cursor.seq_pos = prefix.next_seq_pos
         self.gate.reset(belief_ref=latest_frame_embeds)
         self.last_seen_frame_embeds = latest_frame_embeds.detach().clone()
+        self._last_belief_rgb = None
         self.active_zoom_bbox = None
         self.has_active_keyframe = True
         self.stale_keyframes = 0
@@ -766,7 +771,7 @@ class StatefulSessionRunner:
         self.silence.on_real_event()
         self.active_zoom_bbox = norm_bbox
 
-        k = int(ack_id) if ack_id is not None else (len(self.guard.ledger) + 1)
+        k = self.guard.allocate_ack_id(ack_id)
         header_txt = (
             f"{format_timestamp(timestamp_sec)}"
             f"[ack #{k}: zoom_ready bbox=({i_bbox[0]},{i_bbox[1]},{i_bbox[2]},{i_bbox[3]})]"
@@ -847,6 +852,7 @@ class StatefulSessionRunner:
         timestamp_sec: float,
         is_gop_keyframe: bool = False,
         force_keyframe: bool = False,
+        pixel_dirty_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[GateDecision, Optional[TickSegment], bool]:
         """Gate full-frame ViT embeddings, compact if needed, and append visual tick if dirty."""
         if frame_embeds.ndim != 3:
@@ -859,6 +865,7 @@ class StatefulSessionRunner:
             timestamp_sec=timestamp_sec,
             is_gop_keyframe=is_gop_keyframe,
             force_keyframe=force_keyframe,
+            pixel_dirty_mask=pixel_dirty_mask,
         )
         # Keep M-RoPE canvas grid_hw synced with live frame grid (supports arbitrary aspect ratio & monitor switch).
         if frame_hw != self.cursor.grid_hw:
@@ -928,12 +935,50 @@ class StatefulSessionRunner:
         if self.config.pixel_pregate_max_diff > 0:
             encode_kwargs["pixel_pregate_max_diff"] = self.config.pixel_pregate_max_diff
         frame_embeds = self.vit.encode_frame(frame, **encode_kwargs)
+        h_m, w_m = int(frame_embeds.shape[0]), int(frame_embeds.shape[1])
+
+        # Compute fast pure-NumPy 32x32 pixel-cell dirty mask against last keyframe RGB to block
+        # ViT global self-attention bleed from turning tiny ~4% animations into dense keyframes (#65).
+        cur_rgb: Optional[np.ndarray] = None
+        pixel_dirty_mask: Optional[torch.Tensor] = None
+        try:
+            from PIL import Image as _PILImage
+
+            pil_img: Optional[_PILImage.Image] = None
+            if isinstance(frame, _PILImage.Image):
+                pil_img = frame.convert("RGB")
+            elif isinstance(frame, np.ndarray) and frame.ndim == 3:
+                pil_img = _PILImage.fromarray(frame.astype(np.uint8)).convert("RGB")
+            if pil_img is not None:
+                grid_w, grid_h = w_m * 32, h_m * 32
+                if pil_img.size != (grid_w, grid_h):
+                    pil_img = pil_img.resize((grid_w, grid_h), resample=_PILImage.Resampling.BICUBIC)
+                cur_rgb = np.asarray(pil_img, dtype=np.uint8)
+                if (
+                    self._last_belief_rgb is not None
+                    and self._last_belief_rgb.shape == cur_rgb.shape
+                    and not force_keyframe
+                    and not is_gop_keyframe
+                ):
+                    diff = np.abs(
+                        cur_rgb.astype(np.int16) - self._last_belief_rgb.astype(np.int16)
+                    ).max(axis=-1)
+                    # [H_m, 32, W_m, 32] -> count changed pixels (>12 RGB diff) per 32x32 cell
+                    cell_counts = (diff > 12).reshape(h_m, 32, w_m, 32).sum(axis=(1, 3))
+                    pixel_dirty_mask = torch.from_numpy(cell_counts >= 4)
+        except Exception:
+            cur_rgb = None
+            pixel_dirty_mask = None
+
         decision, tick, compacted = self.ingest_frame_embeds(
             frame_embeds=frame_embeds,
             timestamp_sec=timestamp_sec,
             is_gop_keyframe=is_gop_keyframe,
             force_keyframe=force_keyframe,
+            pixel_dirty_mask=pixel_dirty_mask,
         )
+        if cur_rgb is not None and (decision.is_keyframe or compacted or self._last_belief_rgb is None):
+            self._last_belief_rgb = cur_rgb
         if not decision.has_visual_update and not compacted and emit_heartbeat_if_clean:
             tick = self.ingest_wait_heartbeat(timestamp_sec)
         return (decision, tick, compacted)
@@ -1165,7 +1210,7 @@ class StatefulSessionRunner:
                     break
 
             # 2. Block openers / closers.
-            if next_id == self.pt.act_start_id and self.open_block != "note":
+            if next_id == self.pt.act_start_id and self.open_block not in ("note", "act"):
                 self.open_block = "act"
                 mode = "act"
                 act_tokens_in_block = 1
@@ -1209,6 +1254,7 @@ class StatefulSessionRunner:
             if next_id == self.pt.say_start_id:
                 self.open_block = "say"
                 mode = "say"
+                self._say_buffer = ""
                 soft_tokens_in_turn = 0
                 self.silence.on_real_event()
             elif self.pt.think_start_id is not None and next_id == self.pt.think_start_id:
@@ -1266,6 +1312,8 @@ class StatefulSessionRunner:
             soft_tokens_in_turn += 1
             if self.open_block in ("think", "say"):
                 self.unclosed_buffer += piece
+                if self.open_block == "say" and next_id != self.pt.say_start_id:
+                    self._say_buffer += piece
                 has_event = external_event_pending is not None and external_event_pending()
                 if has_event and soft_tokens_in_turn >= self.config.soft_budget_min:
                     at_punct = any(ch in CLAUSE_PUNCTUATION for ch in piece)
@@ -1278,10 +1326,14 @@ class StatefulSessionRunner:
             self.open_block = None
 
         gen_text = decoded_so_far if decoded_so_far else "".join(generated_pieces)
-        if stop_reason == "closed_block" and SAY_START in gen_text:
-            # Record verbatim Assistant <|say|> utterance (excluding <think>) for rich dialogue compaction.
-            say_idx = gen_text.find(SAY_START)
-            say_span = gen_text[say_idx:].strip()
+        if stop_reason == "closed_block" and mode == "say":
+            # Record verbatim Assistant <|say|> utterance (including multi-call spans) for C2 dialogue history.
+            if SAY_START in gen_text:
+                say_span = gen_text[gen_text.find(SAY_START) :].strip()
+            else:
+                say_body = self._say_buffer.strip()
+                say_span = f"{SAY_START}{say_body}{SAY_END}" if say_body else ""
+            self._say_buffer = ""
             if say_span:
                 self.dialogue_history.append(
                     f"{format_timestamp(self.last_timestamp_sec)} Assistant: {say_span}"

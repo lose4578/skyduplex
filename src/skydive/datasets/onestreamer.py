@@ -1092,6 +1092,27 @@ def wait_duration_stratum(wait_s: float) -> str:
     return WAIT_DURATION_BUCKETS_S[-1][0]
 
 
+def randomize_clip_start_ms(
+    t_vis_ms: int,
+    *,
+    min_lead_ms: int = 2_000,
+    max_lead_ms: int = 30_000,
+    rng: random.Random | None = None,
+    seed_key: str | None = None,
+) -> int:
+    """Randomize pre-roll lead duration `U(min_lead_ms, max_lead_ms)` so onset `t_vis`
+    is never pinned at a constant 30.0s shortcut (`P0-7`).
+    """
+    if t_vis_ms <= min_lead_ms:
+        return 0
+    if rng is None:
+        rng = random.Random(f"b2r_lead:{seed_key}") if seed_key is not None else random.Random()
+    hi = min(int(max_lead_ms), int(t_vis_ms))
+    lo = min(int(min_lead_ms), hi)
+    lead_ms = rng.randint(lo, hi)
+    return max(0, int(t_vis_ms) - lead_ms)
+
+
 def synthesize_positive_sequence(
     ev: CandidateEvent,
     t_vis_ms: int,
@@ -1100,10 +1121,17 @@ def synthesize_positive_sequence(
     tick_ms: int = 33,
     bitrate_tier_mbps: int = 4,
     gop_s: float = 2.0,
+    post_onset_tail_ms: int = 0,
 ) -> dict[str, Any]:
-    """Build proactive watch instruction + backoff ``<|wait|>`` + first-tick ``<|say|>``."""
+    """Build proactive watch instruction + backoff ``<|wait|>`` + first-tick ``<|say|>``.
+
+    When ``post_onset_tail_ms > 0`` (recommended ``U(500, 5000)`` per `P0-7`),
+    positive clip ``t_end_ms`` extends past ``first_say_ms`` so clip duration does
+    not leak onset timing; wait supervision continues after ``<|say|>``.
+    """
     wait_ticks = make_wait_schedule_ms(video_start_ms, t_vis_ms)
     first_say_ms = int(t_vis_ms + tick_ms)
+    t_end_ms = int(first_say_ms + max(0, int(post_onset_tail_ms)))
     wait_duration_s = max(0.0, (t_vis_ms - video_start_ms) / 1000.0)
     events: list[dict[str, Any]] = [
         {"t_ms": video_start_ms, "kind": "user", "text": ev.instruction}
@@ -1127,7 +1155,9 @@ def synthesize_positive_sequence(
         "member_path": ev.member_path,
         "t_start_ms": video_start_ms,
         "t_vis_ms": t_vis_ms,
-        "t_end_ms": first_say_ms,
+        "first_say_ms": first_say_ms,
+        "t_end_ms": t_end_ms,
+        "post_onset_tail_ms": max(0, int(post_onset_tail_ms)),
         "wait_duration_s": round(wait_duration_s, 3),
         "wait_stratum": wait_duration_stratum(wait_duration_s),
         "bitrate_tier": f"{bitrate_tier_mbps}Mbps_gop{gop_s:.1f}s",
@@ -1142,16 +1172,18 @@ def pair_stratified_wait_negatives(
     *,
     safety_margin_ms: int = 500,
     min_negative_ms: int = 500,
+    max_source_reuse: int = 2,
+    strict_unique_sources: bool = False,
     seed: int = 42,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, int]]]:
     """Pair **exact 1:1** wait-only negative clips stratified by wait duration.
 
-    Each negative clip is sampled from a positive source clip whose pre-onset
-    available span ``(t_vis - safety_margin_ms - t_start)`` is at least the
-    target wait duration (so negative durations are NOT systematically shifted
-    downward into lower strata!), truncated strictly before event onset, and
-    contains zero ``<|say|>`` events.
+    Per `P0-7`: enforces ``max_source_reuse`` (default 2; use ``1`` with
+    ``strict_unique_sources=True`` for holdout/calibration sets) across BOTH the
+    primary and fallback branches so no single long clip dominates negatives.
     """
+    if max_source_reuse < 1:
+        raise ValueError(f"max_source_reuse must be >= 1, got {max_source_reuse}")
     rng = random.Random(seed)
     by_stratum: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for pos in positives:
@@ -1164,7 +1196,17 @@ def pair_stratified_wait_negatives(
     stratum_stats: dict[str, dict[str, int]] = {}
     stratum_bounds = {name: (lo, hi) for name, lo, hi in WAIT_DURATION_BUCKETS_S}
 
-    for st_name, group in sorted(by_stratum.items()):
+    def _source_key(cand: Mapping[str, Any]) -> str:
+        # Track reuse by actual video/source clip so duplicate event rows on the same file share cap.
+        return str(cand.get("neg_source_video_path") or cand.get("video_path") or cand.get("id", ""))
+
+    # Process longest duration strata FIRST so scarce long clips satisfy long targets
+    # while abundant short strata stay within their own span without exhausting long clips.
+    ordered_strata = sorted(
+        by_stratum.items(),
+        key=lambda kv: -stratum_bounds[kv[0]][0],
+    )
+    for st_name, group in ordered_strata:
         lo_s, hi_s = stratum_bounds[st_name]
         pool_durations = [float(p["wait_duration_s"]) for p in group]
         rng.shuffle(pool_durations)
@@ -1174,16 +1216,24 @@ def pair_stratified_wait_negatives(
             target_s = pool_durations[idx]
             target_ms = int(round(target_s * 1000.0))
 
-            # Pick a source clip long enough to hold target_ms strictly pre-onset.
-            # Prefer least-reused eligible clip (preferring same stratum when eligible).
+            available = [c for c in all_sources if used_source_ids[_source_key(c)] < max_source_reuse]
+            if not available:
+                if strict_unique_sources:
+                    raise RuntimeError(
+                        f"Exhausted unique negative source clips (max_source_reuse={max_source_reuse}, "
+                        f"total_sources={len(all_sources)}, needed={len(positives)})"
+                    )
+                available = list(all_sources)
+
+            # Pick an available source clip long enough to hold target_ms strictly pre-onset.
             eligible = [
-                cand for cand in all_sources
+                cand for cand in available
                 if (int(cand["t_vis_ms"]) - safety_margin_ms - int(cand.get("t_start_ms", 0))) >= max(min_negative_ms, target_ms)
             ]
             if eligible:
                 eligible.sort(
                     key=lambda c: (
-                        used_source_ids[str(c.get("id", ""))],
+                        used_source_ids[_source_key(c)],
                         0 if c.get("wait_stratum") == st_name else 1,
                         rng.random(),
                     )
@@ -1193,19 +1243,22 @@ def pair_stratified_wait_negatives(
                 t_vis = int(src["t_vis_ms"])
                 t_end = t_start + max(min_negative_ms, target_ms)
             else:
-                # Fallback when no clip in the entire pool is longer than target_ms + margin:
-                # take the clip with maximum pre-onset span.
-                src = max(
-                    all_sources,
-                    key=lambda c: int(c["t_vis_ms"]) - safety_margin_ms - int(c.get("t_start_ms", 0)),
+                # Fallback strictly respects `available` (used_source_ids < max_source_reuse)!
+                available.sort(
+                    key=lambda c: (
+                        used_source_ids[_source_key(c)],
+                        -(int(c["t_vis_ms"]) - safety_margin_ms - int(c.get("t_start_ms", 0))),
+                        rng.random(),
+                    )
                 )
+                src = available[0]
                 t_start = int(src.get("t_start_ms", 0))
                 t_vis = int(src["t_vis_ms"])
                 t_end = t_vis - safety_margin_ms
                 if t_end <= t_start:
                     t_end = max(t_start + 100, t_vis - 100)
 
-            used_source_ids[str(src.get("id", ""))] += 1
+            used_source_ids[_source_key(src)] += 1
             # Guarantee hard invariant: negative NEVER touches event onset.
             assert t_end < t_vis, f"Negative clip from {src['id']} reached onset ({t_end} >= {t_vis})"
             actual_wait_s = round((t_end - t_start) / 1000.0, 3)
@@ -1255,6 +1308,75 @@ def pair_stratified_wait_negatives(
             "exact_stratum_match": matched_count,
         }
     return negatives, stratum_stats
+
+
+def compute_b2r_integrity_metrics(
+    positives: Sequence[Mapping[str, Any]],
+    negatives: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compute `P0-7` anti-shortcut & diversity audit metrics for a B2R split."""
+    # 1. Peak t_vis share (must be <= 0.02 to prevent 30.0s shortcut!)
+    t_vis_counts = Counter(int(p.get("t_vis_ms", -1)) for p in positives)
+    max_t_vis_val, max_t_vis_cnt = t_vis_counts.most_common(1)[0] if t_vis_counts else (-1, 0)
+    max_t_vis_share = max_t_vis_cnt / max(1, len(positives))
+
+    # 2. Unique negative source count & max reuse (prioritize true source video/ID over trimmed clip path!)
+    neg_src_counts = Counter(
+        str(n.get("video_path") or n.get("source_pos_id") or n.get("reencoded_video_path") or "")
+        for n in negatives
+    )
+    unique_neg_sources = len(neg_src_counts)
+    max_neg_reuse = neg_src_counts.most_common(1)[0][1] if neg_src_counts else 0
+
+    # 3. Exact Mann-Whitney rank AUC of `t_end_ms` separating pos (1) vs neg (0)
+    pos_ends = [float(p.get("t_end_ms", 0)) for p in positives]
+    neg_ends = [float(n.get("t_end_ms", 0)) for n in negatives]
+    if pos_ends and neg_ends:
+        # Compute tie-aware rank sum
+        tagged = [(v, 1) for v in pos_ends] + [(v, 0) for v in neg_ends]
+        tagged.sort(key=lambda x: x[0])
+        rank_sum_pos = 0.0
+        i = 0
+        while i < len(tagged):
+            j = i
+            while j < len(tagged) and tagged[j][0] == tagged[i][0]:
+                j += 1
+            avg_rank = 0.5 * (i + 1 + j)
+            for k in range(i, j):
+                if tagged[k][1] == 1:
+                    rank_sum_pos += avg_rank
+            i = j
+        n1, n0 = float(len(pos_ends)), float(len(neg_ends))
+        auc = (rank_sum_pos - n1 * (n1 + 1.0) * 0.5) / (n1 * n0)
+    else:
+        auc = 0.5
+
+    # 4. Source distribution (including UCF-Crime share)
+    src_dist = Counter(str(p.get("source_name") or "unknown").lower() for p in positives)
+    ucf_count = sum(v for k, v in src_dist.items() if "ucf" in k)
+
+    # 5. Any `<|say|>` timestamp strictly before `t_vis_ms`
+    early_say = 0
+    for p in positives:
+        tv = int(p.get("t_vis_ms", 0))
+        for ev in p.get("streaming_events", ()):
+            if ev.get("kind") == "say" and int(ev.get("t_ms", 0)) < tv:
+                early_say += 1
+
+    return {
+        "n_positives": len(positives),
+        "n_negatives": len(negatives),
+        "max_t_vis_ms": max_t_vis_val,
+        "max_t_vis_share": round(max_t_vis_share, 4),
+        "unique_neg_sources": unique_neg_sources,
+        "max_neg_source_reuse": max_neg_reuse,
+        "t_end_auc": round(auc, 4),
+        "t_end_auc_abs_dev_from_0_5": round(abs(auc - 0.5), 4),
+        "early_say_before_t_vis": early_say,
+        "ucf_crime_pos_count": ucf_count,
+        "ucf_crime_pos_share": round(ucf_count / max(1, len(positives)), 4),
+        "source_distribution": dict(src_dist),
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -202,18 +202,33 @@ def _run_chained_desktop_session(
     max_wall_s: float = 52.0,
     max_ticks_per_subtask: int = 8,
     seed: int = 42,
+    continuous_30fps: bool = False,
+    compaction_mode: str = "c2_watermark_rich_dialogue",
+    max_uninterrupted_tokens: int = 160,
+    model_family: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
+    force_corner_anchors: bool = False,
 ) -> Dict[str, Any]:
     """Run one unbroken persistent-KV chained multi-task desktop session at strict 1.0x wall-clock."""
     import torch
-    from skydive.eval.batch0_eval import _execute_playwright_action, make_g3_gate_config
+    from skydive.demo.continuous_capture import ContinuousDemoRecorder, execute_playwright_action_smooth
+    from skydive.eval.batch0_eval import (
+        _crop_image_for_zoom,
+        _execute_playwright_action,
+        make_g3_gate_config,
+        resolve_eval_model_family_and_effort,
+    )
     from skydive.farm.apps.server import DeterministicAppServer
-    from skydive.protocol.ir import CoordConfig, CoordFormat, CoordOrder
+    from skydive.protocol.ir import ActionType, CoordConfig, CoordFormat, CoordOrder
+    from skydive.runner.compaction import CompactionConfig
     from skydive.runner.stateful_runner import RunnerConfig, StatefulSessionRunner
 
     grid_hw = (22, 40)
     width, height = 1280, 704
     coord_cfg = CoordConfig(CoordFormat.NORM_1000, CoordOrder.XY)
     gcfg = make_g3_gate_config()
+    gcfg.force_corner_anchors = bool(force_corner_anchors)
+    fam, eff = resolve_eval_model_family_and_effort(model, model_family, reasoning_effort)  # type: ignore[arg-type]
 
     if frames_dir.exists():
         shutil.rmtree(frames_dir)
@@ -224,17 +239,43 @@ def _run_chained_desktop_session(
     frame_counter = 0
 
     with DeterministicAppServer(app_id, seed=seed, simulate_latency=True) as srv:
-        page = browser.new_page(viewport={"width": width, "height": height})
+        recorder: Optional[ContinuousDemoRecorder] = None
+        if continuous_30fps:
+            recorder = ContinuousDemoRecorder(browser, frames_dir=frames_dir, width=width, height=height)
+            page = recorder.page
+        else:
+            page = browser.new_page(viewport={"width": width, "height": height})
+
         page.goto(srv.base_url, wait_until="domcontentloaded")
-        page.wait_for_timeout(150)
+        try:
+            page.wait_for_function(
+                """() => {
+                    const ov = document.getElementById('loading-overlay');
+                    if (ov && ov.classList.contains('open')) return false;
+                    const txt = (document.body.innerText || '').trim();
+                    if (!txt || txt.startsWith('Loading')) return false;
+                    return document.querySelectorAll('table tbody tr, .kanban-card, .issue-card, .pr-item, .email-item, .product-card, button').length > 2;
+                }""",
+                timeout=4000,
+            )
+        except Exception:
+            pass
+        page.wait_for_timeout(160)
+
+        def _grab_clean_rgb() -> Image.Image:
+            if recorder is not None:
+                return recorder.grab_clean_rgb()
+            return Image.open(io.BytesIO(page.screenshot(type="png"))).convert("RGB")
 
         def _snap_and_record(t_base: float, tag: str) -> Tuple[Image.Image, str, float]:
             nonlocal frame_counter
-            img = Image.open(io.BytesIO(page.screenshot(type="png"))).convert("RGB")
+            img = _grab_clean_rgb()
             t_s = round(time.monotonic() - t_base, 4)
-            p = _save_png(img, frames_dir / f"sf_{frame_counter:04d}_{tag}.png")
+            prefix = "vit" if recorder is not None else "sf"
+            p = _save_png(img, frames_dir / f"{prefix}_{frame_counter:04d}_{tag}.png")
             frame_counter += 1
-            screen_frames.append({"t_s": t_s, "png": p, "tag": tag})
+            if recorder is None:
+                screen_frames.append({"t_s": t_s, "png": p, "tag": tag})
             return img, p, t_s
 
         runner = StatefulSessionRunner(
@@ -246,14 +287,20 @@ def _run_chained_desktop_session(
                 grid_hw=grid_hw,
                 coord_config=coord_cfg,
                 gate_config=gcfg,
-                max_uninterrupted_tokens=48,
+                compaction_config=CompactionConfig(compaction_mode=compaction_mode),  # type: ignore[arg-type]
+                max_uninterrupted_tokens=int(max_uninterrupted_tokens),
+                model_family=fam,
+                reasoning_effort=eff,
             ),
         )
 
         # Warmup GPU sync before wall-clock start so t=0.000s starts right on session boot
         if torch.cuda.is_available():
             torch.cuda.synchronize()
-        t0_wall = time.monotonic()
+        if recorder is not None:
+            t0_wall = recorder.start()
+        else:
+            t0_wall = time.monotonic()
 
         cur_sub_idx = 0
         cur_tmpl = subtasks[cur_sub_idx]
@@ -264,6 +311,8 @@ def _run_chained_desktop_session(
         s3_injected = False
 
         f0, f0_png, t_f0 = _snap_and_record(t0_wall, "init")
+        last_captured_img: Image.Image = f0
+        just_zoomed = False
         tv0 = time.perf_counter()
         emb0 = vit.encode_frame(f0, target_size=(width, height))
         if torch.cuda.is_available():
@@ -290,6 +339,7 @@ def _run_chained_desktop_session(
         cum_vis_dense = 880
         num_disp = 0
         num_rej = 0
+        num_compactions = 0
         prev_click_xy: Optional[Tuple[float, float]] = None
         tick_i = 0
 
@@ -313,9 +363,13 @@ def _run_chained_desktop_session(
                 and subtask_tick_count == 1
             ):
                 srv.perturb({"kind": "s3_modal", "template_id": inject_s3_modal_id})
+                try:
+                    page.wait_for_function("() => document.querySelector('.modal-backdrop.open') !== null", timeout=1500)
+                except Exception:
+                    pass
+                t_ev = round(time.monotonic() - t0_wall, 4)
                 page.wait_for_timeout(120)
                 s3_injected = True
-                t_ev = round(time.monotonic() - t0_wall, 4)
                 injected_event_this_tick = {
                     "t_s": t_ev,
                     "kind": "s3_modal",
@@ -332,32 +386,58 @@ def _run_chained_desktop_session(
             vit_ms = vit_ms0
             extend_ms = extend_ms0
             frame_png = f0_png
+            kv_before_tick = int(runner.seq_len)
+            compacted_this_tick = False
 
             if tick_i > 0:
-                cur_img, frame_png, t_tick_start_s = _snap_and_record(t0_wall, f"t{tick_i:02d}_in")
-                tv = time.perf_counter()
-                cur_emb = vit.encode_frame(cur_img, target_size=(width, height))
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
-                vit_ms = (time.perf_counter() - tv) * 1000.0
-
-                te = time.perf_counter()
-                dec, tick_built, _ = runner.ingest_frame_embeds(cur_emb, timestamp_sec=t_tick_start_s)
-                is_kf = bool(dec.is_keyframe)
-                quad_coords = [(int(r), int(c)) for r, c in dec.quad_coords]
-                dirty_ratio = float(dec.dirty_ratio)
-                if dec.has_visual_update and tick_built is not None:
-                    vis_fed = len(tick_built.visual_coords)
-                    mod4_pad = int(tick_built.pad_count)
-                else:
-                    runner.ingest_wait_heartbeat(t_tick_start_s)
+                if just_zoomed and injected_event_this_tick is None:
+                    just_zoomed = False
+                    vit_ms = 0.0
+                    extend_ms = 0.0
                     vis_fed = 0
                     mod4_pad = 0
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
-                extend_ms = (time.perf_counter() - te) * 1000.0
-                cum_vis_fed += vis_fed
-                cum_vis_dense += 880
+                else:
+                    just_zoomed = False
+                    cur_img, frame_png, t_tick_start_s = _snap_and_record(t0_wall, f"t{tick_i:02d}_in")
+                    last_captured_img = cur_img
+                    tv = time.perf_counter()
+                    cur_emb = vit.encode_frame(cur_img, target_size=(width, height))
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                    vit_ms = (time.perf_counter() - tv) * 1000.0
+
+                    te = time.perf_counter()
+                    dec, tick_built, did_compact = runner.ingest_frame_embeds(cur_emb, timestamp_sec=t_tick_start_s)
+                    if did_compact:
+                        compacted_this_tick = True
+                        num_compactions += 1
+                        user_events_log.append(
+                            {
+                                "t_s": round(time.monotonic() - t0_wall, 4),
+                                "kind": "kv_compact",
+                                "kv_before": kv_before_tick,
+                                "kv_after": int(runner.seq_len),
+                                "label_zh": f"主动 KV 压缩（{kv_before_tick} → {int(runner.seq_len)}）",
+                            }
+                        )
+                    is_kf = bool(dec.is_keyframe)
+                    quad_coords = [(int(r), int(c)) for r, c in dec.quad_coords]
+                    dirty_ratio = float(dec.dirty_ratio)
+                    if did_compact:
+                        vis_fed = 880
+                        mod4_pad = 0
+                    elif dec.has_visual_update and tick_built is not None:
+                        vis_fed = len(tick_built.visual_coords)
+                        mod4_pad = int(tick_built.pad_count)
+                    else:
+                        runner.ingest_wait_heartbeat(t_tick_start_s)
+                        vis_fed = 0
+                        mod4_pad = 0
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                    extend_ms = (time.perf_counter() - te) * 1000.0
+                    cum_vis_fed += vis_fed
+                    cum_vis_dense += 880
 
             pre_act_embeds = runner.last_seen_frame_embeds
 
@@ -377,6 +457,8 @@ def _run_chained_desktop_session(
             mode_badge, think_text, cmd_text = _extract_think_and_act(out.generated_text)
 
             click_xy: Optional[Tuple[float, float]] = None
+            zoom_bbox_norm: Optional[List[float]] = None
+            resolved_action_type: Optional[str] = str(out.parsed_action.action_type) if out.parsed_action else None
             guard_status: Optional[str] = None
             guard_delta: Optional[float] = None
             ack_text: Optional[str] = None
@@ -385,79 +467,152 @@ def _run_chained_desktop_session(
             t_guard_end_s: Optional[float] = None
             post_frame_png: Optional[str] = None
             t_post_frame_s: Optional[float] = None
+            actual_wait_sec = 0.0
 
             if out.stop_reason == "act_closed" and out.parsed_action is not None:
-                act = out.parsed_action
-                if act.x is not None and act.y is not None:
-                    click_xy = (float(act.x), float(act.y))
-
-                tg0 = time.perf_counter()
-                t_guard_start_s = round(time.monotonic() - t0_wall, 4)
-
-                # Live S1 layout shift during the +16.7ms fresh-frame guard window (once in Session B)
-                if (
-                    inject_s1_on_subtask is not None
-                    and not s1_injected
-                    and cur_sub_idx == inject_s1_on_subtask
-                    and act.has_point
-                ):
-                    srv.perturb({"kind": "s1_shift", "height_px": 72})
-                    s1_injected = True
+                raw_step = out.parsed_action
+                if raw_step.action_type == ActionType.ZOOM.value and raw_step.bbox is not None:
+                    tg0 = time.perf_counter()
+                    t_guard_start_s = round(time.monotonic() - t0_wall, 4)
+                    crop_img = _crop_image_for_zoom(last_captured_img, raw_step.bbox)
+                    zoom_emb = vit.encode_frame(crop_img)
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                    t_zoom_s = round(time.monotonic() - t0_wall, 4)
+                    zoom_tick = runner.ingest_zoom_observation(
+                        zoom_embeds=zoom_emb,
+                        bbox=raw_step.bbox,
+                        timestamp_sec=t_zoom_s,
+                    )
+                    zoom_vis_tok = len(zoom_tick.visual_coords)
+                    cum_vis_fed += zoom_vis_tok
+                    zoom_bbox_norm = list(runner.active_zoom_bbox) if runner.active_zoom_bbox else None
+                    guard_status = "zoom_ready"
+                    ack_text = f"[ack: zoom_ready bbox=({','.join(str(int(round(c * 1000))) if max(abs(x) for x in raw_step.bbox) <= 1.0 else str(int(round(c))) for c in raw_step.bbox)})]"
+                    guard_ms = (time.perf_counter() - tg0) * 1000.0
+                    t_guard_end_s = round(time.monotonic() - t0_wall, 4)
+                    just_zoomed = True
                     user_events_log.append(
                         {
-                            "t_s": round(time.monotonic() - t0_wall, 4),
-                            "kind": "s1_shift",
-                            "label_zh": "实时 S1 布局漂移 (+72px) 触发护栏拦截",
+                            "t_s": t_zoom_s,
+                            "kind": "zoom_observation",
+                            "bbox_norm": zoom_bbox_norm,
+                            "label_zh": f"主动局部放大采样（+{zoom_vis_tok} tok）",
                         }
                     )
-                    page.wait_for_timeout(40)
                 else:
-                    page.wait_for_timeout(17)
+                    if str(raw_step.action_type).startswith("zoom_") and runner.active_zoom_bbox is not None:
+                        zoom_bbox_norm = list(runner.active_zoom_bbox)
+                    try:
+                        act = runner.resolve_action_to_global(raw_step)
+                    except RuntimeError:
+                        act = raw_step
+                    resolved_action_type = str(raw_step.action_type)
+                    if act.x is not None and act.y is not None:
+                        click_xy = (float(act.x), float(act.y))
 
-                fresh_img = Image.open(io.BytesIO(page.screenshot(type="png"))).convert("RGB")
-                fresh_emb = vit.encode_frame(fresh_img, target_size=(width, height))
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
-                t_guard_s = round(time.monotonic() - t0_wall, 4)
+                    if act.action_type in (ActionType.TERMINATE.value, ActionType.REFUSE.value):
+                        guard_status = str(act.action_type)
+                    else:
+                        tg0 = time.perf_counter()
+                        t_guard_start_s = round(time.monotonic() - t0_wall, 4)
 
-                gdec = runner.guard.evaluate(
-                    step=act,
-                    timestamp_sec=t_guard_s,
-                    pre_act_embeds=pre_act_embeds,
-                    fresh_embeds=fresh_emb,
-                    user_input_pending=False,
-                )
-                guard_status = str(gdec.status.value)
-                guard_delta = float(gdec.max_target_cos_dist)
-                ack_text = str(gdec.ack_text)
-                guard_ms = (time.perf_counter() - tg0) * 1000.0
-                t_guard_end_s = round(time.monotonic() - t0_wall, 4)
+                        # Live S1 layout shift during the +16.7ms fresh-frame guard window (once in Session B)
+                        if (
+                            inject_s1_on_subtask is not None
+                            and not s1_injected
+                            and cur_sub_idx == inject_s1_on_subtask
+                            and act.has_point
+                        ):
+                            srv.perturb({"kind": "s1_shift", "height_px": 72})
+                            try:
+                                page.wait_for_function("() => document.querySelector('.s1-banner.open') !== null", timeout=1500)
+                            except Exception:
+                                pass
+                            t_s1_ev = round(time.monotonic() - t0_wall, 4)
+                            s1_injected = True
+                            user_events_log.append(
+                                {
+                                    "t_s": t_s1_ev,
+                                    "kind": "s1_shift",
+                                    "label_zh": "实时 S1 布局漂移 (+72px) 触发护栏拦截",
+                                }
+                            )
+                            page.wait_for_timeout(40)
+                        else:
+                            page.wait_for_timeout(17)
 
-                if gdec.dispatched:
-                    num_disp += 1
-                    _execute_playwright_action(page, act, width, height)
-                    page.wait_for_timeout(110)
-                    if act.has_point:
-                        runner.gate.register_action_target(
-                            timestamp_ms=t_guard_s * 1000.0,
-                            norm_xy=(float(act.x or 0.5), float(act.y or 0.5)),
+                        fresh_img = _grab_clean_rgb()
+                        last_captured_img = fresh_img
+                        fresh_emb = vit.encode_frame(fresh_img, target_size=(width, height))
+                        if torch.cuda.is_available():
+                            torch.cuda.synchronize()
+                        t_guard_s = round(time.monotonic() - t0_wall, 4)
+
+                        gdec = runner.guard.evaluate(
+                            step=act,
+                            timestamp_sec=t_guard_s,
+                            pre_act_embeds=pre_act_embeds,
+                            fresh_embeds=fresh_emb,
+                            user_input_pending=False,
                         )
-                    runner.ingest_action_ack(t_guard_s, gdec)
-                    _, post_frame_png, t_post_frame_s = _snap_and_record(t0_wall, f"t{tick_i:02d}_post")
-                    prev_click_xy = click_xy
+                        guard_status = str(gdec.status.value)
+                        guard_delta = float(gdec.max_target_cos_dist)
+                        ack_text = str(gdec.ack_text)
+                        guard_ms = (time.perf_counter() - tg0) * 1000.0
+                        t_guard_end_s = round(time.monotonic() - t0_wall, 4)
+
+                        if gdec.dispatched:
+                            num_disp += 1
+                            prev_fp = srv.get_fingerprint()
+                            if recorder is not None:
+                                execute_playwright_action_smooth(page, act, width, height, recorder=recorder)
+                            else:
+                                _execute_playwright_action(page, act, width, height)
+                            page.wait_for_timeout(80)
+                            # P0-8: short async verify poll so async API writes settle cleanly
+                            for _ in range(6):
+                                if cur_tmpl.verify(cur_init_state, srv.get_state()) or srv.get_fingerprint() != prev_fp:
+                                    break
+                                page.wait_for_timeout(35)
+                            if act.has_point:
+                                runner.gate.register_action_target(
+                                    timestamp_ms=t_guard_s * 1000.0,
+                                    norm_xy=(float(act.x or 0.5), float(act.y or 0.5)),
+                                )
+                            post_img, post_frame_png, t_post_frame_s = _snap_and_record(t0_wall, f"t{tick_i:02d}_post")
+                            last_captured_img = post_img
+                            post_emb = vit.encode_frame(post_img, target_size=(width, height))
+                            if torch.cuda.is_available():
+                                torch.cuda.synchronize()
+                            # P1-6: update runner's post-action visual anchor to post_emb
+                            runner.ingest_action_ack(t_guard_s, gdec, fresh_frame_embeds=post_emb)
+                            prev_click_xy = click_xy
+                        else:
+                            num_rej += 1
+                            f_gate = runner.gate.step(fresh_emb, timestamp_sec=t_guard_s)
+                            runner.ingest_action_ack(
+                                t_guard_s,
+                                gdec,
+                                quad_coords=f_gate.quad_coords or None,
+                                visual_embeds=f_gate.visual_embeds,
+                                fresh_frame_embeds=fresh_emb,
+                            )
+                            post_img, post_frame_png, t_post_frame_s = _snap_and_record(t0_wall, f"t{tick_i:02d}_rej")
+                            last_captured_img = post_img
+            elif out.stop_reason in ("wait", "sleep") or out.mode in ("wait", "sleep"):
+                pre_wait_passed = bool(cur_tmpl.verify(cur_init_state, srv.get_state()))
+                rem_wall = max(0.0, max_wall_s - (time.monotonic() - t0_wall))
+                if pre_wait_passed:
+                    actual_wait_sec = 0.0
+                elif out.stop_reason == "sleep" or out.mode == "sleep":
+                    actual_wait_sec = min(0.5, rem_wall)
                 else:
-                    num_rej += 1
-                    f_gate = runner.gate.step(fresh_emb, timestamp_sec=t_guard_s)
-                    runner.ingest_action_ack(
-                        t_guard_s,
-                        gdec,
-                        quad_coords=f_gate.quad_coords or None,
-                        visual_embeds=f_gate.visual_embeds,
-                    )
-                    _, post_frame_png, t_post_frame_s = _snap_and_record(t0_wall, f"t{tick_i:02d}_rej")
-            elif out.mode == "wait":
-                # Real streaming wait-backoff sleep so wall clock flows naturally when idle
-                time.sleep(0.25)
+                    bo_idx = min(runner.silence._backoff_idx, len(runner.silence.schedule_sec) - 1)
+                    wait_sec = float(runner.silence.schedule_sec[bo_idx])
+                    actual_wait_sec = min(wait_sec, 1.5, rem_wall)
+                if actual_wait_sec > 0.0:
+                    time.sleep(actual_wait_sec)
 
             turn_total_ms = (time.perf_counter() - t_turn_wall_start) * 1000.0
             t_turn_end_s = round(time.monotonic() - t0_wall, 4)
@@ -466,14 +621,7 @@ def _run_chained_desktop_session(
             # Verify current subtask completion
             cur_state = srv.get_state()
             subtask_passed = bool(cur_tmpl.verify(cur_init_state, cur_state))
-            cur_bo_ms = int(
-                round(
-                    runner.silence.schedule_sec[
-                        min(runner.silence._backoff_idx, len(runner.silence.schedule_sec) - 1)
-                    ]
-                    * 1000.0
-                )
-            )
+            cur_bo_ms = int(round(actual_wait_sec * 1000.0)) if (out.stop_reason in ("wait", "sleep") or out.mode in ("wait", "sleep")) else 0
 
             ticks_log.append(
                 {
@@ -501,17 +649,20 @@ def _run_chained_desktop_session(
                     "mod4_pad_count": mod4_pad,
                     "mrope_cursor_s": int(runner.cursor.cursor),
                     "kv_len": int(runner.seq_len),
+                    "compacted": compacted_this_tick,
                     "backoff_ms": cur_bo_ms,
                     "token_stream": token_stream,
                     "num_gen_tokens": n_gen,
                     "raw_out_str": out.generated_text,
+                    "stop_reason": out.stop_reason,
                     "mode": out.mode,
                     "mode_badge": mode_badge,
                     "think_text": think_text,
                     "action_cmd": cmd_text,
-                    "action_type": str(out.parsed_action.action_type) if out.parsed_action else None,
+                    "action_type": resolved_action_type,
                     "click_xy_norm": list(click_xy) if click_xy else None,
                     "prev_click_xy_norm": list(prev_click_xy) if prev_click_xy else None,
+                    "zoom_bbox_norm": zoom_bbox_norm,
                     "guard_status": guard_status,
                     "guard_delta": round(guard_delta, 4) if guard_delta is not None else None,
                     "ack_text": ack_text,
@@ -527,6 +678,8 @@ def _run_chained_desktop_session(
 
             # Advance to next chained subtask via LIVE streaming user input (ZERO KV reset!)
             if subtask_passed or subtask_tick_count >= max_ticks_per_subtask:
+                runner.complete_goal(cur_tmpl.goal)
+                just_zoomed = False
                 subtask_results.append(
                     {
                         "template_id": cur_tmpl.template_id,
@@ -551,7 +704,19 @@ def _run_chained_desktop_session(
                     cur_tmpl = subtasks[cur_sub_idx]
                     cur_init_state = srv.get_state()
                     t_usr = round(time.monotonic() - t0_wall, 4)
+                    kv_pre_usr = int(runner.seq_len)
                     runner.ingest_user_input(timestamp_sec=t_usr, user_text=cur_tmpl.goal)
+                    if int(runner.seq_len) < kv_pre_usr:
+                        num_compactions += 1
+                        user_events_log.append(
+                            {
+                                "t_s": t_usr,
+                                "kind": "kv_compact",
+                                "kv_before": kv_pre_usr,
+                                "kv_after": int(runner.seq_len),
+                                "label_zh": f"目标切换主动 KV 压缩（{kv_pre_usr} → {int(runner.seq_len)}）",
+                            }
+                        )
                     user_events_log.append(
                         {
                             "t_s": t_usr,
@@ -574,8 +739,13 @@ def _run_chained_desktop_session(
 
         # Final clean screen snapshot at end of session
         _snap_and_record(t0_wall, "end")
-        session_wall_dur_s = round(time.monotonic() - t0_wall, 4)
-        page.close()
+        t_end_wall = time.monotonic()
+        session_wall_dur_s = round(t_end_wall - t0_wall, 4)
+        continuous_video_meta: Optional[Dict[str, Any]] = None
+        if recorder is not None:
+            continuous_video_meta = recorder.stop(t_end_wall=t_end_wall)
+        else:
+            page.close()
 
     n_passed = sum(1 for r in subtask_results if r["passed"])
     saved_pct = 100.0 * (1.0 - (cum_vis_fed / float(max(1, cum_vis_dense))))
@@ -595,6 +765,7 @@ def _run_chained_desktop_session(
         "num_ticks": len(ticks_log),
         "num_dispatched": num_disp,
         "num_rejected": num_rej,
+        "num_compactions": num_compactions,
         "subtasks_passed": n_passed,
         "subtasks_total": len(subtasks),
         "subtask_results": subtask_results,
@@ -602,6 +773,9 @@ def _run_chained_desktop_session(
         "cum_vis_fed": cum_vis_fed,
         "cum_vis_dense": cum_vis_dense,
         "vis_saved_pct": round(saved_pct, 2),
+        "capture_mode": "continuous_30fps" if continuous_30fps else "discrete",
+        "continuous_video": continuous_video_meta,
+        "num_captured_frames": int(round(session_wall_dur_s * FPS)) if continuous_30fps else len(screen_frames),
         "screen_frames": screen_frames,
         "user_events": user_events_log,
         "ticks": ticks_log,
@@ -611,13 +785,14 @@ def _run_chained_desktop_session(
 def _warmup_triton_and_vit(model: Any, tokenizer: Any, pt: Any, vit: Any) -> None:
     """Warm up Triton FLA Gated DeltaNet kernels + ViT once BEFORE starting wall-clock timers."""
     import torch
-    from skydive.eval.batch0_eval import make_g3_gate_config
+    from skydive.eval.batch0_eval import make_g3_gate_config, resolve_eval_model_family_and_effort
     from skydive.protocol.ir import CoordConfig, CoordFormat, CoordOrder
     from skydive.runner.compaction import CompactionConfig
     from skydive.runner.stateful_runner import RunnerConfig, StatefulSessionRunner
 
     print("[Warmup] Running 1-tick GPU/Triton warmup before wall-clock capture...", flush=True)
     t0 = time.perf_counter()
+    fam, eff = resolve_eval_model_family_and_effort(model)
     dummy = Image.new("RGB", (1280, 704), (16, 20, 28))
     emb = vit.encode_frame(dummy, target_size=(1280, 704))
     r = StatefulSessionRunner(
@@ -629,7 +804,10 @@ def _warmup_triton_and_vit(model: Any, tokenizer: Any, pt: Any, vit: Any) -> Non
             grid_hw=(22, 40),
             coord_config=CoordConfig(CoordFormat.NORM_1000, CoordOrder.XY),
             gate_config=make_g3_gate_config(),
+            compaction_config=CompactionConfig(compaction_mode="c2_watermark_rich_dialogue"),
             max_uninterrupted_tokens=4,
+            model_family=fam,
+            reasoning_effort=eff,
         ),
     )
     r.start_session(initial_frame_embeds=emb, timestamp_sec=0.0, user_goal="Warmup")
@@ -646,16 +824,28 @@ def capture_demo4_long_horizon(
     traces_dir: Path,
     model_label: str = "SkyDuplex-4B (Qwen3.5-4B)",
     trace_filename: str = "demo4_trace.json",
+    continuous_30fps: bool = False,
+    compaction_mode: str = "c2_watermark_rich_dialogue",
+    max_uninterrupted_tokens: int = 160,
+    model_family: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
+    force_corner_anchors: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Capture Demo 4: two continuous strict-1.0x persistent-KV chained desktop sessions."""
     import torch
     from playwright.sync_api import sync_playwright
-    from skydive.eval.batch0_eval import load_eval_model_and_vit
+    from skydive.eval.batch0_eval import detect_checkpoint_corner_anchors, load_eval_model_and_vit
     from skydive.farm.tasks.templates import EVAL_TEMPLATES, TRAIN_TEMPLATES
 
     tmpl_by_id = {t.template_id: t for t in (list(EVAL_TEMPLATES) + list(TRAIN_TEMPLATES))}
     exec_path = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
     model, tokenizer, pt, vit = load_eval_model_and_vit(ckpt_5b, base_model_path=base_model)
+    use_corners = (
+        bool(force_corner_anchors)
+        if force_corner_anchors is not None
+        else detect_checkpoint_corner_anchors(ckpt_5b, model=model)
+    )
+    print(f"[Demo4 GateConfig] force_corner_anchors={use_corners}", flush=True)
     _warmup_triton_and_vit(model, tokenizer, pt, vit)
 
     with sync_playwright() as pw:
@@ -685,6 +875,12 @@ def capture_demo4_long_horizon(
                 max_wall_s=36.0,
                 max_ticks_per_subtask=8,
                 seed=42,
+                continuous_30fps=continuous_30fps,
+                compaction_mode=compaction_mode,
+                max_uninterrupted_tokens=max_uninterrupted_tokens,
+                model_family=model_family,
+                reasoning_effort=reasoning_effort,
+                force_corner_anchors=use_corners,
             )
 
             # Session B: Complex web app CRM (7 chained multi-step goals + live S1 shift guard rejection + live S3 modal)
@@ -716,6 +912,12 @@ def capture_demo4_long_horizon(
                 max_wall_s=48.0,
                 max_ticks_per_subtask=8,
                 seed=42,
+                continuous_30fps=continuous_30fps,
+                compaction_mode=compaction_mode,
+                max_uninterrupted_tokens=max_uninterrupted_tokens,
+                model_family=model_family,
+                reasoning_effort=reasoning_effort,
+                force_corner_anchors=use_corners,
             )
         finally:
             browser.close()
@@ -760,6 +962,7 @@ def _run_long_video_realtime_clip(
     b2r_sys_prompt: str,
     max_clip_s: float = 30.0,
     video_fps: int = 15,
+    uniform_poll_s: Optional[float] = 0.5,
 ) -> Dict[str, Any]:
     """Run one natural video clip at TRUE 1.0x wall-clock time while streaming real GPU inference."""
     import torch
@@ -902,9 +1105,13 @@ def _run_long_video_realtime_clip(
                 min(runner.silence._backoff_idx, len(runner.silence.schedule_sec) - 1)
             ]
         )
-        # Keep real-time visual cadence responsive (0.5s visual poll, backoff reflected on clean heartbeats up to 1.0s)
-        cadence_s = 0.5 if (vis_fed > 0 or triggered) else min(1.0, max(0.5, cur_bo_s))
-        next_poll_s = (time.monotonic() - t0_wall) + cadence_s
+        if uniform_poll_s is not None:
+            # Uniform 2.0 FPS live cadence matching Tier A B2R uniform-tick training & eval
+            next_poll_s = (tick_i + 1) * float(uniform_poll_s)
+        else:
+            # Keep real-time visual cadence responsive (0.5s visual poll, backoff reflected on clean heartbeats up to 1.0s)
+            cadence_s = 0.5 if (vis_fed > 0 or triggered) else min(1.0, max(0.5, cur_bo_s))
+            next_poll_s = (time.monotonic() - t0_wall) + cadence_s
 
         turn_total_ms = (time.perf_counter() - t_turn_start) * 1000.0
         t_turn_end_s = round(time.monotonic() - t0_wall, 4)
@@ -1073,6 +1280,8 @@ def capture_demo5_long_natural_video(
     traces_dir: Path,
     model_label: str = "SkyDuplex-4B (Qwen3.5-4B)",
     trace_filename: str = "demo5_trace.json",
+    neg_clip_id: Optional[str] = None,
+    pos_clip_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Screen 20_40s B2R holdout clips, then capture Clip A (25-30s neg) & Clip B (25-30s pos) at true 1.0x."""
     import torch
@@ -1080,10 +1289,18 @@ def capture_demo5_long_natural_video(
 
     b2r_sys_prompt = "You are Skydive, a real-time full-duplex proactive visual assistant."
     rows = [json.loads(line) for line in b2r_holdout_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
-    s20_negs = [r for r in rows if r.get("wait_stratum") == "20_40s" and r.get("sample_role") != "positive"]
+    row_by_id = {str(r["id"]): r for r in rows}
+    s20_negs_all = [r for r in rows if r.get("wait_stratum") == "20_40s" and r.get("sample_role") != "positive"]
     s20_poss = [r for r in rows if r.get("wait_stratum") == "20_40s" and r.get("sample_role") == "positive"]
-    # Prefer longest wait_only_negative clips (25-29.5s) first
-    s20_negs.sort(key=lambda r: -float(r.get("t_end_ms", 0)))
+    # Prefer longest wait_only_negative clips (20-29.5s) first, deduplicated by underlying video source
+    s20_negs_all.sort(key=lambda r: -float(r.get("t_end_ms", 0)))
+    seen_neg_vids: set = set()
+    s20_negs: List[Dict[str, Any]] = []
+    for r in s20_negs_all:
+        vk = str(r.get("reencoded_video_path") or r.get("video_path") or r["id"])
+        if vk not in seen_neg_vids:
+            seen_neg_vids.add(vk)
+            s20_negs.append(r)
     # Prefer 20-26s positive clips first (then 30s) so onset + post-onset fits cleanly in ~25-32s
     s20_poss.sort(key=lambda r: (0 if float(r.get("t_vis_ms", 30000)) <= 26000 else 1, -float(r.get("t_vis_ms", 0))))
 
@@ -1094,45 +1311,59 @@ def capture_demo5_long_natural_video(
     model, tokenizer, pt, vit = load_eval_model_and_vit(ckpt_nob3, base_model_path=base_model)
     _warmup_triton_and_vit(model, tokenizer, pt, vit)
 
-    # 1. Pick a 25-30s wait-only negative clip with 0 false triggers
+    # 1. Pick a 20-30s wait-only negative clip with 0 false triggers (or use pinned ID)
     chosen_neg_row: Optional[Dict[str, Any]] = None
     chosen_neg_mp4: Optional[Path] = None
-    for cand in s20_negs[:12]:
-        mp4 = _extract_b2r_clip_mp4(cand, b2r_root, mp4_cache)
-        if mp4 is None:
-            continue
-        res = _quick_screen_b2r_clip(cand, mp4, model, tokenizer, pt, vit, scr_tmp, b2r_sys_prompt)
-        print(f"[Demo5 screen NEG] {cand['id']} dur={res.get('t_end_s')} trig={res.get('num_trig')}", flush=True)
-        if res.get("ok") and res.get("num_trig", 1) == 0:
-            chosen_neg_row = cand
-            chosen_neg_mp4 = mp4
-            break
+    if neg_clip_id:
+        if neg_clip_id not in row_by_id:
+            raise ValueError(f"Pinned neg_clip_id not found in {b2r_holdout_jsonl}: {neg_clip_id}")
+        chosen_neg_row = row_by_id[neg_clip_id]
+        chosen_neg_mp4 = _extract_b2r_clip_mp4(chosen_neg_row, b2r_root, mp4_cache)
+        print(f"[Demo5 pinned NEG] {neg_clip_id} -> {chosen_neg_mp4}", flush=True)
+    else:
+        for cand in s20_negs[:24]:
+            mp4 = _extract_b2r_clip_mp4(cand, b2r_root, mp4_cache)
+            if mp4 is None:
+                continue
+            res = _quick_screen_b2r_clip(cand, mp4, model, tokenizer, pt, vit, scr_tmp, b2r_sys_prompt)
+            print(f"[Demo5 screen NEG] {cand['id']} dur={res.get('t_end_s')} trig={res.get('num_trig')}", flush=True)
+            if res.get("ok") and res.get("num_trig", 1) == 0:
+                chosen_neg_row = cand
+                chosen_neg_mp4 = mp4
+                break
 
-    # 2. Pick a 20-40s positive clip that waits silently a long stretch & triggers closest to GT t_vis
+    # 2. Pick a 20-40s positive clip that waits silently a long stretch & triggers closest to GT t_vis (or use pinned ID)
     chosen_pos_row: Optional[Dict[str, Any]] = None
     chosen_pos_mp4: Optional[Path] = None
-    best_pos_score = (9999.0, 9999.0)
-    for cand in s20_poss[:24]:
-        mp4 = _extract_b2r_clip_mp4(cand, b2r_root, mp4_cache)
-        if mp4 is None:
-            continue
-        res = _quick_screen_b2r_clip(cand, mp4, model, tokenizer, pt, vit, scr_tmp, b2r_sys_prompt)
-        print(
-            f"[Demo5 screen POS] {cand['id']} t_vis={res.get('t_vis_s')} trig_s={res.get('first_trig_s')} "
-            f"abs_dt={res.get('abs_dt'):.2f} txt={res.get('first_trig_txt')}",
-            flush=True,
-        )
-        if res.get("ok") and res.get("first_trig_s") is not None:
-            # Strongly prefer clips that waited >= 8s before triggering & emitted <|say|>, then closest to GT t_vis
-            has_say = "<|say|>" in str(res.get("first_trig_txt") or "")
-            early_pen = (0.0 if res["first_trig_s"] >= 8.0 else (10.0 - res["first_trig_s"])) + (0.0 if has_say else 5.0)
-            score = (early_pen, res["abs_dt"])
-            if score < best_pos_score:
-                best_pos_score = score
-                chosen_pos_row = cand
-                chosen_pos_mp4 = mp4
-                if early_pen == 0.0 and res["abs_dt"] <= 2.5:
-                    break
+    if pos_clip_id:
+        if pos_clip_id not in row_by_id:
+            raise ValueError(f"Pinned pos_clip_id not found in {b2r_holdout_jsonl}: {pos_clip_id}")
+        chosen_pos_row = row_by_id[pos_clip_id]
+        chosen_pos_mp4 = _extract_b2r_clip_mp4(chosen_pos_row, b2r_root, mp4_cache)
+        print(f"[Demo5 pinned POS] {pos_clip_id} -> {chosen_pos_mp4}", flush=True)
+    else:
+        best_pos_score = (9999.0, 9999.0)
+        for cand in s20_poss[:24]:
+            mp4 = _extract_b2r_clip_mp4(cand, b2r_root, mp4_cache)
+            if mp4 is None:
+                continue
+            res = _quick_screen_b2r_clip(cand, mp4, model, tokenizer, pt, vit, scr_tmp, b2r_sys_prompt)
+            print(
+                f"[Demo5 screen POS] {cand['id']} t_vis={res.get('t_vis_s')} trig_s={res.get('first_trig_s')} "
+                f"abs_dt={res.get('abs_dt'):.2f} txt={res.get('first_trig_txt')}",
+                flush=True,
+            )
+            if res.get("ok") and res.get("first_trig_s") is not None:
+                # Strongly prefer clips that waited >= 8s before triggering & emitted <|say|>, then closest to GT t_vis
+                has_say = "<|say|>" in str(res.get("first_trig_txt") or "")
+                early_pen = (0.0 if res["first_trig_s"] >= 8.0 else (10.0 - res["first_trig_s"])) + (0.0 if has_say else 5.0)
+                score = (early_pen, res["abs_dt"])
+                if score < best_pos_score:
+                    best_pos_score = score
+                    chosen_pos_row = cand
+                    chosen_pos_mp4 = mp4
+                    if early_pen == 0.0 and res["abs_dt"] <= 2.5:
+                        break
 
     if scr_tmp.exists():
         shutil.rmtree(scr_tmp)
@@ -1716,8 +1947,9 @@ def render_demo4_clean(
     cur_video_offset_s = 0.0
 
     for s_idx, sess in enumerate(trace["sessions"]):
+        cont_meta = sess.get("continuous_video")
         sf_list = sess.get("screen_frames") or []
-        if not sf_list:
+        if not cont_meta and not sf_list:
             continue
         wall_dur_s = float(sess["session_wall_dur_s"])
         n_sess_frames = max(1, int(round(wall_dur_s * FPS)))
@@ -1736,33 +1968,53 @@ def render_demo4_clean(
             }
         )
 
-        sf_times = [float(sf["t_s"]) for sf in sf_list]
-        last_sf_i = -1
-        cached_raw: Optional[bytes] = None
-        cached_pil: Optional[Image.Image] = None
-
         s3_ev = next((ue for ue in sess.get("user_events") or [] if ue["kind"] == "s3_modal"), None)
         assert writer.proc.stdin is not None
 
-        for k in range(n_sess_frames):
-            t_cur = k / float(FPS)
-            sf_i = max(0, bisect.bisect_right(sf_times, t_cur) - 1)
-            if sf_i != last_sf_i:
-                im = Image.open(sf_list[sf_i]["png"]).convert("RGB")
-                if im.size != (w, h):
-                    im = im.resize((w, h), Image.Resampling.BICUBIC)
-                cached_pil = im
-                cached_raw = im.tobytes()
-                last_sf_i = sf_i
-            assert cached_raw is not None and cached_pil is not None
-            writer.proc.stdin.write(cached_raw)
-            writer.frame_count += 1
+        if cont_meta and Path(cont_meta["video_path"]).is_file():
+            from skydive.demo.continuous_capture import stream_continuous_video_frames
 
-            # Pick a crisp unobstructed poster frame (prefer S3 modal moment in Session A, fallback mid-session)
-            if s_idx == 0 and s3_ev is not None and abs(t_cur - (float(s3_ev["t_s"]) + 0.5)) < 0.04 and poster_img is None:
-                poster_img = cached_pil.copy()
-            elif s_idx == 0 and k == n_sess_frames // 2 and poster_img is None:
-                poster_img = cached_pil.copy()
+            raw_frames = stream_continuous_video_frames(
+                Path(cont_meta["video_path"]),
+                trim_start_s=float(cont_meta.get("trim_start_s", 0.0)),
+                n_frames=n_sess_frames,
+                width=w,
+                height=h,
+                fps=FPS,
+            )
+            for k, raw_rgb in enumerate(raw_frames):
+                t_cur = k / float(FPS)
+                writer.proc.stdin.write(raw_rgb)
+                writer.frame_count += 1
+                if s_idx == 0 and s3_ev is not None and abs(t_cur - (float(s3_ev["t_s"]) + 0.5)) < 0.04 and poster_img is None:
+                    poster_img = Image.frombytes("RGB", (w, h), raw_rgb)
+                elif s_idx == 0 and k == n_sess_frames // 2 and poster_img is None:
+                    poster_img = Image.frombytes("RGB", (w, h), raw_rgb)
+        else:
+            sf_times = [float(sf["t_s"]) for sf in sf_list]
+            last_sf_i = -1
+            cached_raw: Optional[bytes] = None
+            cached_pil: Optional[Image.Image] = None
+
+            for k in range(n_sess_frames):
+                t_cur = k / float(FPS)
+                sf_i = max(0, bisect.bisect_right(sf_times, t_cur) - 1)
+                if sf_i != last_sf_i:
+                    im = Image.open(sf_list[sf_i]["png"]).convert("RGB")
+                    if im.size != (w, h):
+                        im = im.resize((w, h), Image.Resampling.BICUBIC)
+                    cached_pil = im
+                    cached_raw = im.tobytes()
+                    last_sf_i = sf_i
+                assert cached_raw is not None and cached_pil is not None
+                writer.proc.stdin.write(cached_raw)
+                writer.frame_count += 1
+
+                # Pick a crisp unobstructed poster frame (prefer S3 modal moment in Session A, fallback mid-session)
+                if s_idx == 0 and s3_ev is not None and abs(t_cur - (float(s3_ev["t_s"]) + 0.5)) < 0.04 and poster_img is None:
+                    poster_img = cached_pil.copy()
+                elif s_idx == 0 and k == n_sess_frames // 2 and poster_img is None:
+                    poster_img = cached_pil.copy()
 
         cur_video_offset_s += rendered_sess_s
 
@@ -1936,6 +2188,27 @@ def main() -> None:
     p_cap.add_argument("--tag", default="", help="Optional output tag suffix, e.g. 'tier_a'")
     p_cap.add_argument("--model-label-4", default=None)
     p_cap.add_argument("--model-label-5", default=None)
+    p_cap.add_argument("--demo5-neg-id", default=None, help="Pin exact B2R holdout negative clip ID for Demo 5 Clip A")
+    p_cap.add_argument("--demo5-pos-id", default=None, help="Pin exact B2R holdout positive clip ID for Demo 5 Clip B")
+    p_cap.add_argument(
+        "--continuous-30fps",
+        action="store_true",
+        help="Capture true continuous 30fps out-of-process recording with visible smooth SVG cursor, click ripples, realistic typing, and 150-200ms demo transitions for Demo 4 (ViT/Guard frames remain 100% clean).",
+    )
+    p_cap.add_argument(
+        "--compaction-mode",
+        default="c2_watermark_rich_dialogue",
+        choices=["c1_legacy_stale3", "c2_watermark_rich_dialogue", "c3_watermark_model_note"],
+    )
+    p_cap.add_argument("--max-uninterrupted-tokens", type=int, default=160)
+    p_cap.add_argument("--model-family", default=None, choices=["qwen3_5", "qwen4"])
+    p_cap.add_argument("--reasoning-effort", default=None, choices=["off", "low", "high", "xhigh"])
+    p_cap.add_argument(
+        "--force-corner-anchors",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Force 2-corner anchors {(0,0), (H-1,W-4)} on sparse delta ticks (auto-detected from checkpoint config if omitted).",
+    )
 
     p_ren = sub.add_parser("render", help="Render strict 1.0x real-time 1920x1080 30-FPS Chinese HUD or --clean-video MP4s")
     p_ren.add_argument("--traces-dir", type=Path, required=True)
@@ -1956,6 +2229,12 @@ def main() -> None:
                 args.traces_dir,
                 model_label=args.model_label_4 or "SkyDuplex-4B (Qwen3.5-4B)",
                 trace_filename=f"demo4{sfx}_trace.json",
+                continuous_30fps=bool(args.continuous_30fps),
+                compaction_mode=str(args.compaction_mode),
+                max_uninterrupted_tokens=int(args.max_uninterrupted_tokens),
+                model_family=args.model_family,
+                reasoning_effort=args.reasoning_effort,
+                force_corner_anchors=args.force_corner_anchors,
             )
         if "5" in args.demos:
             capture_demo5_long_natural_video(
@@ -1965,6 +2244,8 @@ def main() -> None:
                 args.traces_dir,
                 model_label=args.model_label_5 or "SkyDuplex-4B (Qwen3.5-4B)",
                 trace_filename=f"demo5{sfx}_trace.json",
+                neg_clip_id=args.demo5_neg_id,
+                pos_clip_id=args.demo5_pos_id,
             )
     elif args.cmd == "render":
         preview_dir = args.out_dir / "previews"

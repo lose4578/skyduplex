@@ -67,7 +67,8 @@ def test_task_scoped_backend_target_guard_modes():
     near = _patched(f, (180, 170, 200, 190))
     inner = _Inner()
     b = TaskScopedBackend(inner)
-    assert b.target_guard == "off"
+    assert b.target_guard == "pixel"
+    b.target_guard = "off"
     b.verify_action(CLICK, 1, f, near, 1.0)
     b.target_guard = "pixel"
     b.verify_action(CLICK, 2, f, far, 1.0)
@@ -87,16 +88,16 @@ def test_task_scoped_backend_without_guard_is_untouched():
     assert b.verify_action(CLICK, 1, _frame(), _frame(1), 1.0) == "plain"
 
 
-def test_target_guard_setting_defaults_off():
+def test_target_guard_setting_defaults_pixel():
     f = FIELD_BY_KEY["target_guard"]
     assert f.section == "safety" and f.hot
-    assert defaults()["target_guard"] == "off"
+    assert defaults()["target_guard"] == "pixel"
 
 
 def test_deferred_guard_clicks_first_then_acks_in_order():
     f = _frame()
     inner = _Inner()
-    b = TaskScopedBackend(inner)  # default "off"
+    b = TaskScopedBackend(inner)  # default "pixel": identical frames defer cleanly without ViT stall
     res = b.verify_action(CLICK, 1, f, f, 1.0)
     assert res.dispatched and res.status == "dispatched" and res.ack_id == 7
     assert inner.calls == []  # no encode before the click
@@ -105,6 +106,11 @@ def test_deferred_guard_clicks_first_then_acks_in_order():
     assert inner.seen == [float("inf")] and inner.guard.tau_target_changed == 0.06
     b.step_frame(f, 2.0)
     assert inner.calls[-1] == ("step", 2.0)  # nothing pending any more
+
+    # Declined/failed dispatch flushes deferred guard with user_input_pending=True (never fake dispatched!)
+    b.verify_action(CLICK, 2, f, f, 3.0)
+    b.report_action_result(2, 3.0, dispatched=False, error="user_declined")
+    assert inner.calls[-2:] == [("verify", 2, True), ("report", 2, False)]
 
 
 def test_deferred_guard_flushes_before_next_frame_and_drops_on_new_session():

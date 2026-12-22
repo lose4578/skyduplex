@@ -418,20 +418,27 @@ class StreamSession:
             if user_input is not None:
                 self._runner.ingest_user_input(ts, user_input)
         else:
-            t_ing = time.perf_counter()
-            gate_decision, _, compacted_ingest = self._runner.ingest_frame(
-                img,
-                ts,
-                preset=self._preset,
-                target_size=self._target_size,
-                is_gop_keyframe=is_gop_keyframe,
-                force_keyframe=force_keyframe,
-                emit_heartbeat_if_clean=emit_heartbeat_if_clean,
-            )
-            if compacted_ingest:
-                ingest_compaction_ms = (time.perf_counter() - t_ing) * 1000.0
-            if user_input is not None:
-                self._runner.ingest_user_input(ts, user_input)
+            resuming_open_block = self._runner.open_block is not None
+            if resuming_open_block and user_input is None and not force_keyframe:
+                # Resuming an interrupted `<think>`/`<|say|>` turn (max_tokens / clause_yield):
+                # avoid injecting a new frame/heartbeat mid-block or clobbering active_zoom_bbox.
+                gate_decision = self._last_gate_decision
+                compacted_ingest = False
+            else:
+                t_ing = time.perf_counter()
+                gate_decision, _, compacted_ingest = self._runner.ingest_frame(
+                    img,
+                    ts,
+                    preset=self._preset,
+                    target_size=self._target_size,
+                    is_gop_keyframe=is_gop_keyframe,
+                    force_keyframe=force_keyframe,
+                    emit_heartbeat_if_clean=(emit_heartbeat_if_clean and not resuming_open_block),
+                )
+                if compacted_ingest:
+                    ingest_compaction_ms = (time.perf_counter() - t_ing) * 1000.0
+                if user_input is not None:
+                    self._runner.ingest_user_input(ts, user_input)
 
         self._last_gate_decision = gate_decision
         self._record_vis_accounting(gate_decision)
@@ -495,13 +502,15 @@ class StreamSession:
         timestamp_sec: Optional[float] = None,
         *,
         ack_id: Optional[int] = None,
-        target_size: Optional[Tuple[int, int]] = (512, 512),
+        target_size: Optional[Tuple[int, int]] = None,
         external_event_pending: Optional[Callable[[], bool]] = None,
         on_token: Optional[Callable[[int, str, float], None]] = None,
     ) -> StepResult:
         """Feed an isolated Option A high-res zoom crop (``<|image_pad|>``) and decode the follow-up turn.
 
         Never overwrites ``DualKeyBeliefGate.belief_ref`` or ``last_seen_frame_embeds``.
+        Preserves the crop's native aspect ratio via ``smart_resize_128x32`` when ``target_size is None``
+        (matching training & ``eval_zoom_20`` `448..880` merged-token distribution).
         Deterministically maps any follow-up ``zoom_*click(u,v)`` back to global ``[0, 1]`` coords.
         """
         if not self._started:
@@ -511,7 +520,15 @@ class StreamSession:
 
         if self._runner.vit is None:
             raise RuntimeError("Runner has no ViT encoder available to encode zoom crop.")
-        eff_size = target_size if target_size is not None else crop_img.size
+        eff_size = (
+            target_size
+            if target_size is not None
+            else (
+                crop_img.size
+                if (crop_img.size[0] % 128 == 0 and crop_img.size[1] % 32 == 0)
+                else None
+            )
+        )
         zoom_embeds = self._runner.vit.encode_frame(crop_img, target_size=eff_size)
         self._runner.ingest_zoom_observation(
             zoom_embeds=zoom_embeds,

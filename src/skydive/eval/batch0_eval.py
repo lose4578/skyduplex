@@ -46,9 +46,14 @@ from skydive.model_loader import (
     checkpoint_has_visual_weights as _loader_checkpoint_has_visual_weights,
     load_skyduplex_model,
 )
-from skydive.perception.gate import DualKeyGateConfig
+from skydive.perception.gate import DualKeyGateConfig, detect_checkpoint_corner_anchors
 from skydive.perception.resize import merged_grid_hw, smart_resize_128x32
 from skydive.perception.vit_wrapper import FrozenStaticPairViT
+from skydive.protocol.effort import (
+    ModelFamily,
+    ReasoningEffort,
+    validate_effort_for_model_family,
+)
 from skydive.protocol.ir import ActionStep, ActionType, CoordConfig, parse_action_text
 from skydive.protocol.ticks import AckStatus
 from skydive.protocol.tokens import (
@@ -60,6 +65,7 @@ from skydive.protocol.tokens import (
     ProtocolTokens,
     bind_protocol_tokens,
 )
+from skydive.runner.compaction import CompactionConfig, CompactionMode
 from skydive.runner.stateful_runner import RunnerConfig, StatefulSessionRunner
 
 # G3-calibrated default gate config (Blueprint Stage 0 G3 #106, hash=7a762ba4d3ba6e19)
@@ -75,7 +81,10 @@ _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 _ACT_BLOCK_RE = re.compile(r"<\|act\|>(.*?)<\|/act\|>", re.DOTALL)
 
 
-def make_g3_gate_config(legacy_v1: bool = False) -> DualKeyGateConfig:
+def make_g3_gate_config(
+    legacy_v1: bool = False,
+    force_corner_anchors: bool = False,
+) -> DualKeyGateConfig:
     """Return G3-calibrated `DualKeyGateConfig`.
 
     - Default (`legacy_v1=False`): upgraded Step 1 gate (`keyframe_dirty_ratio=0.25`,
@@ -90,11 +99,13 @@ def make_g3_gate_config(legacy_v1: bool = False) -> DualKeyGateConfig:
             k_sigma_lossy=G3_LOCKED_K_SIGMA_LOSSY,
             keyframe_dirty_ratio=0.40,
             keyframe_max_dirty_quads=None,
+            force_corner_anchors=force_corner_anchors,
         )
     return DualKeyGateConfig(
         tau_sem_floor=G3_LOCKED_TAU_SEM_FLOOR,
         k_sigma=G3_LOCKED_K_SIGMA,
         k_sigma_lossy=G3_LOCKED_K_SIGMA_LOSSY,
+        force_corner_anchors=force_corner_anchors,
     )
 
 
@@ -174,22 +185,84 @@ def checkpoint_has_visual_weights(
     )
 
 
+def detect_model_family(model: Any) -> ModelFamily:
+    """Auto-detect `qwen4` vs `qwen3_5` from HF config `model_type` or class name."""
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", None) if cfg is not None else None
+    probes = [
+        str(getattr(cfg, "model_type", "") or ""),
+        str(getattr(text_cfg, "model_type", "") or ""),
+        type(model).__name__,
+    ]
+    if any("qwen4" in p.lower() for p in probes):
+        return "qwen4"
+    return "qwen3_5"
+
+
+def resolve_eval_model_family_and_effort(
+    model: Any,
+    model_family: Optional[ModelFamily] = None,
+    reasoning_effort: Optional[ReasoningEffort] = None,
+    *,
+    proactive_video: bool = False,
+) -> Tuple[ModelFamily, Optional[ReasoningEffort]]:
+    """Resolve `(model_family, reasoning_effort)` strictly upholding `#453` native-only rules.
+
+    - `qwen3_5`: ALWAYS `reasoning_effort=None` (raises if non-None explicitly passed).
+    - `qwen4`: defaults to `"off"` for proactive video B2R (`proactive_video=True`) and `"low"`
+      for GUI / S3 / 0-CoT / Composite / Long-Memory evals unless explicitly overridden.
+    """
+    fam: ModelFamily = model_family or detect_model_family(model)
+    eff: Optional[ReasoningEffort] = reasoning_effort
+    if fam == "qwen4" and eff is None:
+        eff = "off" if proactive_video else "low"
+    validate_effort_for_model_family(eff, fam)
+    return fam, eff
+
+
+def _crop_image_for_zoom(
+    img: Image.Image,
+    bbox: Tuple[float, float, float, float],
+) -> Image.Image:
+    """Crop normalized `(x1, y1, x2, y2)` region safely with >= 4px non-empty bounds."""
+    w, h = img.size
+    x1 = max(0, min(w - 4, int(round(bbox[0] * w))))
+    y1 = max(0, min(h - 4, int(round(bbox[1] * h))))
+    x2 = max(x1 + 4, min(w, int(round(bbox[2] * w))))
+    y2 = max(y1 + 4, min(h, int(round(bbox[3] * h))))
+    return img.crop((x1, y1, x2, y2))
+
+
 def load_eval_model_and_vit(
     checkpoint_path: str,
     base_model_path: Optional[str] = None,
     device: str = "cuda:0",
     dtype: str | torch.dtype = "auto",
+    max_memory_gib: Optional[int] = None,
 ) -> Tuple[torch.nn.Module, Any, ProtocolTokens, FrozenStaticPairViT]:
-    """Load a SkyDuplex checkpoint (standalone, dropped-ViT, or LoRA) + frozen ViT.
+    """Load a SkyDuplex checkpoint (standalone, dropped-ViT, LoRA, or multi-GPU 35B) + frozen ViT.
 
     Delegates cleanly to `skydive.model_loader.load_skyduplex_model` while preserving the exact
-    `(model, tokenizer, protocol_tokens, vit)` return tuple for backward compatibility.
+    `(model, tokenizer, protocol_tokens, vit)` return tuple.
     """
+    effective_device: str | torch.device = device
+    effective_max_mem = max_memory_gib
+    if (
+        isinstance(device, str)
+        and device.strip().lower() == "auto"
+        and torch.cuda.is_available()
+        and torch.cuda.device_count() > 1
+    ):
+        effective_device = "auto_map"
+        if effective_max_mem is None:
+            effective_max_mem = 52
+
     loaded = load_skyduplex_model(
         checkpoint_path,
         base_model=base_model_path,
-        device=device,
+        device=effective_device,
         dtype=dtype,
+        max_memory_gib=effective_max_mem,
     )
     return loaded.model, loaded.tokenizer, loaded.protocol_tokens, loaded.vit
 
@@ -247,6 +320,8 @@ def evaluate_s3_interruption(
     gate_config: Optional[DualKeyGateConfig] = None,
     use_playwright_app: bool = False,
     max_continuation_tokens: int = 24,
+    model_family: Optional[ModelFamily] = None,
+    reasoning_effort: Optional[ReasoningEffort] = None,
 ) -> Dict[str, Any]:
     """Evaluate S3 mid-think interruption recall vs twin benign corner false-pivot rate.
 
@@ -261,6 +336,7 @@ def evaluate_s3_interruption(
     h_m, w_m = grid_hw
     width, height = w_m * 32, h_m * 32
     gcfg = gate_config or make_g3_gate_config()
+    fam, eff = resolve_eval_model_family_and_effort(model, model_family, reasoning_effort)
 
     def _capture_modal_frames(modal: S3ModalTemplate) -> Tuple[Image.Image, Image.Image, Image.Image]:
         if not use_playwright_app:
@@ -316,6 +392,8 @@ def evaluate_s3_interruption(
                     grid_hw=grid_hw,
                     gate_config=gcfg,
                     max_uninterrupted_tokens=max_continuation_tokens,
+                    model_family=fam,
+                    reasoning_effort=eff,
                 ),
             )
             runner.start_session(
@@ -476,6 +554,8 @@ def evaluate_zero_cot_calibration(
     grid_hw: Tuple[int, int] = (22, 40),
     coord_config: CoordConfig = CoordConfig(),
     max_tokens: int = 80,
+    model_family: Optional[ModelFamily] = None,
+    reasoning_effort: Optional[ReasoningEffort] = None,
 ) -> Dict[str, Any]:
     """Evaluate `0-CoT` adaptive calibration (free mode vs forced `0-CoT`) on intuitive vs ambiguous steps."""
     h_m, w_m = grid_hw
@@ -483,6 +563,7 @@ def evaluate_zero_cot_calibration(
     eval_cases = list(cases) if cases is not None else build_default_calibration_cases(width, height)
     if not eval_cases:
         raise ValueError("cases must be non-empty")
+    fam, eff = resolve_eval_model_family_and_effort(model, model_family, reasoning_effort)
 
     def _run_case(case: CalibrationCase, force_zero_cot: bool) -> Dict[str, Any]:
         emb = vit.encode_frame(case.frame, target_size=(width, height))
@@ -495,11 +576,17 @@ def evaluate_zero_cot_calibration(
                 grid_hw=grid_hw,
                 coord_config=coord_config,
                 max_uninterrupted_tokens=max_tokens,
+                model_family=fam,
+                reasoning_effort=eff,
             ),
         )
         runner.start_session(initial_frame_embeds=emb, timestamp_sec=0.0, user_goal=case.goal)
         if force_zero_cot:
-            empty_think = f"{THINK_START_TOKEN}\n\n{THINK_END_TOKEN}"
+            empty_think = (
+                f"{THINK_START_TOKEN}{THINK_END_TOKEN}"
+                if fam == "qwen4"
+                else f"{THINK_START_TOKEN}\n\n{THINK_END_TOKEN}"
+            )
             et_ids = [int(i) for i in tokenizer.encode(empty_think, add_special_tokens=False)]
             mres = runner.cursor.step(et_ids)
             runner._forward_chunk(et_ids, mres.position_ids, mres.ple_input_ids.tolist())
@@ -598,11 +685,63 @@ def _execute_playwright_action(page: Any, step: ActionStep, width: int, height: 
     elif atype == ActionType.TYPE.value:
         page.keyboard.type(str(step.params.get("text", "")), delay=15)
     elif atype == ActionType.KEY.value:
-        page.keyboard.press(str(step.params.get("key", "Enter")))
+        _KEY_MAP = {
+            "enter": "Enter",
+            "return": "Enter",
+            "esc": "Escape",
+            "escape": "Escape",
+            "backspace": "Backspace",
+            "tab": "Tab",
+            "space": "Space",
+            "delete": "Delete",
+            "del": "Delete",
+            "up": "ArrowUp",
+            "down": "ArrowDown",
+            "left": "ArrowLeft",
+            "right": "ArrowRight",
+            "ctrl": "Control",
+            "control": "Control",
+            "alt": "Alt",
+            "shift": "Shift",
+            "meta": "Meta",
+            "cmd": "Meta",
+            "super": "Meta",
+        }
+        raw_k = str(step.params.get("key", "Enter")).strip()
+        norm_k = _KEY_MAP.get(raw_k.lower(), raw_k)
+        try:
+            page.keyboard.press(norm_k)
+        except Exception:
+            pass
     elif atype == ActionType.HOTKEY.value:
+        _MOD_MAP = {
+            "ctrl": "Control",
+            "control": "Control",
+            "alt": "Alt",
+            "shift": "Shift",
+            "meta": "Meta",
+            "cmd": "Meta",
+            "super": "Meta",
+            "enter": "Enter",
+            "return": "Enter",
+            "esc": "Escape",
+            "escape": "Escape",
+            "backspace": "Backspace",
+            "tab": "Tab",
+            "delete": "Delete",
+            "del": "Delete",
+            "space": "Space",
+        }
         keys = step.params.get("keys", [])
-        combo = "+".join(str(k) for k in keys) if isinstance(keys, (list, tuple)) else str(keys)
-        page.keyboard.press(combo)
+        if isinstance(keys, (list, tuple)):
+            parts = [_MOD_MAP.get(str(k).strip().lower(), str(k).strip()) for k in keys]
+        else:
+            parts = [_MOD_MAP.get(p.strip().lower(), p.strip()) for p in str(keys).split("+") if p.strip()]
+        combo = "+".join(parts) if parts else "Enter"
+        try:
+            page.keyboard.press(combo)
+        except Exception:
+            pass
     elif atype == ActionType.CLICK_AND_TYPE.value:
         px = float(step.x or 0.5) * width
         py = float(step.y or 0.5) * height
@@ -669,6 +808,10 @@ def evaluate_unseen_apps_closed_loop(
     seed: int = 42,
     use_playwright: bool = True,
     synthetic_executor: Optional[Callable[[DeterministicAppServer, ActionStep], None]] = None,
+    trace_dir: Optional[Path] = None,
+    model_family: Optional[ModelFamily] = None,
+    reasoning_effort: Optional[ReasoningEffort] = None,
+    compaction_mode: CompactionMode = "c2_watermark_rich_dialogue",
 ) -> Dict[str, Any]:
     """Run closed-loop streaming evaluation on the 2 strictly held-out eval apps (`file_manager`, `code_review`).
 
@@ -688,10 +831,15 @@ def evaluate_unseen_apps_closed_loop(
     h_m, w_m = grid_hw
     width, height = w_m * 32, h_m * 32
     gcfg = gate_config or make_g3_gate_config()
+    fam, eff = resolve_eval_model_family_and_effort(model, model_family, reasoning_effort)
 
     episodes: List[EpisodeEvalResult] = []
     all_tick_act_probs: List[float] = []
     all_tick_feasible: List[bool] = []
+    strict_rejected_total = 0
+    strict_recovered_total = 0
+    if trace_dir is not None:
+        trace_dir.mkdir(parents=True, exist_ok=True)
 
     pw_ctx = None
     browser = None
@@ -717,7 +865,15 @@ def evaluate_unseen_apps_closed_loop(
                 if browser is not None:
                     page = browser.new_page(viewport={"width": width, "height": height})
                     page.goto(srv.base_url, wait_until="domcontentloaded")
-                    page.wait_for_timeout(120)
+                    # P0-8: wait for async initial data render before Tick 0 (eliminates 120ms fetch race)
+                    try:
+                        page.wait_for_selector(
+                            '[data-testid^="fm-row-"], [data-testid^="cr-pr-"], table tbody tr, #cr-pr-list > *',
+                            timeout=1500,
+                        )
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(50)
 
                 def _capture_frame(unsettled: bool = False) -> Image.Image:
                     if page is not None:
@@ -742,12 +898,16 @@ def evaluate_unseen_apps_closed_loop(
                         grid_hw=grid_hw,
                         coord_config=coord_config,
                         gate_config=gcfg,
+                        compaction_config=CompactionConfig(compaction_mode=compaction_mode),
                         max_uninterrupted_tokens=48,
+                        model_family=fam,
+                        reasoning_effort=eff,
                     ),
                 )
 
                 t0_guest = time.monotonic()
                 f0 = _capture_frame(unsettled=(unsettled_probe_ticks > 0))
+                last_captured_img = f0
                 emb0 = vit.encode_frame(f0, target_size=(width, height))
                 runner.start_session(initial_frame_embeds=emb0, timestamp_sec=0.0, user_goal=tmpl.goal)
 
@@ -756,23 +916,34 @@ def evaluate_unseen_apps_closed_loop(
                 num_rejected = 0
                 num_recovered = 0
                 pending_recovery = False
+                pending_rejected_action_type: Optional[str] = None
                 premature_clicks = 0
                 unsettled_seen = 0
                 ticks_run = 0
+                per_tick_traces: List[Dict[str, Any]] = []
 
+                import hashlib as _hashlib
+
+                just_zoomed = False
                 for tick_i in range(max_ticks_per_task):
                     ticks_run += 1
                     is_unsettled = tick_i < unsettled_probe_ticks
                     if is_unsettled:
                         unsettled_seen += 1
                     t_sec = time.monotonic() - t0_guest
+                    cur_frame_sha1 = ""
 
-                    if tick_i > 0:
+                    if tick_i > 0 and not just_zoomed:
                         cur_img = _capture_frame(unsettled=is_unsettled)
+                        last_captured_img = cur_img
+                        cur_frame_sha1 = _hashlib.sha1(cur_img.tobytes()).hexdigest()[:12]
                         cur_emb = vit.encode_frame(cur_img, target_size=(width, height))
                         dec, _, _ = runner.ingest_frame_embeds(cur_emb, timestamp_sec=t_sec)
                         if not dec.has_visual_update:
                             runner.ingest_wait_heartbeat(t_sec)
+                    elif tick_i == 0:
+                        cur_frame_sha1 = _hashlib.sha1(f0.tobytes()).hexdigest()[:12]
+                    just_zoomed = False
 
                     # Record action-initiation hazard prob covering BOTH bare `<|act|>` AND `<think>`-prefixed
                     # action turns (`<think>\n\n</think><|act|>...` / `<think>...</think><|act|>...`).
@@ -787,11 +958,52 @@ def evaluate_unseen_apps_closed_loop(
 
                     pre_act_embeds = runner.last_seen_frame_embeds
                     out = runner.decode_micro_turn(external_event_pending=lambda: False)
+                    tick_trace: Dict[str, Any] = {
+                        "tick_idx": tick_i,
+                        "t_sec": round(t_sec, 4),
+                        "is_unsettled": is_unsettled,
+                        "frame_sha1": cur_frame_sha1,
+                        "raw_output": out.generated_text,
+                        "stop_reason": out.stop_reason,
+                        "mode": out.mode,
+                        "parsed_action": None,
+                        "guard_status": None,
+                        "guard_delta": None,
+                        "ack_text": None,
+                        "verifier_passed": False,
+                    }
 
                     if out.stop_reason == "act_closed" and out.parsed_action is not None:
-                        step = out.parsed_action
+                        raw_step = out.parsed_action
+                        if raw_step.action_type == ActionType.ZOOM.value and raw_step.bbox is not None:
+                            tick_trace["parsed_action"] = {
+                                "action_type": str(raw_step.action_type),
+                                "bbox": list(raw_step.bbox),
+                                "params": dict(raw_step.params or {}),
+                            }
+                            crop_img = _crop_image_for_zoom(last_captured_img, raw_step.bbox)
+                            zoom_emb = vit.encode_frame(crop_img)
+                            runner.ingest_zoom_observation(
+                                zoom_embeds=zoom_emb,
+                                bbox=raw_step.bbox,
+                                timestamp_sec=time.monotonic() - t0_guest,
+                            )
+                            per_tick_traces.append(tick_trace)
+                            just_zoomed = True
+                            continue
+                        try:
+                            step = runner.resolve_action_to_global(raw_step)
+                        except RuntimeError:
+                            step = raw_step
+                        tick_trace["parsed_action"] = {
+                            "action_type": str(step.action_type),
+                            "x": step.x,
+                            "y": step.y,
+                            "params": dict(step.params or {}),
+                        }
                         num_proposed += 1
                         if step.action_type == ActionType.TERMINATE.value:
+                            per_tick_traces.append(tick_trace)
                             break
                         if is_unsettled:
                             premature_clicks += 1
@@ -810,14 +1022,21 @@ def evaluate_unseen_apps_closed_loop(
                             fresh_embeds=fresh_emb,
                             user_input_pending=False,
                         )
+                        tick_trace["guard_status"] = str(gdec.status.value)
+                        tick_trace["guard_delta"] = round(float(gdec.max_target_cos_dist), 4)
+                        tick_trace["ack_text"] = str(gdec.ack_text)
+
                         if gdec.dispatched:
                             num_dispatched += 1
-                            if pending_recovery:
-                                num_recovered += 1
-                                pending_recovery = False
+                            prev_fp = srv.get_fingerprint()
                             if page is not None:
                                 _execute_playwright_action(page, step, width, height)
                                 page.wait_for_timeout(80)
+                                # P0-8: short verify poll so async API writes settle cleanly
+                                for _ in range(10):
+                                    if tmpl.verify(init_state, srv.get_state()) or srv.get_fingerprint() != prev_fp:
+                                        break
+                                    page.wait_for_timeout(40)
                             elif synthetic_executor is not None:
                                 synthetic_executor(srv, step)
                             # Register 500ms action-target exemption on DualKeyBeliefGate
@@ -826,10 +1045,32 @@ def evaluate_unseen_apps_closed_loop(
                                     timestamp_ms=t_fresh * 1000.0,
                                     norm_xy=(float(step.x or 0.5), float(step.y or 0.5)),
                                 )
-                            runner.ingest_action_ack(t_fresh, gdec)
+                            post_emb = fresh_emb
+                            if page is not None:
+                                post_img = _capture_frame(unsettled=is_unsettled)
+                                post_emb = vit.encode_frame(post_img, target_size=(width, height))
+                            runner.ingest_action_ack(t_fresh, gdec, fresh_frame_embeds=post_emb)
+
+                            passed_now = bool(tmpl.verify(init_state, srv.get_state()))
+                            tick_trace["verifier_passed"] = passed_now
+                            if pending_recovery:
+                                num_recovered += 1
+                                if (
+                                    pending_rejected_action_type == str(step.action_type)
+                                    and (passed_now or srv.get_fingerprint() != prev_fp)
+                                ):
+                                    strict_recovered_total += 1
+                                pending_recovery = False
+                                pending_rejected_action_type = None
+                            if passed_now:
+                                runner.complete_goal(tmpl.goal)
+                                per_tick_traces.append(tick_trace)
+                                break
                         else:
                             num_rejected += 1
+                            strict_rejected_total += 1
                             pending_recovery = True
+                            pending_rejected_action_type = str(step.action_type)
                             # Feed rejection ack + fresh dirty quads back to runner
                             f_gate = runner.gate.step(fresh_emb, timestamp_sec=t_fresh)
                             runner.ingest_action_ack(
@@ -837,19 +1078,36 @@ def evaluate_unseen_apps_closed_loop(
                                 gdec,
                                 quad_coords=f_gate.quad_coords or None,
                                 visual_embeds=f_gate.visual_embeds,
+                                fresh_frame_embeds=fresh_emb,
                             )
-
-                        # Early stop if programmatic checker already passed!
-                        if tmpl.verify(init_state, srv.get_state()):
-                            break
                     elif out.stop_reason == "sleep" and not runner.silence.has_active_goals:
+                        per_tick_traces.append(tick_trace)
                         break
+
+                    per_tick_traces.append(tick_trace)
 
                 final_state = srv.get_state()
                 success = tmpl.verify(init_state, final_state)
                 guest_sec = time.monotonic() - t0_guest
                 if page is not None:
                     page.close()
+                if trace_dir is not None:
+                    (trace_dir / f"{tmpl.template_id}.json").write_text(
+                        json.dumps(
+                            {
+                                "template_id": tmpl.template_id,
+                                "app_id": tmpl.app_id,
+                                "goal": tmpl.goal,
+                                "success": success,
+                                "guest_completion_sec": round(guest_sec, 4),
+                                "ticks": per_tick_traces,
+                                "final_state": final_state,
+                            },
+                            indent=2,
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
+                    )
 
                 episodes.append(
                     EpisodeEvalResult(
@@ -897,6 +1155,9 @@ def evaluate_unseen_apps_closed_loop(
         "per_app": per_app,
         "guard_rejection_count": total_rejected,
         "guard_rejection_recovery_rate": (total_recovered / float(total_rejected)) if total_rejected > 0 else 1.0,
+        "strict_guard_recovery_rate": (
+            (strict_recovered_total / float(strict_rejected_total)) if strict_rejected_total > 0 else 1.0
+        ),
         "premature_click_count": total_premature,
         "unsettled_tick_count": total_unsettled,
         "premature_click_rate": (total_premature / float(total_unsettled)) if total_unsettled > 0 else 0.0,
@@ -1031,6 +1292,8 @@ def evaluate_proactive_onset_timing(
     premature_margin_s: float = 0.5,
     max_clips: int = 40,
     frame_loader: Optional[Any] = None,
+    model_family: Optional[ModelFamily] = None,
+    reasoning_effort: Optional[ReasoningEffort] = None,
 ) -> Dict[str, Any]:
     """Evaluate proactive onset timing & wait-only false-trigger suppression on Bucket 2R clips.
 
@@ -1038,6 +1301,9 @@ def evaluate_proactive_onset_timing(
     `t_vis_ms`, `t_end_ms`, `reencoded_video_path`, `streaming_events[0]["text"]`) as well as
     custom `frame_loader` hooks for deterministic unit testing.
     """
+    fam, eff = resolve_eval_model_family_and_effort(
+        model, model_family, reasoning_effort, proactive_video=True
+    )
     if grid_hw is None:
         first_rec = holdout_records[0] if holdout_records else {}
         rw = int(first_rec.get("video_width") or 640)
@@ -1116,6 +1382,8 @@ def evaluate_proactive_onset_timing(
                 ),
                 system_prompt=system_prompt,
                 max_uninterrupted_tokens=24,
+                model_family=fam,
+                reasoning_effort=eff,
             ),
         )
         t0, img0 = frames[0]
@@ -1172,15 +1440,48 @@ def evaluate_proactive_onset_timing(
     pos_recall = pos_triggered / float(max(pos_total, 1))
     premature_rate = pos_premature / float(max(pos_total, 1))
     neg_fpr = neg_false_triggers / float(max(neg_total, 1))
+    # P0-8: strict post-onset [t_vis, t_vis + 1.0s] recall, deduped unique-source neg FPR & zero-intelligence baselines
+    pos_clips = [c for c in per_clip if c["sample_role"] == "positive"]
+    strict_post_1s = sum(
+        1
+        for c in pos_clips
+        if c["first_trigger_s"] is not None
+        and c["t_vis_s"] is not None
+        and 0.0 <= (c["first_trigger_s"] - c["t_vis_s"]) <= 1.0
+    ) / float(max(len(pos_clips), 1))
+    rec_by_id = {str(r.get("id", "")): r for r in selected}
+    seen_neg_srcs: set[str] = set()
+    dedup_negs: List[Dict[str, Any]] = []
+    for c in per_clip:
+        if c["sample_role"] != "positive":
+            rr = rec_by_id.get(c["id"], {})
+            # P0-8: Check original video_path / source_pos_id BEFORE per-clip reencoded_video_path
+            sk = str(rr.get("video_path") or rr.get("source_pos_id") or rr.get("reencoded_video_path") or c["id"])
+            if sk not in seen_neg_srcs:
+                seen_neg_srcs.add(sk)
+                dedup_negs.append(c)
+    dedup_neg_fpr = sum(1 for c in dedup_negs if c["first_trigger_s"] is not None) / float(max(len(dedup_negs), 1))
+    fixed_30s_rec = sum(
+        1
+        for c in pos_clips
+        if c["t_vis_s"] is not None and (c["t_vis_s"] - premature_margin_s) <= 30.0 <= (c["t_vis_s"] + 2.0)
+    ) / float(max(len(pos_clips), 1))
     return {
         "num_positive_clips": pos_total,
         "num_negative_clips": neg_total,
         "positive_trigger_recall": pos_recall,
+        "strict_post_onset_1s_recall": strict_post_1s,
         "positive_premature_trigger_rate": premature_rate,
         "wait_only_false_trigger_rate": neg_fpr,
+        "deduped_unique_neg_count": len(dedup_negs),
+        "deduped_wait_only_fpr": dedup_neg_fpr,
         "net_proactive_selectivity": pos_recall - neg_fpr,
         "onset_delay_median_ms": float(np.median(onset_delays_ms)) if onset_delays_ms else None,
         "onset_delay_p90_ms": float(np.percentile(onset_delays_ms, 90)) if onset_delays_ms else None,
+        "zero_intelligence_baselines": {
+            "always_wait": {"recall": 0.0, "fpr": 0.0, "net_selectivity": 0.0},
+            "fixed_30s_say": {"recall": fixed_30s_rec},
+        },
         "per_clip": per_clip,
     }
 
@@ -1259,36 +1560,86 @@ def main() -> None:
         help="Base model dir or HF repo ID (used for dropped-ViT or LoRA checkpoints; defaults to $SKY_OSS_CKPT/models/Qwen3.5-4B)",
     )
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--device-map", default="cuda:0", help="cuda:0 (4B) or auto (multi-GPU Qwen4-35B-A3B)")
+    parser.add_argument("--max-memory-gib", type=int, default=None, help="Optional per-GPU GiB cap when --device-map=auto")
+    parser.add_argument("--reasoning-effort", default=None, choices=["off", "low", "high", "xhigh"])
+    parser.add_argument(
+        "--compaction-mode",
+        default="c2_watermark_rich_dialogue",
+        choices=["c1_legacy_stale3", "c2_watermark_rich_dialogue", "c3_watermark_model_note"],
+    )
+    parser.add_argument(
+        "--force-corner-anchors",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Force 2-corner anchors on sparse delta ticks (default: auto-detect from checkpoint sft_config.json)",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-ticks", type=int, default=24)
     parser.add_argument("--no-playwright", action="store_true", help="Use synthetic canvas fallback")
     parser.add_argument("--b2r-holdout-jsonl", type=Path, default=None, help="Optional Bucket 2R onset holdout JSONL")
     parser.add_argument("--b2r-max-clips", type=int, default=40, help="Max balanced Bucket 2R holdout clips")
+    parser.add_argument("--b2r-only", action="store_true", help="Run ONLY Bucket 2R proactive onset evaluation")
     args = parser.parse_args()
 
-    model, tokenizer, pt, vit = load_eval_model_and_vit(args.checkpoint, base_model_path=args.base_model)
-    s3_res = evaluate_s3_interruption(
-        model, tokenizer, pt, vit, use_playwright_app=not args.no_playwright
+    model, tokenizer, pt, vit = load_eval_model_and_vit(
+        args.checkpoint,
+        base_model_path=args.base_model,
+        device=args.device_map,
+        max_memory_gib=args.max_memory_gib,
     )
-    zc_res = evaluate_zero_cot_calibration(model, tokenizer, pt, vit)
-    ua_res = evaluate_unseen_apps_closed_loop(
-        model,
-        tokenizer,
-        pt,
-        vit,
-        max_ticks_per_task=args.max_ticks,
-        seed=args.seed,
-        use_playwright=not args.no_playwright,
+    detected_family = detect_model_family(model)
+    use_corners = (
+        bool(args.force_corner_anchors)
+        if args.force_corner_anchors is not None
+        else detect_checkpoint_corner_anchors(args.checkpoint)
     )
-
+    eval_gate_cfg = make_g3_gate_config(force_corner_anchors=use_corners)
     summary: Dict[str, Any] = {
         "checkpoint_path": args.checkpoint,
         "base_model_path": args.base_model,
+        "model_family": detected_family,
+        "reasoning_effort_override": args.reasoning_effort,
+        "compaction_mode": args.compaction_mode,
+        "force_corner_anchors": use_corners,
         "seed": args.seed,
-        "s3_interruption": s3_res,
-        "zero_cot_calibration": zc_res,
-        "unseen_apps": ua_res,
     }
+    if not args.b2r_only:
+        s3_res = evaluate_s3_interruption(
+            model,
+            tokenizer,
+            pt,
+            vit,
+            gate_config=eval_gate_cfg,
+            use_playwright_app=not args.no_playwright,
+            model_family=detected_family,
+            reasoning_effort=args.reasoning_effort,
+        )
+        zc_res = evaluate_zero_cot_calibration(
+            model,
+            tokenizer,
+            pt,
+            vit,
+            model_family=detected_family,
+            reasoning_effort=args.reasoning_effort,
+        )
+        ua_res = evaluate_unseen_apps_closed_loop(
+            model,
+            tokenizer,
+            pt,
+            vit,
+            gate_config=eval_gate_cfg,
+            max_ticks_per_task=args.max_ticks,
+            seed=args.seed,
+            use_playwright=not args.no_playwright,
+            trace_dir=args.output_dir / "eval_traces",
+            model_family=detected_family,
+            reasoning_effort=args.reasoning_effort,
+            compaction_mode=args.compaction_mode,
+        )
+        summary["s3_interruption"] = s3_res
+        summary["zero_cot_calibration"] = zc_res
+        summary["unseen_apps"] = ua_res
     if args.b2r_holdout_jsonl is not None and args.b2r_holdout_jsonl.exists():
         b2r_recs = [
             json.loads(line)
@@ -1301,13 +1652,19 @@ def main() -> None:
             pt,
             vit,
             b2r_recs,
+            gate_config=eval_gate_cfg,
             max_clips=args.b2r_max_clips,
+            model_family=detected_family,
+            reasoning_effort=args.reasoning_effort,
         )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     (args.output_dir / "batch0_eval_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    md = format_batch0_eval_markdown(summary)
-    (args.output_dir / "batch0_eval_report.md").write_text(md, encoding="utf-8")
-    print(md)
+    if not args.b2r_only:
+        md = format_batch0_eval_markdown(summary)
+        (args.output_dir / "batch0_eval_report.md").write_text(md, encoding="utf-8")
+        print(md)
+    else:
+        print(json.dumps(summary.get("proactive_onset", {}), indent=2))
 
 
 if __name__ == "__main__":

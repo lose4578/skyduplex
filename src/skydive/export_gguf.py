@@ -534,6 +534,38 @@ def export_gguf(
     modelfile_path = Path(plan["outputs"]["modelfile"])
     modelfile_path.write_text(plan["modelfile_content"], encoding="utf-8")
 
+    # F-P1-12: Write skyduplex_config.json alongside GGUF/mmproj so Mac llamacpp_native
+    # auto-detects force_corner_anchors, G3 gate config, native AR (grid_hw=None), and C2 compaction!
+    from skydive.model_loader import (
+        SKYDUPLEX_CONFIG_FILENAME,
+        SkyDuplexMetadata,
+        infer_model_family,
+    )
+    from skydive.perception.gate import detect_checkpoint_corner_anchors
+
+    cfg_dst = out_dir / SKYDUPLEX_CONFIG_FILENAME
+    src_cfg = src_dir / SKYDUPLEX_CONFIG_FILENAME
+    has_corners = detect_checkpoint_corner_anchors(src_dir)
+    if src_cfg.is_file():
+        meta = SkyDuplexMetadata.from_dict(json.loads(src_cfg.read_text(encoding="utf-8")))
+        if has_corners:
+            meta.gate_config["force_corner_anchors"] = True
+    else:
+        meta = SkyDuplexMetadata(
+            model_family=infer_model_family(validation.get("model_type") or str(src_dir)),
+            protocol_tokens=dict(validation.get("protocol_tokens") or {}),
+            gate_config={
+                "tau_sem_floor": 0.0274,
+                "k_sigma": 3.0,
+                "k_sigma_lossy": 1.82,
+                "keyframe_dirty_ratio": 0.25,
+                "keyframe_max_dirty_quads": 48,
+                "force_corner_anchors": has_corners,
+            },
+        )
+    cfg_dst.write_text(json.dumps(meta.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    plan["outputs"]["skyduplex_config"] = str(cfg_dst)
+
     if not keep_base_gguf and plan["outputs"]["quantized_gguf"]:
         base_path = Path(plan["outputs"]["base_gguf"])
         if base_path.is_file() and base_path != Path(plan["outputs"]["final_gguf"]):

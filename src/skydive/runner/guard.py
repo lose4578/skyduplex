@@ -112,6 +112,17 @@ class FreshFrameGuard:
     def next_ack_id(self) -> int:
         return self._next_ack_id
 
+    def allocate_ack_id(self, explicit_id: Optional[int] = None) -> int:
+        """Allocate a strictly monotonic unique ack ID across both clicks and zoom observations."""
+        if explicit_id is not None:
+            ack_id = int(explicit_id)
+            if ack_id >= self._next_ack_id:
+                self._next_ack_id = ack_id + 1
+            return ack_id
+        ack_id = self._next_ack_id
+        self._next_ack_id += 1
+        return ack_id
+
     def reset(self) -> None:
         """Reset ack ID sequence counter and clear action receipt ledger for a new session."""
         self._next_ack_id = 1

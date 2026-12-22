@@ -395,9 +395,9 @@ def render_streaming_events(
             ex, ey = format_coord(
                 step.norm_end_x, step.norm_end_y, coord_format, step.width, step.height
             )
-            act_text = f"<|act|>drag({sx}, {sy}, {ex}, {ey})<|/act|>"
+            act_text = f"<|act|>drag({sx},{sy},{ex},{ey})<|/act|>"
         else:
-            act_text = f"<|act|>click({sx}, {sy})<|/act|>"
+            act_text = f"<|act|>click({sx},{sy})<|/act|>"
         events.append(
             {
                 "t_ms": step.t_feasible_ms,

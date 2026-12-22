@@ -24,12 +24,23 @@ FORBIDDEN_FILENAMES = {
 FORBIDDEN_PATH_PREFIXES = (
     "web/",
     "logs/",
+    "docs/audits/",
 )
 
 GENERIC_DENYLIST_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("cluster_home_path", re.compile(r"/cluster-home/")),
     ("private_oss_mount", re.compile(r"(?:^|[\s\"'=(])/oss/")),
+    ("private_oss_vendor", re.compile(r"\bstellaredge\b", re.IGNORECASE)),
+    ("private_oss_bucket", re.compile(r"env-reconstruct", re.IGNORECASE)),
+    ("private_oss_endpoint", re.compile(r"oss-cn-shenzhen", re.IGNORECASE)),
+    ("private_cluster_node", re.compile(r"\b(?:szgpu0[1-4]|login0[1-4]|slurmctld)\b", re.IGNORECASE)),
+    ("private_conda_path", re.compile(r"(?:/cluster-home/|/home/[A-Za-z0-9._-]+/)miniforge3")),
+    ("internal_teacher_domain", re.compile(r"api\.muzeai\.top", re.IGNORECASE)),
+    ("internal_teacher_alias", re.compile(r"gpt-6\.2-sol", re.IGNORECASE)),
+    ("private_portal_domain", re.compile(r"traly\.org", re.IGNORECASE)),
     ("hardcoded_local_proxy", re.compile(r"127\.0\.0\.1:1056")),
+    ("aliyun_access_key", re.compile(r"\bLTAI[A-Za-z0-9]{12,}\b")),
+    ("github_secret_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]{20,}\b")),
     ("openai_secret_key", re.compile(r"\bsk-[A-Za-z0-9]{24,}\b")),
     ("hf_secret_token", re.compile(r"\bhf_[A-Za-z0-9]{24,}\b")),
     ("private_key_header", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),

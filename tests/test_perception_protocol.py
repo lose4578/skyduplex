@@ -838,7 +838,9 @@ def test_sync_compactor_watermarks_and_5_section_s0_reset() -> None:
     assert comp.should_compact(seq_len=10000, is_safe_point=True) == (False, "")
     assert comp.should_compact(seq_len=12288, is_safe_point=False) == (False, "")
     assert comp.should_compact(seq_len=12288, is_safe_point=True) == (True, "soft_safe_point")
-    assert comp.should_compact(seq_len=12288, is_safe_point=False, incoming_keyframe=True) == (
+    # P1-20: Soft incoming keyframe MUST wait for a safe point (never truncate mid-open say/think)
+    assert comp.should_compact(seq_len=12288, is_safe_point=False, incoming_keyframe=True) == (False, "")
+    assert comp.should_compact(seq_len=12288, is_safe_point=True, incoming_keyframe=True) == (
         True,
         "soft_incoming_keyframe",
     )

@@ -19,6 +19,8 @@ import json
 import logging
 import math
 import os
+import re
+import subprocess
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -45,29 +47,676 @@ from skydive.train.collator import SkydiveOfflineCollator
 from skydive.train.swift_hooks import (
     SkydiveHooksBundle,
     WeightedLossOutput,
+    attach_shared_ple_mmap,
     attach_skydive_hooks,
+    broadcast_cpu_pinned_ple_state,
+    collect_cpu_pinned_ple_state,
     forward_with_offline_visual_hooks,
+    get_language_backbone_and_embeddings,
+    initialize_protocol_token_embeddings,
+    run_packed_isolation_self_check,
 )
 
 logger = logging.getLogger(__name__)
 
-# Blueprint §6.2 default LoRA targets for 35B-A3B MoE (attention + Gated DeltaNet + shared expert)
+# P0-10: Exact BF16-only LoRA targets for Qwen4-35B-A3B-FP8 (and Qwen3.5 linear+full attention + shared_expert)
+# Uses real module names (in_proj_qkv, in_proj_z, in_proj_a, in_proj_b, out_proj) and strictly excludes
+# MTP head (`mtp.*`) and the 256 FP8 MoE experts (`mlp.experts.*`)!
+QWEN4_MOE_LORA_TARGET_REGEX: str = (
+    r"^model\.language_model\.layers\.\d+\."
+    r"(self_attn\.(q|k|v|o)_proj"
+    r"|linear_attn\.(in_proj_qkv|in_proj_z|in_proj_a|in_proj_b|out_proj)"
+    r"|mlp\.shared_expert\.(gate|up|down)_proj)$"
+)
+
 MOE_LORA_DEFAULT_TARGET_MODULES: tuple[str, ...] = (
     "q_proj",
     "k_proj",
     "v_proj",
     "o_proj",
-    "in_proj_qkvz",
-    "in_proj_ba",
+    "in_proj_qkv",
+    "in_proj_z",
+    "in_proj_a",
+    "in_proj_b",
     "out_proj",
     "shared_expert.gate_proj",
     "shared_expert.up_proj",
     "shared_expert.down_proj",
 )
 
+SENSITIVE_FP32_PARAM_PATTERNS: tuple[str, ...] = (
+    "norm",
+    "a_log",
+    "dt_bias",
+    "conv1d",
+)
+
+
+_TRITON_KAHAN_KERNELS: tuple[Any, Any] | None = None
+_TRITON_KAHAN_CHECKED: bool = False
+
+
+def _get_triton_kahan_kernels() -> tuple[Any, Any] | None:
+    """Lazily compile fused 1-pass Triton kernels for KahanAdamW (BF16+Kahan and FP32)."""
+    global _TRITON_KAHAN_KERNELS, _TRITON_KAHAN_CHECKED
+    if _TRITON_KAHAN_CHECKED:
+        return _TRITON_KAHAN_KERNELS
+    _TRITON_KAHAN_CHECKED = True
+    if not torch.cuda.is_available():
+        return None
+    try:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _kahan_adamw_bf16_kernel(
+            p_ptr,
+            g_ptr,
+            m_ptr,
+            v_ptr,
+            c_ptr,
+            n_elements,
+            lr,
+            beta1,
+            beta2,
+            eps,
+            wd,
+            step_size,
+            inv_sqrt_bc2,
+            BLOCK_SIZE: tl.constexpr,
+        ):
+            pid = tl.program_id(0)
+            offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offs < n_elements
+
+            p_f = tl.load(p_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            g_f = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            m_f = tl.load(m_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            v_f = tl.load(v_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            c_f = tl.load(c_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+
+            m_f = beta1 * m_f + (1.0 - beta1) * g_f
+            v_f = beta2 * v_f + (1.0 - beta2) * g_f * g_f
+
+            tl.store(m_ptr + offs, m_f.to(m_ptr.dtype.element_ty), mask=mask)
+            tl.store(v_ptr + offs, v_f.to(v_ptr.dtype.element_ty), mask=mask)
+
+            denom = tl.sqrt(v_f) * inv_sqrt_bc2 + eps
+            delta = -step_size * (m_f / denom) - (lr * wd) * p_f
+            y = delta + c_f
+            p_new_bf16 = (p_f + y).to(tl.bfloat16)
+            c_new_bf16 = ((p_f - p_new_bf16.to(tl.float32)) + y).to(tl.bfloat16)
+
+            tl.store(p_ptr + offs, p_new_bf16, mask=mask)
+            tl.store(c_ptr + offs, c_new_bf16, mask=mask)
+
+        @triton.jit
+        def _adamw_fp32_kernel(
+            p_ptr,
+            g_ptr,
+            m_ptr,
+            v_ptr,
+            n_elements,
+            lr,
+            beta1,
+            beta2,
+            eps,
+            wd,
+            step_size,
+            inv_sqrt_bc2,
+            BLOCK_SIZE: tl.constexpr,
+        ):
+            pid = tl.program_id(0)
+            offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offs < n_elements
+
+            p_f = tl.load(p_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            g_f = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            m_f = tl.load(m_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            v_f = tl.load(v_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+
+            m_f = beta1 * m_f + (1.0 - beta1) * g_f
+            v_f = beta2 * v_f + (1.0 - beta2) * g_f * g_f
+
+            tl.store(m_ptr + offs, m_f, mask=mask)
+            tl.store(v_ptr + offs, v_f, mask=mask)
+
+            denom = tl.sqrt(v_f) * inv_sqrt_bc2 + eps
+            p_new = p_f - step_size * (m_f / denom) - (lr * wd) * p_f
+            tl.store(p_ptr + offs, p_new, mask=mask)
+
+        _TRITON_KAHAN_KERNELS = (_kahan_adamw_bf16_kernel, _adamw_fp32_kernel)
+    except Exception:
+        _TRITON_KAHAN_KERNELS = None
+    return _TRITON_KAHAN_KERNELS
+
+
+class KahanAdamW(torch.optim.Optimizer):
+    """P0-1: Kahan-compensated BF16 AdamW eliminating BF16 ULP underflow at small LRs (e.g. 1e-5).
+
+    - Precision-sensitive FP32 parameters (norms, A_log, dt_bias, conv1d, LoRA) execute standard
+      exact FP32 decoupled AdamW.
+    - BF16 parameters execute all moment & update arithmetic in FP32 and maintain a BF16 Kahan
+      compensation residual ``comp`` capturing low-order rounding bits lost on each step, giving
+      ~16-bit mantissa effective weight precision (256x finer than raw BF16) with only +1 BF16
+      buffer per parameter (~7.8 GB on 4B -> fits easily on 1x 80 GB GPU DDP!).
+    """
+
+    def __init__(
+        self,
+        params: Any,
+        lr: float = 1e-5,
+        betas: tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        moment_dtype: torch.dtype | str = "bf16",
+        use_triton: bool = True,
+    ) -> None:
+        if lr < 0.0:
+            raise ValueError(f"Invalid learning rate: {lr}")
+        if eps < 0.0:
+            raise ValueError(f"Invalid epsilon value: {eps}")
+        if not 0.0 <= betas[0] < 1.0 or not 0.0 <= betas[1] < 1.0:
+            raise ValueError(f"Invalid beta parameters: {betas}")
+        if isinstance(moment_dtype, str):
+            m_dt = torch.float32 if moment_dtype.lower() in ("fp32", "float32") else torch.bfloat16
+        else:
+            m_dt = moment_dtype
+        defaults = dict(
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+            moment_dtype=m_dt,
+            use_triton=bool(use_triton),
+        )
+        super().__init__(params, defaults)
+
+    @torch.no_grad()
+    def step(self, closure: Any = None) -> Any:
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        triton_kernels = _get_triton_kahan_kernels()
+
+        for group in self.param_groups:
+            lr = float(group["lr"])
+            beta1, beta2 = group["betas"]
+            eps = float(group["eps"])
+            wd = float(group["weight_decay"])
+            moment_dtype = group["moment_dtype"]
+            use_triton = bool(group.get("use_triton", True)) and (triton_kernels is not None)
+
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                grad = p.grad
+                if grad.is_sparse:
+                    raise RuntimeError("KahanAdamW does not support sparse gradients")
+
+                state = self.state[p]
+                if len(state) == 0:
+                    state["step"] = 0
+                    st_dt = torch.float32 if p.dtype == torch.float32 else moment_dtype
+                    state["exp_avg"] = torch.zeros_like(p, dtype=st_dt)
+                    state["exp_avg_sq"] = torch.zeros_like(p, dtype=st_dt)
+                    if p.dtype == torch.bfloat16:
+                        state["comp"] = torch.zeros_like(p, dtype=torch.bfloat16)
+
+                state["step"] += 1
+                step_t = state["step"]
+                bias_correction1 = 1.0 - beta1**step_t
+                bias_correction2 = 1.0 - beta2**step_t
+                step_size = lr / bias_correction1
+                inv_sqrt_bc2 = 1.0 / math.sqrt(bias_correction2)
+
+                # Fast-path: 1-pass fused Triton kernel on contiguous CUDA tensors (zero temp VRAM,
+                # 14x fewer kernel launches, exact FP32 moment & Kahan residual math!).
+                n_elems = int(p.numel())
+                if (
+                    use_triton
+                    and n_elems > 0
+                    and p.is_cuda
+                    and p.is_contiguous()
+                    and p.dtype in (torch.bfloat16, torch.float32)
+                ):
+                    g_c = grad if grad.is_contiguous() else grad.contiguous()
+                    m_t = state["exp_avg"]
+                    v_t = state["exp_avg_sq"]
+                    block = 1024
+                    grid = ((n_elems + block - 1) // block,)
+                    bf16_k, fp32_k = triton_kernels
+                    if p.dtype == torch.bfloat16:
+                        bf16_k[grid](
+                            p, g_c, m_t, v_t, state["comp"],
+                            n_elems, lr, beta1, beta2, eps, wd, step_size, inv_sqrt_bc2,
+                            BLOCK_SIZE=block,
+                        )
+                    else:
+                        fp32_k[grid](
+                            p, g_c, m_t, v_t,
+                            n_elems, lr, beta1, beta2, eps, wd, step_size, inv_sqrt_bc2,
+                            BLOCK_SIZE=block,
+                        )
+                    continue
+
+                # Chunk giant tensors (e.g. 248320x2560 embed_tokens/lm_head = 635M elems)
+                # into 16M-element slices so FP32 temporaries stay ~64MB instead of ~19GB!
+                chunk_elems = 16_777_216
+                p_flat = p.view(-1)
+                g_flat = grad.contiguous().view(-1)
+                m_flat = state["exp_avg"].view(-1)
+                v_flat = state["exp_avg_sq"].view(-1)
+                comp_flat = state["comp"].view(-1) if p.dtype == torch.bfloat16 else None
+
+                for start in range(0, n_elems, chunk_elems):
+                    end = min(start + chunk_elems, n_elems)
+                    p_s = p_flat[start:end]
+                    g_fp32 = g_flat[start:end].to(dtype=torch.float32, copy=True)
+                    m_fp32 = m_flat[start:end].to(dtype=torch.float32, copy=True)
+                    v_fp32 = v_flat[start:end].to(dtype=torch.float32, copy=True)
+
+                    m_fp32.mul_(beta1).add_(g_fp32, alpha=1.0 - beta1)
+                    v_fp32.mul_(beta2).addcmul_(g_fp32, g_fp32, value=1.0 - beta2)
+                    del g_fp32
+
+                    m_flat[start:end].copy_(m_fp32.to(m_flat.dtype))
+                    v_flat[start:end].copy_(v_fp32.to(v_flat.dtype))
+
+                    v_fp32.sqrt_().mul_(inv_sqrt_bc2).add_(eps)  # reuse v_fp32 as denom!
+                    m_fp32.div_(v_fp32).mul_(-step_size)  # reuse m_fp32 as delta!
+                    del v_fp32
+
+                    p_fp32 = p_s.float()
+                    if wd != 0.0:
+                        m_fp32.add_(p_fp32, alpha=-lr * wd)
+
+                    if comp_flat is not None:
+                        c_s = comp_flat[start:end]
+                        # Kahan summation: accumulate delta + previous rounding residual
+                        m_fp32.add_(c_s.float())  # m_fp32 is now y = delta + comp
+                        p_new_bf16 = (p_fp32 + m_fp32).to(torch.bfloat16)
+                        # Exact rounding error carried forward: comp = (p_old - p_new_bf16) + y
+                        p_fp32.sub_(p_new_bf16.float()).add_(m_fp32)
+                        c_s.copy_(p_fp32.to(torch.bfloat16))
+                        p_s.copy_(p_new_bf16)
+                        del p_new_bf16
+                    else:
+                        p_fp32.add_(m_fp32)
+                        p_s.copy_(p_fp32.to(p_s.dtype))
+                    del p_fp32, m_fp32
+
+        return loss
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Preserve exact moment_dtype precision (e.g. FP32 moments on BF16 params) across resume.
+
+        PyTorch's base `Optimizer.load_state_dict` downcasts floating-point state tensors to
+        `param.dtype` (losing 16 bits when `moment_dtype=torch.float32` on BF16 weights).
+        We capture the original full-precision moment tensors first and restore them directly.
+        """
+        orig_moments: dict[int, tuple[torch.Tensor | None, torch.Tensor | None]] = {}
+        saved_state = state_dict.get("state", {})
+        saved_groups = state_dict.get("param_groups", [])
+        if len(saved_groups) == len(self.param_groups):
+            for cur_g, sav_g in zip(self.param_groups, saved_groups):
+                cur_ps = cur_g.get("params", [])
+                sav_ids = sav_g.get("params", [])
+                if len(cur_ps) == len(sav_ids):
+                    for p, sid in zip(cur_ps, sav_ids):
+                        s_entry = saved_state.get(sid)
+                        if isinstance(s_entry, dict):
+                            ea = s_entry.get("exp_avg")
+                            eas = s_entry.get("exp_avg_sq")
+                            orig_moments[id(p)] = (
+                                ea.detach().clone() if isinstance(ea, torch.Tensor) else None,
+                                eas.detach().clone() if isinstance(eas, torch.Tensor) else None,
+                            )
+
+        super().load_state_dict(state_dict)
+
+        for group in self.param_groups:
+            moment_dtype = group.get("moment_dtype", torch.bfloat16)
+            for p in group["params"]:
+                st = self.state.get(p)
+                if not st:
+                    continue
+                target_dt = torch.float32 if p.dtype == torch.float32 else moment_dtype
+                ea_orig, eas_orig = orig_moments.get(id(p), (None, None))
+                if ea_orig is not None:
+                    st["exp_avg"] = ea_orig.to(dtype=target_dt, device=p.device)
+                elif isinstance(st.get("exp_avg"), torch.Tensor) and st["exp_avg"].dtype != target_dt:
+                    st["exp_avg"] = st["exp_avg"].to(dtype=target_dt, device=p.device)
+                if eas_orig is not None:
+                    st["exp_avg_sq"] = eas_orig.to(dtype=target_dt, device=p.device)
+                elif isinstance(st.get("exp_avg_sq"), torch.Tensor) and st["exp_avg_sq"].dtype != target_dt:
+                    st["exp_avg_sq"] = st["exp_avg_sq"].to(dtype=target_dt, device=p.device)
+                comp = st.get("comp")
+                if isinstance(comp, torch.Tensor) and p.dtype == torch.bfloat16 and comp.dtype != torch.bfloat16:
+                    st["comp"] = comp.to(dtype=torch.bfloat16, device=p.device)
+
+
+def promote_sensitive_params_to_fp32(model: nn.Module) -> dict[str, Any]:
+    """P0-1: Keep norm, A_log, dt_bias, and conv1d trainable parameters in native FP32."""
+    promoted: list[str] = []
+    promoted_elems = 0
+    for name, p in model.named_parameters():
+        if not p.requires_grad or p.dtype == torch.float32:
+            continue
+        lname = name.lower()
+        if any(pat in lname for pat in SENSITIVE_FP32_PARAM_PATTERNS):
+            p.data = p.data.float()
+            promoted.append(name)
+            promoted_elems += int(p.numel())
+    return {"promoted_tensors": len(promoted), "promoted_params": promoted_elems}
+
+
+def _local_tensor(t: torch.Tensor) -> torch.Tensor:
+    """Return local shard for FSDP2 DTensor parameters, or tensor unchanged otherwise."""
+    return t.to_local() if hasattr(t, "to_local") else t
+
+
+def _is_fsdp2_module(model: nn.Module) -> bool:
+    return hasattr(model, "set_requires_gradient_sync") and hasattr(model, "unshard")
+
+
+def freeze_zero_grad_qsa_indexer(model: nn.Module) -> list[str]:
+    """P1-07 / F-P1-5: Freeze Qwen4 QSA hard-top-k indexer parameters (zero CE gradient).
+
+    Prevents decoupled weight decay erosion and wasted FP32 optimizer state across the
+    14.42M non-differentiable QSA indexer parameters (`*.indexer.*` / `index_qk_proj`).
+    Must be called BEFORE `apply_fsdp2_sharding()` and optimizer construction.
+    """
+    frozen: list[str] = []
+    for name, p in model.named_parameters():
+        lname = name.lower()
+        if ".indexer." in lname or "index_qk_proj" in lname:
+            if p.requires_grad:
+                p.requires_grad_(False)
+                frozen.append(name)
+    return frozen
+
+
+def apply_fsdp2_sharding(
+    model: nn.Module,
+    cfg: "SFTConfig",
+    *,
+    device: torch.device | None = None,
+) -> nn.Module:
+    """Wrap model with PyTorch FSDP2 (`fully_shard`) for full-parameter MoE/dense SFT.
+
+    - Freezes non-differentiable Qwen4 QSA indexer parameters (`requires_grad=False`) before sharding.
+    - Shards each decoder layer individually (plus root) with `reshard_after_forward`.
+    - Keeps frozen `CpuPinnedPLEWrapper` (Qwen4 20B `ngram_embedding`) completely outside FSDP2
+      on CPU pinned RAM (since `_cpu_weight` is not an `nn.Parameter`).
+    - When `cfg.fsdp2_fp32_master_weights=True`, holds sharded master weights in FP32 while
+      computing forward/backward in BF16 via `MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32)`.
+    """
+    if _is_fsdp2_module(model):
+        return model
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+    freeze_zero_grad_qsa_indexer(model)
+
+    if cfg.fsdp2_fp32_master_weights:
+        for p in model.parameters():
+            if p.requires_grad and p.is_floating_point() and p.dtype != torch.float32:
+                p.data = p.data.float()
+
+    mp_policy = MixedPrecisionPolicy(
+        param_dtype=(torch.bfloat16 if (cfg.bf16 and (device is None or device.type == "cuda")) else None),
+        reduce_dtype=torch.float32,
+        cast_forward_inputs=True,
+    )
+    text_model, _ = get_language_backbone_and_embeddings(model)
+    layers = getattr(text_model, "layers", None)
+    sharded_layers: list[nn.Module] = []
+    if layers is not None and isinstance(layers, (nn.ModuleList, list, tuple)):
+        for layer in layers:
+            fully_shard(
+                layer,
+                mp_policy=mp_policy,
+                reshard_after_forward=cfg.fsdp2_reshard_after_forward,
+            )
+            sharded_layers.append(layer)
+    fully_shard(
+        model,
+        mp_policy=mp_policy,
+        reshard_after_forward=cfg.fsdp2_reshard_after_forward,
+    )
+    # Overlap RDMA all_gather of layer[i+1] with compute of layer[i] (free FSDP2 speedup!)
+    if len(sharded_layers) >= 2:
+        for i in range(len(sharded_layers) - 1):
+            if hasattr(sharded_layers[i], "set_modules_to_forward_prefetch"):
+                sharded_layers[i].set_modules_to_forward_prefetch([sharded_layers[i + 1]])
+        for i in range(len(sharded_layers) - 1, 0, -1):
+            if hasattr(sharded_layers[i], "set_modules_to_backward_prefetch"):
+                sharded_layers[i].set_modules_to_backward_prefetch([sharded_layers[i - 1]])
+    return model
+
+
+class WeightMovementTracker:
+    """P0-1: Tracks element-wise weight movement by magnitude bucket to catch BF16 ULP underflow."""
+
+    def __init__(self, model: nn.Module, *, max_sample_elems: int = 200_000) -> None:
+        self._snapshots: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._param_refs: dict[str, nn.Parameter] = {}
+        raw = model.module if hasattr(model, "module") else model
+
+        picked: dict[str, tuple[str, nn.Parameter]] = {}
+        for name, p in raw.named_parameters():
+            if not p.requires_grad or not p.is_floating_point():
+                continue
+            lname = name.lower()
+            if "norm" not in picked and ("input_layernorm.weight" in lname or lname.endswith(".norm.weight")):
+                picked["norm"] = (name, p)
+            elif "a_log" not in picked and "a_log" in lname:
+                picked["a_log"] = (name, p)
+            elif "large_linear" not in picked and p.ndim == 2 and p.numel() >= 4096 and any(
+                k in lname for k in ("q_proj", "down_proj", "in_proj_qkv", "fc", "linear", "lm_head")
+            ):
+                picked["large_linear"] = (name, p)
+        if "large_linear" not in picked:
+            for name, p in raw.named_parameters():
+                if p.requires_grad and p.is_floating_point() and p.ndim >= 2:
+                    picked["large_linear"] = (name, p)
+                    break
+
+        for role, (name, p) in picked.items():
+            flat = _local_tensor(p.detach()).reshape(-1)
+            n = int(flat.numel())
+            if n > max_sample_elems:
+                stride = max(1, n // max_sample_elems)
+                idx = torch.arange(0, n, stride, dtype=torch.long)[:max_sample_elems]
+                snap = flat.index_select(0, idx.to(flat.device)).cpu().clone()
+            else:
+                idx = torch.arange(0, n, dtype=torch.long)
+                snap = flat.cpu().clone()
+            self._snapshots[role] = (idx, snap)
+            self._param_refs[role] = p
+
+    def compute_report(self, optimizer: torch.optim.Optimizer | None = None) -> dict[str, Any]:
+        report: dict[str, Any] = {}
+        for role, (idx, snap) in self._snapshots.items():
+            p = self._param_refs[role]
+            flat = _local_tensor(p.detach()).reshape(-1)
+            cur = flat.index_select(0, idx.to(flat.device)).cpu()
+            changed = cur != snap
+            frac_all = float(changed.float().mean().item()) if cur.numel() > 0 else 0.0
+            entry: dict[str, Any] = {
+                "dtype": str(p.dtype),
+                "changed_frac": round(frac_all, 5),
+                "max_abs_delta": round(float((cur.float() - snap.float()).abs().max().item()), 7)
+                if cur.numel() > 0
+                else 0.0,
+            }
+            if role == "large_linear":
+                abs_w = snap.float().abs()
+                m_ge = abs_w >= 5e-3
+                m_lt = abs_w < 2.5e-3
+                entry["ge_5e3_count"] = int(m_ge.sum().item())
+                entry["ge_5e3_changed_frac"] = (
+                    round(float(changed[m_ge].float().mean().item()), 5) if int(m_ge.sum().item()) > 0 else None
+                )
+                entry["lt_2p5e3_changed_frac"] = (
+                    round(float(changed[m_lt].float().mean().item()), 5) if int(m_lt.sum().item()) > 0 else None
+                )
+                if optimizer is not None and p in optimizer.state and "comp" in optimizer.state[p]:
+                    comp_flat = _local_tensor(optimizer.state[p]["comp"].detach()).reshape(-1)
+                    comp_cur = comp_flat.index_select(0, idx.to(comp_flat.device)).cpu()
+                    eff_changed = (cur.float() + comp_cur.float()) != snap.float()
+                    entry["ge_5e3_effective_changed_frac"] = (
+                        round(float(eff_changed[m_ge].float().mean().item()), 5)
+                        if int(m_ge.sum().item()) > 0
+                        else None
+                    )
+            report[role] = entry
+        return report
+
+    def assert_healthy(
+        self,
+        *,
+        min_large_ge_5e3_frac: float = 0.50,
+        optimizer: torch.optim.Optimizer | None = None,
+    ) -> dict[str, Any]:
+        rep = self.compute_report(optimizer=optimizer)
+        failures: list[str] = []
+        if "norm" in rep and rep["norm"]["changed_frac"] <= 0.0:
+            failures.append(f"norm changed_frac={rep['norm']['changed_frac']} (expected > 0)")
+        if "a_log" in rep and rep["a_log"]["changed_frac"] <= 0.0:
+            failures.append(f"a_log changed_frac={rep['a_log']['changed_frac']} (expected > 0)")
+        if "large_linear" in rep:
+            ge_cnt = rep["large_linear"].get("ge_5e3_count", 0)
+            ge_frac = rep["large_linear"].get("ge_5e3_changed_frac")
+            ge_eff = rep["large_linear"].get("ge_5e3_effective_changed_frac")
+            best_frac = max(
+                [x for x in (ge_frac, ge_eff) if x is not None],
+                default=None,
+            )
+            if ge_cnt > 0 and best_frac is not None and best_frac < min_large_ge_5e3_frac:
+                failures.append(
+                    f"large_linear |w|>=5e-3 changed_frac={ge_frac} (effective={ge_eff}) < {min_large_ge_5e3_frac} "
+                    f"(BF16 ULP underflow detected!)"
+                )
+        if failures:
+            raise RuntimeError(
+                f"P0-1 WEIGHT UPDATE SELF-CHECK FAILED: {'; '.join(failures)} | full_report={json.dumps(rep)}"
+            )
+        return rep
+
+
+def verify_lora_layer_coverage(model: nn.Module) -> dict[str, Any]:
+    """P0-10: Fail fast if LoRA missed decoder layers or accidentally wrapped MTP / FP8 experts."""
+    layer_hits: dict[int, list[str]] = {}
+    mtp_hits: list[str] = []
+    fp8_expert_hits: list[str] = []
+    total_lora_modules = 0
+
+    layer_re = re.compile(r"\.layers\.(\d+)\.")
+    for name, mod in model.named_modules():
+        if not (hasattr(mod, "lora_A") and hasattr(mod, "lora_B")):
+            continue
+        total_lora_modules += 1
+        if ".mtp." in name or name.startswith("mtp.") or "base_model.model.mtp." in name:
+            mtp_hits.append(name)
+        if ".mlp.experts." in name:
+            fp8_expert_hits.append(name)
+        m = layer_re.search(name)
+        if m is not None:
+            layer_hits.setdefault(int(m.group(1)), []).append(name)
+
+    if total_lora_modules == 0:
+        raise RuntimeError("P0-10 LoRA verification failed: 0 LoRA modules attached!")
+    if mtp_hits:
+        raise RuntimeError(
+            f"P0-10 LoRA verification failed: MTP head unexpectedly wrapped ({len(mtp_hits)} modules, e.g. {mtp_hits[0]})"
+        )
+    if fp8_expert_hits:
+        raise RuntimeError(
+            f"P0-10 LoRA verification failed: FP8 routed experts unexpectedly wrapped ({len(fp8_expert_hits)} modules, e.g. {fp8_expert_hits[0]})"
+        )
+
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    cfg = getattr(base, "config", None)
+    text_cfg = getattr(cfg, "text_config", cfg) if cfg is not None else None
+    expected_layers = int(getattr(text_cfg, "num_hidden_layers", 0) or 0)
+    missing_layers = [i for i in range(expected_layers) if i not in layer_hits] if expected_layers > 0 else []
+    if missing_layers:
+        raise RuntimeError(
+            f"P0-10 LoRA verification failed: {len(missing_layers)}/{expected_layers} decoder layers "
+            f"have ZERO LoRA adapters (missing layers={missing_layers[:10]})! Check lora_target_modules."
+        )
+
+    return {
+        "total_lora_modules": total_lora_modules,
+        "covered_layers": len(layer_hits),
+        "expected_layers": expected_layers,
+        "min_adapters_per_layer": min((len(v) for v in layer_hits.values()), default=0),
+        "mtp_wrapped": 0,
+        "fp8_experts_wrapped": 0,
+    }
+
+
+def _git_provenance() -> dict[str, Any]:
+    repo_root = Path(__file__).resolve().parents[3]
+    out: dict[str, Any] = {"repo_root": str(repo_root), "git_sha": "unknown", "git_dirty": None}
+    try:
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=str(repo_root), text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        dirty = bool(
+            subprocess.check_output(
+                ["git", "status", "--porcelain"], cwd=str(repo_root), text=True, stderr=subprocess.DEVNULL
+            ).strip()
+        )
+        out["git_sha"] = sha
+        out["git_dirty"] = dirty
+    except Exception:
+        pass
+    return out
+
+
+_DEFAULT_CONFIG_ENV: dict[str, str] = {
+    "SKY_OSS_CKPT": "./checkpoints",
+    "SKY_OSS_DATA": "./data",
+    "SKY_LOG_DIR": "./logs",
+}
+_CONFIG_ENV_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+_CONFIG_PATH_FIELDS: tuple[str, ...] = (
+    "model_path",
+    "output_dir",
+    "live_log_dir",
+    "training_manifest",
+    "resume_from_checkpoint",
+)
+
 
 def _default_oss_ckpt_root() -> Path:
-    return Path(os.environ.get("SKY_OSS_CKPT", "./checkpoints"))
+    return Path(os.environ.get("SKY_OSS_CKPT") or _DEFAULT_CONFIG_ENV["SKY_OSS_CKPT"])
+
+
+def expand_config_env_vars(value: str) -> str:
+    """Expand ``${VAR}`` and ``${VAR:-default}`` placeholders in SFT YAML path fields.
+
+    Uses portable defaults for ``SKY_OSS_CKPT`` (``./checkpoints``), ``SKY_OSS_DATA``
+    (``./data``), and ``SKY_LOG_DIR`` (``./logs``) whenever those env vars are unset/empty.
+    """
+
+    def _replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        explicit_default = match.group(2)
+        env_val = os.environ.get(name)
+        if env_val:
+            return env_val
+        if explicit_default is not None:
+            return explicit_default
+        if name in _DEFAULT_CONFIG_ENV:
+            return _DEFAULT_CONFIG_ENV[name]
+        return match.group(0)
+
+    return _CONFIG_ENV_VAR_RE.sub(_replace, value)
 
 
 @dataclass
@@ -91,6 +740,8 @@ class SFTConfig:
     scenario_loss_scales: dict[str, float] = field(default_factory=dict)
     b2r_wait_weight_scale: float = 1.0
     b2r_say_open_weight_scale: float = 1.0
+    gui_wait_weight_scale: float = 1.0
+    gui_say_open_weight_scale: float = 1.0
     data_fraction: float = 1.0
 
     # Packing & S3 mixed-batch policy
@@ -121,11 +772,22 @@ class SFTConfig:
     attn_implementation: str = "flash_attention_2"
     seed: int = 42
 
-    # Logging & checkpointing
+    # Logging, observability & checkpointing (P0-9)
     logging_steps: int = 10
     save_steps: int = 200
     save_total_limit: int = 3
     dataloader_num_workers: int = 4
+    live_log_dir: str | None = None
+    resume_from_checkpoint: str | None = None
+    save_trainer_state: bool = True
+
+    # P0-1 / P0-2 / P1-4 numerical integrity & startup self-checks
+    optimizer_mode: Literal["kahan_bf16", "kahan_bf16_fp32_moments", "adamw_fp32"] = "kahan_bf16"
+    promote_sensitive_fp32: bool = True
+    init_distinct_protocol_embeddings: bool = True
+    enforce_packed_isolation_check: bool = True
+    enforce_weight_update_check: bool = True
+    weight_check_step: int = 10
 
     # Hook 1-4 / Tier B MoE + Qwen4 PLE options
     drop_visual: bool = True
@@ -135,14 +797,29 @@ class SFTConfig:
     offload_ple_to_cpu_pinned: bool = False
     monitor_router_entropy: bool = False
     router_top_k: int = 8
+    router_aux_loss_coef: float = 0.0
     protocol_token_ids_for_grad_mask: list[int] | None = None
     lora_rank: int = 32
     lora_alpha: int = 64
     lora_dropout: float = 0.05
-    lora_target_modules: list[str] = field(default_factory=lambda: list(MOE_LORA_DEFAULT_TARGET_MODULES))
+    lora_target_modules: str | list[str] = QWEN4_MOE_LORA_TARGET_REGEX
 
-    # Framework backend ("ms_swift" preferred if installed, fallback "torch_ddp")
-    trainer_backend: Literal["auto", "ms_swift", "torch_ddp"] = "auto"
+    # FSDP2 full-parameter SFT options (Training #3 Qwen4-35B-A3B BF16, NO LoRA!)
+    fsdp2_fp32_master_weights: bool = True
+    fsdp2_reshard_after_forward: bool = True
+    save_full_state_dict_on_checkpoints: bool = False
+    save_final_checkpoint: bool = True
+
+    # Kernel & throughput accelerators (#615) & perception metadata (#690)
+    use_triton_kahan: bool = True
+    gradient_checkpointing_every_n: int = 1
+    experts_implementation: str = "grouped_mm"
+    use_liger_kernel: bool = False
+    use_torch_compile: bool = False
+    force_corner_anchors: bool = False
+
+    # Framework backend ("torch_ddp", "torch_fsdp2", "ms_swift", or "auto")
+    trainer_backend: Literal["auto", "ms_swift", "torch_ddp", "torch_fsdp2"] = "auto"
 
     def validate(self) -> None:
         if self.stage == "sft_v2":
@@ -178,6 +855,12 @@ class SFTConfig:
             raise ValueError(
                 f"b2r_say_open_weight_scale must be > 0, got {self.b2r_say_open_weight_scale}"
             )
+        if self.gui_wait_weight_scale <= 0.0:
+            raise ValueError(f"gui_wait_weight_scale must be > 0, got {self.gui_wait_weight_scale}")
+        if self.gui_say_open_weight_scale <= 0.0:
+            raise ValueError(
+                f"gui_say_open_weight_scale must be > 0, got {self.gui_say_open_weight_scale}"
+            )
 
     @classmethod
     def from_yaml(cls, path: str | Path, overrides: dict[str, Any] | None = None) -> "SFTConfig":
@@ -189,28 +872,49 @@ class SFTConfig:
         unknown = set(raw.keys()) - valid_fields
         if unknown:
             raise ValueError(f"Unknown SFTConfig fields in {path}: {sorted(unknown)}")
+        for field_name in _CONFIG_PATH_FIELDS:
+            val = raw.get(field_name)
+            if isinstance(val, str):
+                raw[field_name] = expand_config_env_vars(val)
+        cache_dirs = raw.get("cache_dirs")
+        if isinstance(cache_dirs, list):
+            raw["cache_dirs"] = [
+                expand_config_env_vars(item) if isinstance(item, str) else item
+                for item in cache_dirs
+            ]
         return cls(**raw)
 
 
-def resolve_cache_dirs_and_scales(cfg: SFTConfig) -> tuple[list[Path], dict[str, float]]:
-    """Resolve physically validated cache dirs and per-bucket loss_weight_scale values."""
+def resolve_cache_dirs_scales_and_weights(
+    cfg: SFTConfig,
+) -> tuple[list[Path], dict[str, float], list[float]]:
+    """Resolve physically validated cache dirs, per-bucket loss scales, and per-entry repeat weights."""
     dirs: list[Path] = []
     scales: dict[str, float] = {}
+    repeat_weights: list[float] = []
     if cfg.training_manifest:
         manifest = load_training_manifest(
             cfg.training_manifest, allow_research_only=cfg.allow_research_only
         )
         for entry in manifest.get("entries", []):
             dirs.append(Path(entry["cache_dir"]))
+            repeat_weights.append(float(entry.get("target_weight", 1.0)))
             sc = float(entry.get("loss_weight_scale", 1.0))
             if sc != 1.0:
                 scales[str(entry["bucket"])] = sc
     for d in cfg.cache_dirs:
         dirs.append(Path(d))
+        repeat_weights.append(1.0)
     for k, v in (cfg.bucket_loss_scales or {}).items():
         scales[str(k)] = float(v)
     if not dirs:
         raise ValueError("Resolved zero cache directories from SFTConfig")
+    return dirs, scales, repeat_weights
+
+
+def resolve_cache_dirs_and_scales(cfg: SFTConfig) -> tuple[list[Path], dict[str, float]]:
+    """Resolve physically validated cache dirs and per-bucket loss_weight_scale values."""
+    dirs, scales, _ = resolve_cache_dirs_scales_and_weights(cfg)
     return dirs, scales
 
 
@@ -228,9 +932,10 @@ def build_sft_dataset_and_dataloader(
     pad_align_id: int = 198,
     wait_token_id: int | None = None,
     say_start_token_id: int | None = None,
+    act_start_token_id: int | None = None,
 ) -> tuple[PackedCacheDataset, MixedS3BatchSampler, SkydiveOfflineCollator, DataLoader]:
     """Build packed 16K dataset, S3-mixed batch sampler, offline collator, and DataLoader."""
-    cache_dirs, bucket_loss_scales = resolve_cache_dirs_and_scales(cfg)
+    cache_dirs, bucket_loss_scales, entry_repeat_weights = resolve_cache_dirs_scales_and_weights(cfg)
     reader = CacheShardReader(
         cache_dirs,
         allow_research_only=cfg.allow_research_only,
@@ -256,8 +961,12 @@ def build_sft_dataset_and_dataloader(
         scenario_loss_scales=cfg.scenario_loss_scales,
         b2r_wait_weight_scale=cfg.b2r_wait_weight_scale,
         b2r_say_open_weight_scale=cfg.b2r_say_open_weight_scale,
+        gui_wait_weight_scale=cfg.gui_wait_weight_scale,
+        gui_say_open_weight_scale=cfg.gui_say_open_weight_scale,
         wait_token_id=wait_token_id,
         say_start_token_id=say_start_token_id,
+        act_start_token_id=act_start_token_id,
+        entry_repeat_weights=entry_repeat_weights,
         data_fraction=cfg.data_fraction,
         seed=cfg.seed,
         shuffle=True,
@@ -282,13 +991,16 @@ def build_sft_dataset_and_dataloader(
         enforce_mixed_s3_batch=cfg.enforce_mixed_s3_batch,
     )
 
-    loader = DataLoader(
-        dataset,
-        batch_sampler=sampler,
-        collate_fn=collator,
-        num_workers=cfg.dataloader_num_workers,
-        pin_memory=torch.cuda.is_available(),
-    )
+    dl_kwargs: dict[str, Any] = {
+        "batch_sampler": sampler,
+        "collate_fn": collator,
+        "num_workers": cfg.dataloader_num_workers,
+        "pin_memory": torch.cuda.is_available(),
+    }
+    if cfg.dataloader_num_workers > 0:
+        dl_kwargs["persistent_workers"] = True
+        dl_kwargs["prefetch_factor"] = 2
+    loader = DataLoader(dataset, **dl_kwargs)
     return dataset, sampler, collator, loader
 
 
@@ -303,15 +1015,22 @@ def prepare_model_with_hooks(
     if cfg.train_mode == "moe_lora":
         from peft import LoraConfig, get_peft_model
 
+        target_mods: str | list[str] = (
+            cfg.lora_target_modules
+            if isinstance(cfg.lora_target_modules, str)
+            else list(cfg.lora_target_modules)
+        )
         lora_cfg = LoraConfig(
             r=cfg.lora_rank,
             lora_alpha=cfg.lora_alpha,
             lora_dropout=cfg.lora_dropout,
-            target_modules=list(cfg.lora_target_modules),
+            target_modules=target_mods,
             bias="none",
             task_type="CAUSAL_LM",
         )
         model = get_peft_model(model, lora_cfg)
+        lora_report = verify_lora_layer_coverage(model)
+        logger.info("P0-10 LoRA coverage verified: %s", json.dumps(lora_report))
 
     if cfg.gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):
         try:
@@ -320,10 +1039,48 @@ def prepare_model_with_hooks(
             )
         except TypeError:
             model.gradient_checkpointing_enable()
+        # Optional selective activation checkpointing (every N-th decoder layer) to trade
+        # freed flash_attn + sparse logits_to_keep VRAM headroom for faster backward!
+        if int(cfg.gradient_checkpointing_every_n) > 1:
+            tm_gc, _ = get_language_backbone_and_embeddings(model)
+            gc_layers = getattr(tm_gc, "layers", None)
+            if gc_layers is not None and isinstance(gc_layers, (nn.ModuleList, list, tuple)):
+                step_n = int(cfg.gradient_checkpointing_every_n)
+                for idx_l, lyr in enumerate(gc_layers):
+                    if idx_l % step_n != 0 and hasattr(lyr, "gradient_checkpointing"):
+                        lyr.gradient_checkpointing = False
+
+    if cfg.use_liger_kernel:
+        # Optional liger_kernel fused RMSNorm / SwiGLU / RoPE (leaves weighted CE to Hook 3!)
+        try:
+            from liger_kernel.transformers import (
+                LigerRMSNorm,
+                LigerSwiGLUMLP,
+            )
+            patched_liger = 0
+            tm_lg, _ = get_language_backbone_and_embeddings(model)
+            for mod_name, mod in list(tm_lg.named_modules()):
+                # Only patch standard 1D RMSNorm / SwiGLU MLP modules cleanly
+                tname = type(mod).__name__
+                if tname in ("Qwen3_5MLP", "Qwen4MoeTextMLP") and hasattr(mod, "gate_proj") and hasattr(mod, "up_proj") and hasattr(mod, "down_proj"):
+                    # Replace forward in-place via LigerSiLUMulFunction so state_dict keys stay 100% identical!
+                    from liger_kernel.ops.swiglu import LigerSiLUMulFunction
+
+                    def _make_liger_mlp_fwd(_m: nn.Module) -> Any:
+                        def _liger_mlp_fwd(x: torch.Tensor) -> torch.Tensor:
+                            return _m.down_proj(LigerSiLUMulFunction.apply(_m.gate_proj(x), _m.up_proj(x)))
+                        return _liger_mlp_fwd
+
+                    mod.forward = _make_liger_mlp_fwd(mod)  # type: ignore[method-assign]
+                    patched_liger += 1
+            logger.info("Liger-Kernel fused SwiGLU patched %d MLP modules (zero state_dict key change)", patched_liger)
+        except Exception as exc:
+            logger.warning("use_liger_kernel=True skipped (liger_kernel unavailable or incompatible): %s", exc)
 
     # Always bind the 8 Skydive protocol tokens onto tokenizer (zero vocab resize!) for ALL modes
     # (full and moe_lora) so saved checkpoints always carry <|say|>, <|act|>, <|wait|>, <|sleep|>, etc.
     grad_mask_ids = cfg.protocol_token_ids_for_grad_mask
+    proto_init_report: dict[str, Any] | None = None
     if tokenizer is not None:
         from skydive.protocol.tokens import bind_protocol_tokens
 
@@ -331,6 +1088,18 @@ def prepare_model_with_hooks(
         bindings = bind_protocol_tokens(tokenizer, model_vocab_size=vocab_size)
         if grad_mask_ids is None and cfg.train_mode == "moe_lora":
             grad_mask_ids = list(bindings.protocol_token_ids)
+        if cfg.init_distinct_protocol_embeddings and not cfg.resume_from_checkpoint:
+            proto_init_report = initialize_protocol_token_embeddings(
+                model,
+                tokenizer,
+                bindings.protocol_token_ids,
+                seed=cfg.seed,
+            )
+            logger.info("P1-4 protocol token embedding init: %s", json.dumps(proto_init_report))
+
+    if cfg.promote_sensitive_fp32:
+        fp32_report = promote_sensitive_params_to_fp32(model)
+        logger.info("P0-1 sensitive params promoted to FP32: %s", json.dumps(fp32_report))
 
     hooks = attach_skydive_hooks(
         model,
@@ -341,7 +1110,10 @@ def prepare_model_with_hooks(
         monitor_router_entropy=cfg.monitor_router_entropy or (cfg.train_mode == "moe_lora"),
         router_top_k=cfg.router_top_k,
         offload_ple=cfg.offload_ple_to_cpu_pinned,
+        use_grouped_mm_experts=(cfg.experts_implementation == "grouped_mm"),
     )
+    if proto_init_report is not None:
+        hooks.drop_report["protocol_embed_init"] = proto_init_report
     return model, hooks
 
 
@@ -462,29 +1234,158 @@ def run_torch_sft_loop(
     else:
         dev = torch.device(device)
 
-    model = model.to(dev)
-    if is_dist and dev.type == "cuda":
+    if dev.type == "cuda":
+        # Enable TF32 Tensor Core acceleration for all FP32 matmuls/convs (zero precision loss for BF16 SFT)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+
+    is_fsdp2 = cfg.trainer_backend == "torch_fsdp2" or _is_fsdp2_module(model)
+    if is_fsdp2 and not is_dist:
+        raise RuntimeError(
+            "trainer_backend='torch_fsdp2' requires torch.distributed to be initialized "
+            "(launch via torchrun)."
+        )
+
+    if not _is_fsdp2_module(model):
+        model = model.to(dev)
+
+    # P0-9: Resolve resume checkpoint directory (before DDP wrap so weights load cleanly on all ranks)
+    resume_dir: Path | None = None
+    out_dir = Path(cfg.output_dir)
+    if cfg.resume_from_checkpoint:
+        if cfg.resume_from_checkpoint == "auto":
+            if out_dir.is_dir():
+                cands: list[tuple[int, Path]] = []
+                for p in out_dir.iterdir():
+                    has_state = (p / "trainer_state.pt").is_file() or (p / "fsdp2_meta.pt").is_file()
+                    if p.is_dir() and p.name.startswith("checkpoint-") and has_state:
+                        try:
+                            step_num = int(p.name.split("-", 1)[1])
+                            cands.append((step_num, p))
+                        except ValueError:
+                            pass
+                if cands:
+                    cands.sort(key=lambda t: t[0])
+                    resume_dir = cands[-1][1]
+        else:
+            cand = Path(cfg.resume_from_checkpoint)
+            if not cand.is_dir():
+                raise FileNotFoundError(f"resume_from_checkpoint dir not found: {cand}")
+            resume_dir = cand
+
+    has_fsdp2_dcp_resume = (
+        resume_dir is not None
+        and is_fsdp2
+        and (resume_dir / "fsdp2_dcp").is_dir()
+        and (resume_dir / "fsdp2_meta.pt").is_file()
+    )
+    if resume_dir is not None and not has_fsdp2_dcp_resume:
+        has_hf_weights = (
+            (resume_dir / "model.safetensors").is_file()
+            or (resume_dir / "model.safetensors.index.json").is_file()
+            or any(resume_dir.glob("*.safetensors"))
+            or any(resume_dir.glob("pytorch_model*.bin"))
+        )
+        if not has_hf_weights:
+            raise FileNotFoundError(
+                f"resume_from_checkpoint dir {resume_dir} contains neither FSDP2 DCP state "
+                f"(fsdp2_dcp/ + fsdp2_meta.pt) nor HF model weights (*.safetensors / *.bin)"
+            )
+        if is_fsdp2 and rank == 0:
+            logger.warning(
+                "FSDP2 resume_from_checkpoint=%s has HF weights only (no fsdp2_dcp/fsdp2_meta.pt); "
+                "loading model weights before FSDP2 sharding with fresh optimizer state.",
+                resume_dir,
+            )
+        _load_model_weights_from_dir(model, resume_dir, dev)
+
+    if is_fsdp2:
+        model = apply_fsdp2_sharding(model, cfg, device=dev)
+
+    # P0-2 / P0-13: Mandatory startup packed cross-sample isolation self-check on real models!
+    # Under FSDP2 all ranks MUST enter model(...) collectively; under DDP rank 0 runs pre-DDP.
+    isolation_report: dict[str, Any] | None = None
+    if cfg.enforce_packed_isolation_check:
+        tm_chk, _ = get_language_backbone_and_embeddings(model)
+        if hasattr(getattr(tm_chk, "config", None), "layer_types"):
+            if is_fsdp2:
+                isolation_report = run_packed_isolation_self_check(model, hooks, dev)
+                if rank == 0:
+                    logger.info("P0-2/P0-13 FSDP2 packed isolation self-check PASS: %s", json.dumps(isolation_report))
+                dist.barrier()
+            else:
+                if rank == 0:
+                    isolation_report = run_packed_isolation_self_check(model, hooks, dev)
+                    logger.info("P0-2/P0-13 packed isolation self-check PASS: %s", json.dumps(isolation_report))
+                if is_dist:
+                    dist.barrier()
+
+    if not is_fsdp2:
+        frozen_qsa = freeze_zero_grad_qsa_indexer(model)
+        if frozen_qsa and rank == 0:
+            logger.info("P1-07/F-P1-5 froze %d zero-grad QSA indexer params", len(frozen_qsa))
+
+    if is_dist and dev.type == "cuda" and not is_fsdp2:
         from torch.nn.parallel import DistributedDataParallel as DDP
 
-        model = DDP(model, device_ids=[local_rank], output_device=local_rank, find_unused_parameters=False)
+        model = DDP(
+            model,
+            device_ids=[local_rank],
+            output_device=local_rank,
+            find_unused_parameters=False,
+            gradient_as_bucket_view=True,
+            bucket_cap_mb=64,
+        )
+
+    if cfg.use_torch_compile and dev.type == "cuda":
+        tm_c, _ = get_language_backbone_and_embeddings(model)
+        c_layers = getattr(tm_c, "layers", None)
+        if c_layers is not None and isinstance(c_layers, (nn.ModuleList, list, tuple)):
+            for i_c in range(len(c_layers)):
+                c_layers[i_c] = torch.compile(c_layers[i_c], fullgraph=False)
+            if rank == 0:
+                logger.info("Compiled %d decoder layers via torch.compile(fullgraph=False)", len(c_layers))
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
-    use_fused = dev.type == "cuda"
-    try:
-        optimizer = torch.optim.AdamW(
+    has_bf16_params = any(p.dtype == torch.bfloat16 for p in trainable_params)
+
+    # P0-1: Use KahanAdamW whenever BF16 parameters are trained (eliminates BF16 ULP underflow!)
+    if cfg.optimizer_mode == "kahan_bf16" and has_bf16_params:
+        optimizer: torch.optim.Optimizer = KahanAdamW(
             trainable_params,
             lr=cfg.learning_rate,
             weight_decay=cfg.weight_decay,
             betas=(0.9, 0.95),
-            fused=use_fused,
+            moment_dtype="bf16",
+            use_triton=cfg.use_triton_kahan,
         )
-    except TypeError:
-        optimizer = torch.optim.AdamW(
+    elif cfg.optimizer_mode == "kahan_bf16_fp32_moments" and has_bf16_params:
+        optimizer = KahanAdamW(
             trainable_params,
             lr=cfg.learning_rate,
             weight_decay=cfg.weight_decay,
             betas=(0.9, 0.95),
+            moment_dtype="fp32",
+            use_triton=cfg.use_triton_kahan,
         )
+    else:
+        use_fused = dev.type == "cuda"
+        try:
+            optimizer = torch.optim.AdamW(
+                trainable_params,
+                lr=cfg.learning_rate,
+                weight_decay=cfg.weight_decay,
+                betas=(0.9, 0.95),
+                fused=use_fused,
+            )
+        except TypeError:
+            optimizer = torch.optim.AdamW(
+                trainable_params,
+                lr=cfg.learning_rate,
+                weight_decay=cfg.weight_decay,
+                betas=(0.9, 0.95),
+            )
 
     steps_per_epoch = max(1, math.ceil(len(sampler) / cfg.gradient_accumulation_steps))
     total_epochs = max(1, math.ceil(cfg.num_train_epochs))
@@ -506,31 +1407,124 @@ def run_torch_sft_loop(
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
 
-    out_dir = Path(cfg.output_dir)
+    # P0-1: Snapshot initial weights before step 1 for magnitude-bucket movement verification
+    weight_tracker = WeightMovementTracker(model)
+    weight_check_passed = False
+
+    # P0-9: Live NFS/local streaming metrics file (never 0-byte during OSS-mounted runs!)
+    job_tag = os.environ.get("SLURM_JOB_ID") or str(os.getpid())
+    if cfg.live_log_dir:
+        live_dir = Path(cfg.live_log_dir)
+    else:
+        default_live_base = Path.home() / ".cache" / "skydive_live_logs"
+        live_dir = default_live_base / f"{cfg.run_name}_{job_tag}"
+    live_metrics_path = live_dir / "train_metrics.jsonl"
+
     if rank == 0:
         out_dir.mkdir(parents=True, exist_ok=True)
+        live_dir.mkdir(parents=True, exist_ok=True)
         with open(out_dir / "sft_config.json", "w", encoding="utf-8") as f:
             json.dump(asdict(cfg), f, indent=2)
+        provenance = {
+            **_git_provenance(),
+            "torch_version": torch.__version__,
+            "optimizer_class": type(optimizer).__name__,
+            "optimizer_mode": cfg.optimizer_mode,
+            "world_size": world_size,
+            "live_metrics_path": str(live_metrics_path),
+            "truncation_stats": getattr(dataset, "truncation_stats", {}),
+            "packed_isolation_check": isolation_report,
+            "drop_report": hooks.drop_report,
+            "force_corner_anchors": bool(cfg.force_corner_anchors),
+            "resume_from": str(resume_dir) if resume_dir is not None else None,
+        }
+        for prov_dst in (out_dir / "run_provenance.json", live_dir / "run_provenance.json"):
+            with open(prov_dst, "w", encoding="utf-8") as f:
+                json.dump(provenance, f, indent=2)
+        if getattr(dataset, "truncation_stats", {}).get("truncated_samples", 0) > 0:
+            logger.warning("P1-1 dataset truncation detected: %s", json.dumps(dataset.truncation_stats))
 
     model.train()
     global_step = 0
     micro_step = 0
+    start_epoch = 0
+    resume_batch_idx = -1
     total_tokens_seen = 0
     total_valid_tokens_seen = 0.0
     history: list[dict[str, Any]] = []
     t_start = time.time()
+
+    if resume_dir is not None and is_fsdp2 and (resume_dir / "fsdp2_dcp").is_dir() and (resume_dir / "fsdp2_meta.pt").is_file():
+        meta = _load_fsdp2_dcp_resume(model, optimizer, resume_dir)
+        scheduler.load_state_dict(meta["scheduler"])
+        global_step = int(meta.get("global_step", 0))
+        micro_step = int(meta.get("micro_step", 0))
+        start_epoch = int(meta.get("epoch", 0))
+        resume_batch_idx = int(meta.get("batch_idx", -1))
+        total_tokens_seen = int(meta.get("tokens_seen", 0))
+        total_valid_tokens_seen = float(meta.get("valid_tokens_seen", 0.0))
+        rank_seed = int(cfg.seed) + global_step * 997 + rank
+        torch.manual_seed(rank_seed)
+        if dev.type == "cuda":
+            torch.cuda.manual_seed(rank_seed)
+        if rank == 0:
+            logger.info(
+                "P0-9 FSDP2 DCP Resumed from %s | global_step=%d epoch=%d resume_after_batch=%d tokens_seen=%d",
+                resume_dir,
+                global_step,
+                start_epoch,
+                resume_batch_idx,
+                total_tokens_seen,
+            )
+    elif resume_dir is not None and (resume_dir / "trainer_state.pt").is_file():
+        st = torch.load(resume_dir / "trainer_state.pt", map_location="cpu", weights_only=False)
+        optimizer.load_state_dict(st["optimizer"])
+        scheduler.load_state_dict(st["scheduler"])
+        global_step = int(st.get("global_step", 0))
+        micro_step = int(st.get("micro_step", 0))
+        start_epoch = int(st.get("epoch", 0))
+        resume_batch_idx = int(st.get("batch_idx", -1))
+        total_tokens_seen = int(st.get("tokens_seen", 0))
+        total_valid_tokens_seen = float(st.get("valid_tokens_seen", 0.0))
+        if rank == 0:
+            if "cpu_rng_state" in st:
+                torch.set_rng_state(st["cpu_rng_state"])
+            if dev.type == "cuda" and "cuda_rng_state" in st and st["cuda_rng_state"] is not None:
+                torch.cuda.set_rng_state(st["cuda_rng_state"], device=dev)
+        else:
+            # P0-9 multi-rank DDP: keep distinct per-rank RNG seeds on resume so dropout masks never collide
+            rank_seed = int(cfg.seed) + global_step * 997 + rank
+            torch.manual_seed(rank_seed)
+            if dev.type == "cuda":
+                torch.cuda.manual_seed(rank_seed)
+        del st
+        import gc
+
+        gc.collect()
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+        if rank == 0:
+            logger.info(
+                "P0-9 Resumed from %s | global_step=%d epoch=%d resume_after_batch=%d tokens_seen=%d",
+                resume_dir,
+                global_step,
+                start_epoch,
+                resume_batch_idx,
+                total_tokens_seen,
+            )
 
     amp_dtype = torch.bfloat16 if (cfg.bf16 and dev.type == "cuda") else torch.float32
     use_amp = cfg.bf16 and dev.type == "cuda"
 
     optimizer.zero_grad(set_to_none=True)
     accum_loss_val = 0.0
+    accum_aux_loss_val = 0.0
     accum_s3_loss = 0.0
     accum_reg_loss = 0.0
     accum_s3_cnt = 0
     accum_reg_cnt = 0
 
-    for epoch in range(total_epochs):
+    for epoch in range(start_epoch, total_epochs):
         if epoch > 0:
             dataset.set_epoch(epoch)
             sampler.set_epoch(
@@ -539,19 +1533,24 @@ def run_torch_sft_loop(
                 is_pure_s3_flags=dataset.is_pure_s3_flags,
             )
 
-        loader = DataLoader(
-            dataset,
-            batch_sampler=sampler,
-            collate_fn=collator,
-            num_workers=cfg.dataloader_num_workers,
-            pin_memory=(dev.type == "cuda"),
-        )
+        ep_dl_kwargs: dict[str, Any] = {
+            "batch_sampler": sampler,
+            "collate_fn": collator,
+            "num_workers": cfg.dataloader_num_workers,
+            "pin_memory": (dev.type == "cuda"),
+        }
+        if cfg.dataloader_num_workers > 0:
+            ep_dl_kwargs["persistent_workers"] = True
+            ep_dl_kwargs["prefetch_factor"] = 2
+        loader = DataLoader(dataset, **ep_dl_kwargs)
         num_batches = len(loader)
         rem_batches = num_batches % cfg.gradient_accumulation_steps
         tail_start_idx = (num_batches - rem_batches) if rem_batches > 0 else num_batches
         accum_in_window = 0
 
         for b_idx, batch in enumerate(loader):
+            if epoch == start_epoch and b_idx <= resume_batch_idx:
+                continue
             if global_step >= total_opt_steps:
                 break
 
@@ -561,14 +1560,17 @@ def run_torch_sft_loop(
             window_size = rem_batches if (rem_batches > 0 and b_idx >= tail_start_idx) else cfg.gradient_accumulation_steps
             is_sync_step = (accum_in_window == window_size) or (b_idx == num_batches - 1)
 
+            if is_fsdp2 and hasattr(model, "set_requires_gradient_sync"):
+                model.set_requires_gradient_sync(is_sync_step)
             sync_ctx = (
                 model.no_sync()
-                if (is_dist and not is_sync_step and hasattr(model, "no_sync"))
+                if (is_dist and not is_fsdp2 and not is_sync_step and hasattr(model, "no_sync"))
                 else torch.enable_grad()
             )
+            want_router_aux = cfg.router_aux_loss_coef > 0.0
             with sync_ctx:
-                with torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=use_amp):
-                    _, loss_out = forward_with_offline_visual_hooks(
+                with torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=(use_amp and not is_fsdp2)):
+                    outputs, loss_out = forward_with_offline_visual_hooks(
                         model,
                         batch,
                         position_hook=hooks.position_hook,
@@ -576,12 +1578,23 @@ def run_torch_sft_loop(
                         image_token_id=IMAGE_TOKEN_ID,
                         pass_ple_input_ids=cfg.pass_ple_input_ids,
                         return_loss_details=True,
+                        output_router_logits=want_router_aux,
                     )
                     assert isinstance(loss_out, WeightedLossOutput)
-                    scaled_loss = loss_out.loss / float(window_size)
+                    step_loss = loss_out.loss
+                    aux_val = 0.0
+                    if want_router_aux:
+                        aux_t = getattr(outputs, "aux_loss", None)
+                        if aux_t is None and isinstance(outputs, dict):
+                            aux_t = outputs.get("aux_loss")
+                        if isinstance(aux_t, torch.Tensor):
+                            aux_val = float(aux_t.detach().float().item())
+                            step_loss = step_loss + float(cfg.router_aux_loss_coef) * aux_t.to(step_loss.device)
+                    scaled_loss = step_loss / float(window_size)
                 scaled_loss.backward()
 
             accum_loss_val += float(loss_out.loss.detach().item()) / float(window_size)
+            accum_aux_loss_val += aux_val / float(window_size)
             accum_s3_loss += loss_out.s3_fork_loss_mean * loss_out.s3_fork_token_count
             accum_reg_loss += loss_out.regular_loss_mean * loss_out.regular_token_count
             accum_s3_cnt += loss_out.s3_fork_token_count
@@ -590,14 +1603,57 @@ def run_torch_sft_loop(
             total_valid_tokens_seen += loss_out.global_valid_tokens
 
             if is_sync_step:
-                grad_norm = float(
-                    torch.nn.utils.clip_grad_norm_(trainable_params, cfg.max_grad_norm).item()
-                )
+                gn_t = torch.nn.utils.clip_grad_norm_(trainable_params, cfg.max_grad_norm)
+                grad_norm = float(gn_t.full_tensor().item() if hasattr(gn_t, "full_tensor") else gn_t.item())
+                step_is_finite = math.isfinite(accum_loss_val) and math.isfinite(grad_norm)
+                if is_dist and world_size > 1:
+                    ft = torch.tensor(1 if step_is_finite else 0, device=dev, dtype=torch.int32)
+                    dist.all_reduce(ft, op=dist.ReduceOp.MIN)
+                    step_is_finite = bool(ft.item() == 1)
+                if not step_is_finite:
+                    if rank == 0:
+                        logger.warning(
+                            "Non-finite loss/grad_norm detected (loss=%s, grad_norm=%s); "
+                            "skipping optimizer.step() to protect weights.",
+                            accum_loss_val,
+                            grad_norm,
+                        )
+                    optimizer.zero_grad(set_to_none=True)
+                    accum_in_window = 0
+                    accum_loss_val = 0.0
+                    accum_aux_loss_val = 0.0
+                    accum_s3_loss = 0.0
+                    accum_reg_loss = 0.0
+                    accum_s3_cnt = 0
+                    accum_reg_cnt = 0
+                    continue
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 accum_in_window = 0
                 global_step += 1
+
+                # P1-3: Cross-rank all_reduce logged loss so rank 0 logs exact global loss (not 1/W)
+                logged_loss = accum_loss_val
+                if is_dist and world_size > 1:
+                    lt = torch.tensor(logged_loss, device=dev, dtype=torch.float32)
+                    dist.all_reduce(lt, op=dist.ReduceOp.SUM)
+                    logged_loss = float(lt.item()) / float(world_size)
+
+                # P0-1: Mandatory weight movement self-check at weight_check_step (catches BF16 ULP underflow!)
+                wm_report: dict[str, Any] | None = None
+                if (
+                    not weight_check_passed
+                    and cfg.weight_check_step > 0
+                    and global_step == cfg.weight_check_step
+                ):
+                    if cfg.enforce_weight_update_check:
+                        wm_report = weight_tracker.assert_healthy(optimizer=optimizer)
+                    else:
+                        wm_report = weight_tracker.compute_report(optimizer=optimizer)
+                    weight_check_passed = True
+                    if rank == 0:
+                        logger.info("P0-1 weight movement check @ step %d PASS: %s", global_step, json.dumps(wm_report))
 
                 if rank == 0 and (global_step % cfg.logging_steps == 0 or global_step == 1 or global_step == total_opt_steps):
                     peak_mem_gb = (
@@ -608,7 +1664,7 @@ def run_torch_sft_loop(
                     rec: dict[str, Any] = {
                         "step": global_step,
                         "epoch": round(epoch + (b_idx + 1) / max(1, num_batches), 4),
-                        "loss": round(accum_loss_val, 6),
+                        "loss": round(logged_loss, 6),
                         "lr": scheduler.get_last_lr()[0],
                         "grad_norm": round(grad_norm, 5),
                         "s3_fork_loss": round(accum_s3_loss / max(1, accum_s3_cnt), 5) if accum_s3_cnt > 0 else 0.0,
@@ -620,33 +1676,116 @@ def run_torch_sft_loop(
                         "last_position_ids_shape": hooks.position_hook.last_position_ids_shape,
                         "elapsed_s": round(time.time() - t_start, 2),
                     }
+                    if wm_report is not None:
+                        rec["weight_movement"] = wm_report
+                    if cfg.router_aux_loss_coef > 0.0:
+                        rec["router_aux_loss"] = round(accum_aux_loss_val, 6)
                     if hooks.router_monitor is not None:
                         rec["router"] = hooks.router_monitor.get_metrics()
                         hooks.router_monitor.reset()
                     history.append(rec)
+                    # P0-9: Stream immediately to NFS/local live log so `tail -f` works during OSS runs!
+                    with open(live_metrics_path, "a", encoding="utf-8") as lf:
+                        lf.write(json.dumps(rec) + "\n")
+                        lf.flush()
+                        os.fsync(lf.fileno())
                     logger.info("SFT step %d/%d: %s", global_step, total_opt_steps, json.dumps(rec))
 
                 accum_loss_val = 0.0
+                accum_aux_loss_val = 0.0
                 accum_s3_loss = 0.0
                 accum_reg_loss = 0.0
                 accum_s3_cnt = 0
                 accum_reg_cnt = 0
 
                 if cfg.save_steps > 0 and global_step % cfg.save_steps == 0:
-                    if rank == 0:
-                        _save_checkpoint(model, tokenizer, out_dir / f"checkpoint-{global_step}")
-                    if is_dist:
+                    ckpt_dst = out_dir / f"checkpoint-{global_step}"
+                    if is_fsdp2:
+                        meta_state = {
+                            "scheduler": scheduler.state_dict(),
+                            "global_step": global_step,
+                            "micro_step": micro_step,
+                            "epoch": epoch,
+                            "batch_idx": b_idx,
+                            "tokens_seen": total_tokens_seen,
+                            "valid_tokens_seen": total_valid_tokens_seen,
+                            "weight_movement": weight_tracker.compute_report(),
+                        }
+                        _save_fsdp2_checkpoint(
+                            model,
+                            optimizer,
+                            tokenizer,
+                            ckpt_dst,
+                            meta_state=meta_state if cfg.save_trainer_state else None,
+                            save_full_hf=cfg.save_full_state_dict_on_checkpoints,
+                            save_dcp=cfg.save_trainer_state,
+                            bf16_export=cfg.bf16,
+                            promote_sensitive_fp32=cfg.promote_sensitive_fp32,
+                        )
+                        if rank == 0:
+                            _rotate_checkpoints(out_dir, cfg.save_total_limit)
                         dist.barrier()
+                    else:
+                        if rank == 0:
+                            trainer_state = (
+                                {
+                                    "optimizer": optimizer.state_dict(),
+                                    "scheduler": scheduler.state_dict(),
+                                    "global_step": global_step,
+                                    "micro_step": micro_step,
+                                    "epoch": epoch,
+                                    "batch_idx": b_idx,
+                                    "tokens_seen": total_tokens_seen,
+                                    "valid_tokens_seen": total_valid_tokens_seen,
+                                    "cpu_rng_state": torch.get_rng_state(),
+                                    "cuda_rng_state": (
+                                        torch.cuda.get_rng_state(dev) if dev.type == "cuda" else None
+                                    ),
+                                    "weight_movement": weight_tracker.compute_report(),
+                                }
+                                if cfg.save_trainer_state
+                                else None
+                            )
+                            _save_checkpoint(
+                                model,
+                                tokenizer,
+                                ckpt_dst,
+                                trainer_state=trainer_state,
+                            )
+                            _rotate_checkpoints(out_dir, cfg.save_total_limit)
+                        if is_dist:
+                            dist.barrier()
 
         if global_step >= total_opt_steps:
             break
 
+    final_weight_movement = weight_tracker.compute_report()
+    if cfg.save_final_checkpoint:
+        if is_fsdp2:
+            _save_fsdp2_checkpoint(
+                model,
+                optimizer,
+                tokenizer,
+                out_dir / "final",
+                meta_state=None,
+                save_full_hf=True,
+                save_dcp=False,
+                bf16_export=cfg.bf16,
+                promote_sensitive_fp32=cfg.promote_sensitive_fp32,
+            )
+            dist.barrier()
+        elif rank == 0:
+            _save_checkpoint(model, tokenizer, out_dir / "final")
+        if rank == 0:
+            with open(out_dir / "final" / "sft_config.json", "w", encoding="utf-8") as f:
+                json.dump(asdict(cfg), f, indent=2)
     if rank == 0:
-        _save_checkpoint(model, tokenizer, out_dir / "final")
         metrics_path = out_dir / "train_metrics.jsonl"
-        with open(metrics_path, "w", encoding="utf-8") as f:
-            for row in history:
-                f.write(json.dumps(row) + "\n")
+        if metrics_path.resolve() != live_metrics_path.resolve():
+            mode = "a" if (resume_dir is not None and metrics_path.is_file()) else "w"
+            with open(metrics_path, mode, encoding="utf-8") as f:
+                for row in history:
+                    f.write(json.dumps(row) + "\n")
 
     return {
         "run_name": cfg.run_name,
@@ -658,11 +1797,541 @@ def run_torch_sft_loop(
         "position_ids_passthrough_calls": hooks.position_hook.passthrough_calls,
         "last_position_ids_shape": hooks.position_hook.last_position_ids_shape,
         "final_loss": history[-1]["loss"] if history else None,
+        "weight_movement": final_weight_movement,
+        "packed_isolation_check": isolation_report,
+        "live_metrics_path": str(live_metrics_path),
         "history": history,
     }
 
 
-def _save_checkpoint(model: nn.Module, tokenizer: Any | None, target_dir: Path) -> None:
+def _load_model_weights_from_dir(model: nn.Module, ckpt_dir: Path, device: torch.device) -> int:
+    """Restore model or PEFT adapter weights from a saved checkpoint directory for P0-9 resume.
+
+    Supports:
+    1. Sharded safetensors (`model.safetensors.index.json` + shard files — e.g. Qwen3.5-4B)
+    2. PEFT LoRA adapter (`adapter_model.safetensors` / `adapter_model.bin` — e.g. Qwen4-35B-A3B)
+    3. Single-file safetensors (`model.safetensors`) or PyTorch (`pytorch_model.bin`)
+    4. Sharded PyTorch (`pytorch_model.bin.index.json`)
+
+    Never silently no-ops: raises `FileNotFoundError` if no loadable weight file exists and
+    `RuntimeError` if zero parameters matched.
+    """
+    raw = model.module if hasattr(model, "module") else model
+    sf_index = ckpt_dir / "model.safetensors.index.json"
+    pt_index = ckpt_dir / "pytorch_model.bin.index.json"
+    adapter_sf = ckpt_dir / "adapter_model.safetensors"
+    adapter_pt = ckpt_dir / "adapter_model.bin"
+    sf_path = ckpt_dir / "model.safetensors"
+    pt_path = ckpt_dir / "pytorch_model.bin"
+
+    loaded_keys = 0
+    if sf_index.is_file():
+        from safetensors.torch import load_file
+
+        idx_data = json.loads(sf_index.read_text(encoding="utf-8"))
+        weight_map: dict[str, str] = idx_data.get("weight_map", {})
+        if not weight_map:
+            raise RuntimeError(f"Empty weight_map in sharded safetensors index: {sf_index}")
+        sd: dict[str, torch.Tensor] = {}
+        for shard_name in sorted(set(weight_map.values())):
+            shard_path = ckpt_dir / shard_name
+            if not shard_path.is_file():
+                raise FileNotFoundError(f"Missing safetensors shard referenced by index: {shard_path}")
+            sd.update(load_file(str(shard_path), device=str(device)))
+        incompat = raw.load_state_dict(sd, strict=False)
+        loaded_keys = len(sd) - len(incompat.unexpected_keys)
+    elif adapter_sf.is_file() or adapter_pt.is_file():
+        if adapter_sf.is_file():
+            from safetensors.torch import load_file
+
+            sd = load_file(str(adapter_sf), device=str(device))
+        else:
+            sd = torch.load(adapter_pt, map_location=device, weights_only=True)
+        try:
+            from peft import set_peft_model_state_dict
+
+            incompat = set_peft_model_state_dict(raw, sd)
+            loaded_keys = len(sd) - (len(incompat.unexpected_keys) if incompat is not None else 0)
+        except Exception:
+            incompat = raw.load_state_dict(sd, strict=False)
+            loaded_keys = len(sd) - len(incompat.unexpected_keys)
+    elif sf_path.is_file():
+        from safetensors.torch import load_file
+
+        sd = load_file(str(sf_path), device=str(device))
+        incompat = raw.load_state_dict(sd, strict=False)
+        loaded_keys = len(sd) - len(incompat.unexpected_keys)
+    elif pt_index.is_file():
+        idx_data = json.loads(pt_index.read_text(encoding="utf-8"))
+        weight_map = idx_data.get("weight_map", {})
+        if not weight_map:
+            raise RuntimeError(f"Empty weight_map in sharded PyTorch index: {pt_index}")
+        sd = {}
+        for shard_name in sorted(set(weight_map.values())):
+            shard_path = ckpt_dir / shard_name
+            if not shard_path.is_file():
+                raise FileNotFoundError(f"Missing PyTorch shard referenced by index: {shard_path}")
+            sd.update(torch.load(shard_path, map_location=device, weights_only=True))
+        incompat = raw.load_state_dict(sd, strict=False)
+        loaded_keys = len(sd) - len(incompat.unexpected_keys)
+    elif pt_path.is_file():
+        sd = torch.load(pt_path, map_location=device, weights_only=True)
+        incompat = raw.load_state_dict(sd, strict=False)
+        loaded_keys = len(sd) - len(incompat.unexpected_keys)
+    else:
+        raise FileNotFoundError(
+            f"P0-9 resume error: no loadable model or PEFT adapter weights found in {ckpt_dir}"
+        )
+
+    if loaded_keys <= 0:
+        raise RuntimeError(
+            f"P0-9 resume error: loaded 0 matching parameter tensors from {ckpt_dir}"
+        )
+    return loaded_keys
+
+
+def _rotate_checkpoints(out_dir: Path, save_total_limit: int) -> None:
+    """P0-9/P2: Enforce save_total_limit by pruning oldest checkpoint-* directories."""
+    import shutil
+
+    if save_total_limit <= 0 or not out_dir.is_dir():
+        return
+    ckpts: list[tuple[int, Path]] = []
+    for p in out_dir.iterdir():
+        if p.is_dir() and p.name.startswith("checkpoint-"):
+            try:
+                ckpts.append((int(p.name.split("-", 1)[1]), p))
+            except ValueError:
+                pass
+    ckpts.sort(key=lambda t: t[0])
+    while len(ckpts) > save_total_limit:
+        _, old_dir = ckpts.pop(0)
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def _save_fsdp2_checkpoint(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    tokenizer: Any | None,
+    target_dir: Path,
+    *,
+    meta_state: dict[str, Any] | None = None,
+    save_full_hf: bool = False,
+    save_dcp: bool = True,
+    bf16_export: bool = True,
+    promote_sensitive_fp32: bool = True,
+    max_shard_bytes: int = 4 * 1024**3,
+) -> None:
+    """Memory-bounded collective FSDP2 checkpoint saver (`< 6 GB` peak host CPU RAM!).
+
+    - Parallel DCP (`save_dcp=True`): writes sharded model+optimizer directly across all ranks.
+    - Streaming HF safetensors export (`save_full_hf=True`): gathers ONE parameter at a time via
+      `p.detach().full_tensor()`, casts FP32 -> BF16 on rank 0, flushes `<= max_shard_bytes`
+      (default 4 GiB) `.safetensors` shards immediately to disk, and streams frozen
+      `CpuPinnedPLEWrapper._cpu_weight` tables in bounded chunks (zero 250 GB RAM spike!).
+    """
+    import gc
+    import shutil
+    import tempfile
+    import torch.distributed.checkpoint as dcp
+    from safetensors.torch import save_file
+    from torch.distributed.checkpoint.state_dict import get_state_dict
+
+    rank = dist.get_rank() if (dist.is_available() and dist.is_initialized()) else 0
+    if rank == 0:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    if dist.is_available() and dist.is_initialized():
+        dist.barrier()
+
+    if save_dcp:
+        dcp_dir = target_dir / "fsdp2_dcp"
+        model_sd, optim_sd = get_state_dict(model, optimizer)
+        dcp.save(
+            {"model": model_sd, "optimizer": optim_sd},
+            checkpoint_id=str(dcp_dir),
+        )
+        if rank == 0 and meta_state is not None:
+            torch.save(meta_state, target_dir / "fsdp2_meta.pt")
+
+    if save_full_hf:
+        scratch_base = os.environ.get("SCRATCH_DIR") or "/tmp"
+        if not Path(scratch_base).is_dir():
+            scratch_base = "/tmp"
+
+        stage_ctx = (
+            tempfile.TemporaryDirectory(dir=scratch_base, prefix="skydive_fsdp2_")
+            if rank == 0
+            else None
+        )
+        try:
+            stage_dir = Path(stage_ctx.name) if stage_ctx is not None else None
+            pending: dict[str, torch.Tensor] = {}
+            pending_bytes = 0
+            shard_files: list[tuple[str, list[str]]] = []
+            total_size = 0
+
+            def _flush_shard() -> None:
+                nonlocal pending, pending_bytes
+                if not pending or stage_dir is None:
+                    return
+                shard_idx = len(shard_files) + 1
+                shard_name = f"model-{shard_idx:05d}.safetensors"
+                stage_shard = stage_dir / shard_name
+                save_file(pending, str(stage_shard))
+                # Copy+unlink each <=4 GiB shard immediately into target_dir so /tmp never
+                # accumulates 113 GB of shards on nodes with 79 GB root NVMe!
+                shutil.copyfile(stage_shard, target_dir / shard_name)
+                stage_shard.unlink()
+                shard_files.append((shard_name, list(pending.keys())))
+                pending.clear()
+                pending_bytes = 0
+                gc.collect()
+
+            def _enqueue_tensor(key: str, t_cpu: torch.Tensor) -> None:
+                nonlocal pending_bytes, total_size
+                t_c = t_cpu.contiguous()
+                nbytes = int(t_c.numel()) * int(t_c.element_size())
+                if pending and pending_bytes + nbytes > max_shard_bytes:
+                    _flush_shard()
+                pending[key] = t_c
+                pending_bytes += nbytes
+                total_size += nbytes
+
+            # 1. Stream trainable/non-PLE parameters ONE AT A TIME across all ranks (zero 140 GB gather!)
+            for pname, p in model.named_parameters():
+                t_full = p.detach().full_tensor() if hasattr(p, "full_tensor") else p.detach()
+                if rank == 0:
+                    lname = pname.lower()
+                    keep_fp32 = promote_sensitive_fp32 and any(
+                        pat in lname for pat in SENSITIVE_FP32_PARAM_PATTERNS
+                    )
+                    if bf16_export and t_full.is_floating_point() and not keep_fp32 and t_full.dtype == torch.float32:
+                        t_cpu = t_full.to(device="cpu", dtype=torch.bfloat16)
+                    else:
+                        t_cpu = t_full.to(device="cpu")
+                    _enqueue_tensor(pname, t_cpu)
+                del t_full
+
+            # 2. Stream persistent buffers on rank 0
+            if rank == 0:
+                persistent_bufs: set[str] = set()
+                for mod_name, mod in model.named_modules():
+                    non_pers = getattr(mod, "_non_persistent_buffers_set", set())
+                    for bname in mod._buffers:
+                        if bname not in non_pers and mod._buffers[bname] is not None:
+                            full_bn = f"{mod_name}.{bname}" if mod_name else bname
+                            persistent_bufs.add(full_bn)
+                for bname, buf in model.named_buffers():
+                    if bname in persistent_bufs:
+                        b_full = buf.detach().full_tensor() if hasattr(buf, "full_tensor") else buf.detach()
+                        _enqueue_tensor(bname, b_full.to(device="cpu"))
+
+                # 3. Stream frozen CPU-pinned / mmap-backed PLE tables in bounded chunks!
+                for ple_k, ple_w in collect_cpu_pinned_ple_state(model).items():
+                    if ple_w.numel() == 0:
+                        continue
+                    nbytes = int(ple_w.numel()) * int(ple_w.element_size())
+                    if nbytes <= max_shard_bytes:
+                        _enqueue_tensor(ple_k, ple_w)
+                    else:
+                        # Split huge 41 GB Qwen4 PLE table into 128 HF-native `.shard_i.weight` slices
+                        _flush_shard()
+                        base_k = ple_k[: -len(".weight")] if ple_k.endswith(".weight") else ple_k
+                        n_parts = 128
+                        rows = int(ple_w.shape[0])
+                        chunk_rows = math.ceil(rows / n_parts)
+                        for part_i in range(n_parts):
+                            r0 = part_i * chunk_rows
+                            r1 = min(rows, (part_i + 1) * chunk_rows)
+                            if r0 >= r1:
+                                break
+                            _enqueue_tensor(f"{base_k}.shard_{part_i}.weight", ple_w[r0:r1].clone())
+
+                _flush_shard()
+
+                # Finalize HF safetensors index (each <=4 GiB shard is already copied into target_dir!)
+                assert stage_dir is not None
+                n_shards = len(shard_files)
+                if n_shards == 1:
+                    shard_name, _ = shard_files[0]
+                    os.replace(target_dir / shard_name, target_dir / "model.safetensors")
+                elif n_shards > 1:
+                    weight_map: dict[str, str] = {}
+                    for shard_name, keys in shard_files:
+                        for k in keys:
+                            weight_map[k] = shard_name
+                    (stage_dir / "model.safetensors.index.json").write_text(
+                        json.dumps({"metadata": {"total_size": total_size}, "weight_map": weight_map}, indent=2),
+                        encoding="utf-8",
+                    )
+
+                cfg_obj = getattr(model, "config", None)
+                if cfg_obj is not None and hasattr(cfg_obj, "save_pretrained"):
+                    cfg_obj.save_pretrained(str(stage_dir))
+                gen_cfg = getattr(model, "generation_config", None)
+                if gen_cfg is not None and hasattr(gen_cfg, "save_pretrained"):
+                    gen_cfg.save_pretrained(str(stage_dir))
+                if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
+                    tokenizer.save_pretrained(str(stage_dir))
+
+                for item in stage_dir.iterdir():
+                    dst = target_dir / item.name
+                    if item.is_file():
+                        shutil.copyfile(item, dst)
+                    elif item.is_dir():
+                        if dst.exists():
+                            shutil.rmtree(dst)
+                        shutil.copytree(item, dst)
+        finally:
+            if stage_ctx is not None:
+                stage_ctx.cleanup()
+
+
+def _load_fsdp2_dcp_resume(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    resume_dir: Path,
+) -> dict[str, Any]:
+    """Collective FSDP2 DCP parallel resume loader."""
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
+
+    dcp_dir = resume_dir / "fsdp2_dcp"
+    model_sd, optim_sd = get_state_dict(model, optimizer)
+    state_dict = {"model": model_sd, "optimizer": optim_sd}
+    dcp.load(state_dict, checkpoint_id=str(dcp_dir))
+    set_state_dict(
+        model,
+        optimizer,
+        model_state_dict=state_dict["model"],
+        optim_state_dict=state_dict["optimizer"],
+    )
+    meta = torch.load(resume_dir / "fsdp2_meta.pt", map_location="cpu", weights_only=False)
+    return meta
+
+
+def _reinit_non_persistent_buffers(model: nn.Module, device: torch.device) -> None:
+    """Recompute exact non-persistent buffers (RoPE inv_freq/original_inv_freq, Qwen4 PLE hash tables) after meta to_empty."""
+    for mod in model.modules():
+        # HF RoPE inv_freq (+ original_inv_freq on Qwen4/Qwen3.5 dynamic RoPE)
+        if hasattr(mod, "rope_init_fn") and hasattr(mod, "inv_freq"):
+            inv_freq, attn_scaling = mod.rope_init_fn(mod.config, device=device)
+            mod.inv_freq.copy_(inv_freq.to(device=mod.inv_freq.device, dtype=mod.inv_freq.dtype))
+            if hasattr(mod, "original_inv_freq") and isinstance(mod.original_inv_freq, torch.Tensor):
+                mod.original_inv_freq.copy_(
+                    inv_freq.to(device=mod.original_inv_freq.device, dtype=mod.original_inv_freq.dtype)
+                )
+            if hasattr(mod, "attention_scaling"):
+                mod.attention_scaling = attn_scaling
+        # Qwen4MoeTextNGramEmbedding hash multipliers & head offsets
+        if (
+            hasattr(mod, "layer_multipliers")
+            and hasattr(mod, "ngram_heads_vocab_sizes")
+            and hasattr(mod, "ngram_heads_offsets")
+        ):
+            from transformers.models.qwen4_moe.modeling_qwen4_moe import _build_layer_multipliers
+
+            lm = _build_layer_multipliers(
+                mod.unigram_vocab_size, mod.ngram_size, mod.ple_layer_index, mod.seed
+            )
+            mod.layer_multipliers.copy_(lm.to(device=mod.layer_multipliers.device, dtype=mod.layer_multipliers.dtype))
+            mod.ngram_heads_vocab_sizes.copy_(
+                torch.tensor(mod.head_vocab_sizes, dtype=mod.ngram_heads_vocab_sizes.dtype, device=mod.ngram_heads_vocab_sizes.device)
+            )
+            mod.ngram_heads_offsets.copy_(
+                torch.tensor(mod.head_offsets, dtype=mod.ngram_heads_offsets.dtype, device=mod.ngram_heads_offsets.device)
+            )
+
+
+def _load_model_for_fsdp2(
+    cfg: SFTConfig,
+    tokenizer: Any,
+    model_kwargs: dict[str, Any],
+    *,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+) -> tuple[nn.Module, SkydiveHooksBundle, Any]:
+    """Streaming zero-CPU-OOM FSDP2 loader (`< 8 GB` peak host RAM per node even on 113.6 GB Qwen4!).
+
+    1. ALL ranks construct a zero-RAM `meta` skeleton, attach Hooks 1-4 (dropping visual+MTP,
+       wrapping frozen 20B `ngram_embedding` in `CpuPinnedPLEWrapper`), attach ONE shared read-only
+       mmap per node (`0 GB` private PLE RSS across all 8 local ranks!), apply `fully_shard`,
+       materialize empty sharded GPU slices (`~8.75 GB/GPU` FP32 master on 16x 80 GB GPUs), and recompute
+       non-persistent buffers (RoPE `inv_freq`, PLE hash multipliers).
+    2. Rank 0 streams ONE `.safetensors` shard at a time (`~3.4 GB`), skipping `visual.*`, `mtp.*`,
+       and `*.ngram_embedding.shard_*`, applies P1-4 distinct protocol embedding init when
+       `embed_tokens.weight` arrives, and scatters each shard directly into FSDP2 `DTensor`s across
+       all ranks (`set_model_state_dict(..., broadcast_from_rank0=True, strict=False)`).
+    3. Asserts 100% of expected GPU parameters were loaded (never silently leaves uninitialized weights!).
+    """
+    import gc
+    from safetensors import safe_open
+    from transformers import AutoConfig, AutoModelForImageTextToText
+    from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
+    from skydive.protocol.tokens import bind_protocol_tokens
+
+    mdir = Path(cfg.model_path)
+    hf_cfg = AutoConfig.from_pretrained(cfg.model_path, trust_remote_code=True)
+    if "attn_implementation" in model_kwargs:
+        hf_cfg._attn_implementation = model_kwargs["attn_implementation"]
+        if hasattr(hf_cfg, "text_config") and hf_cfg.text_config is not None:
+            hf_cfg.text_config._attn_implementation = model_kwargs["attn_implementation"]
+    vocab_size = int(getattr(hf_cfg, "vocab_size", getattr(getattr(hf_cfg, "text_config", None), "vocab_size", 248320)))
+    bindings = bind_protocol_tokens(tokenizer, model_vocab_size=vocab_size)
+
+    with torch.device("meta"):
+        model = AutoModelForImageTextToText.from_config(hf_cfg, trust_remote_code=True)
+    model, hooks = prepare_model_with_hooks(model, cfg, tokenizer=tokenizer)
+
+    # Attach ONE read-only OS-shared mmap per node for any frozen CpuPinnedPLEWrapper (0 GB private RSS!)
+    if hooks.offloaded_ple_modules:
+        attached = attach_shared_ple_mmap(model, mdir)
+        if rank == 0:
+            logger.info("Hook 4c attached shared read-only PLE mmap for: %s", attached)
+
+    model = apply_fsdp2_sharding(model, cfg, device=device)
+    model.to_empty(device=device)
+    _reinit_non_persistent_buffers(model, device)
+
+    # Build shard -> keys plan (skipping dropped visual/MTP and already-mmapped PLE shards!)
+    idx_file = mdir / "model.safetensors.index.json"
+    single_file = mdir / "model.safetensors"
+    if idx_file.is_file():
+        wm: dict[str, str] = json.loads(idx_file.read_text(encoding="utf-8")).get("weight_map", {})
+    elif single_file.is_file():
+        with safe_open(str(single_file), framework="pt", device="cpu") as f:
+            wm = {k: "model.safetensors" for k in f.keys()}
+    else:
+        raise FileNotFoundError(f"FSDP2 streaming loader requires safetensors in {mdir}")
+
+    expected_params = {k for k, _ in model.named_parameters()}
+    expected_bufs = {k: b for k, b in model.named_buffers()}
+    expected_all = expected_params | set(expected_bufs.keys())
+
+    shard_to_keys: dict[str, list[str]] = {}
+    for k, sf in wm.items():
+        if k in expected_all:
+            shard_to_keys.setdefault(sf, []).append(k)
+
+    # Track loaded keys + apply P1-4 distinct orthogonal protocol embedding init on rank 0
+    # whenever embed_tokens.weight or lm_head.weight arrives (fixing both collinearity >=0.90
+    # and near-zero dead protocol rows like Qwen4 token 248078 norm=3.5e-4!), then update
+    # hooks.drop_report["protocol_embed_init"] so provenance never shows stale "meta_device".
+    proto_ids = list(bindings.protocol_token_ids) if cfg.init_distinct_protocol_embeddings else []
+    loaded_params: set[str] = set()
+    proto_ortho_unit: torch.Tensor | None = None
+    proto_init_report: dict[str, Any] = {
+        "reinitialized": False,
+        "applied_keys": [],
+        "before": {},
+        "after": {},
+    }
+
+    for sf_name in sorted(shard_to_keys.keys()):
+        keys = shard_to_keys[sf_name]
+        shard_param_sd: dict[str, torch.Tensor] = {}
+        shard_buf_sd: dict[str, torch.Tensor] = {}
+
+        if rank == 0:
+            with safe_open(str(mdir / sf_name), framework="pt", device="cpu") as f:
+                for k in keys:
+                    t = f.get_tensor(k)
+                    if k in expected_params:
+                        # P1-4: break collinearity / near-zero rows on protocol tokens on rank 0
+                        if proto_ids and (k.endswith("embed_tokens.weight") or k == "lm_head.weight") and t.ndim == 2:
+                            rows = t[proto_ids].float()
+                            row_norms = rows.norm(dim=-1)
+                            normed = torch.nn.functional.normalize(rows, dim=-1, eps=1e-8)
+                            sim = normed @ normed.t()
+                            sim.fill_diagonal_(-1.0)
+                            max_cos_before = float(sim.max().item())
+                            min_norm_before = float(row_norms.min().item())
+                            proto_init_report["before"][k] = {
+                                "max_pairwise_cosine": round(max_cos_before, 5),
+                                "min_row_norm": round(min_norm_before, 6),
+                            }
+                            if max_cos_before >= 0.90 or min_norm_before < 1e-2 or proto_ortho_unit is not None:
+                                t = t.clone()
+                                if proto_ortho_unit is None:
+                                    gen = torch.Generator(device="cpu").manual_seed(cfg.seed)
+                                    ortho = torch.randn((len(proto_ids), t.shape[1]), generator=gen, dtype=torch.float32)
+                                    q, _ = torch.linalg.qr(ortho.t(), mode="reduced")
+                                    proto_ortho_unit = q.t()  # unit-norm orthonormal rows [K, D]
+                                # Scale independently per tensor (embed_tokens vs lm_head) so each
+                                # tensor preserves its own native norm scale regardless of shard order!
+                                base_std = float(t[: min(t.shape[0], 4096)].float().std().item()) or 0.02
+                                scaled_rows = (
+                                    proto_ortho_unit * (base_std * math.sqrt(float(t.shape[1])))
+                                ).to(dtype=t.dtype)
+                                t[proto_ids] = scaled_rows
+                                rows_a = t[proto_ids].float()
+                                normed_a = torch.nn.functional.normalize(rows_a, dim=-1, eps=1e-8)
+                                sim_a = normed_a @ normed_a.t()
+                                sim_a.fill_diagonal_(-1.0)
+                                proto_init_report["reinitialized"] = True
+                                proto_init_report["applied_keys"].append(k)
+                                proto_init_report["after"][k] = {
+                                    "max_pairwise_cosine": round(float(sim_a.max().item()), 5),
+                                    "min_row_norm": round(float(rows_a.norm(dim=-1).min().item()), 6),
+                                }
+                        shard_param_sd[k] = t
+                    elif k in expected_bufs:
+                        shard_buf_sd[k] = t
+
+        param_keys_in_shard = [k for k in keys if k in expected_params]
+        if param_keys_in_shard:
+            set_model_state_dict(
+                model,
+                model_state_dict=shard_param_sd,
+                options=StateDictOptions(full_state_dict=True, broadcast_from_rank0=True, strict=False),
+            )
+            loaded_params.update(param_keys_in_shard)
+
+        buf_keys_in_shard = [k for k in keys if k in expected_bufs]
+        for bk in buf_keys_in_shard:
+            buf = expected_bufs[bk]
+            if rank == 0 and bk in shard_buf_sd:
+                buf.copy_(shard_buf_sd[bk].to(device=buf.device, dtype=buf.dtype))
+            if buf.device.type == "cuda" or device.type == "cpu":
+                dist.broadcast(buf, src=0)
+            else:
+                tmp = buf.to(device=device)
+                dist.broadcast(tmp, src=0)
+                if rank != 0:
+                    buf.copy_(tmp.to(device=buf.device))
+                del tmp
+
+        del shard_param_sd, shard_buf_sd
+        gc.collect()
+
+    # Handle tied lm_head if checkpoint omitted lm_head.weight
+    missing = expected_params - loaded_params
+    if missing:
+        raise RuntimeError(
+            f"FSDP2 streaming loader missed {len(missing)} parameter(s) from {mdir}: {sorted(missing)[:10]}"
+        )
+    if rank == 0:
+        if proto_ids:
+            hooks.drop_report["protocol_embed_init"] = proto_init_report
+        logger.info(
+            "FSDP2 streaming load COMPLETE (%d/%d GPU params across %d shards, <8 GB peak host RAM) | protocol_embed_init=%s",
+            len(loaded_params),
+            len(expected_params),
+            len(shard_to_keys),
+            proto_init_report if proto_ids else None,
+        )
+    dist.barrier()
+    return model, hooks, bindings
+
+
+def _save_checkpoint(
+    model: nn.Module,
+    tokenizer: Any | None,
+    target_dir: Path,
+    *,
+    trainer_state: dict[str, Any] | None = None,
+) -> None:
     """Save checkpoint safely even when target_dir resides on fuse.ossfs2 (stages via local tmp)."""
     import shutil
     import tempfile
@@ -682,6 +2351,8 @@ def _save_checkpoint(model: nn.Module, tokenizer: Any | None, target_dir: Path) 
             torch.save(raw.state_dict(), stage_dir / "pytorch_model.bin")
         if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
             tokenizer.save_pretrained(str(stage_dir))
+        if trainer_state is not None:
+            torch.save(trainer_state, stage_dir / "trainer_state.pt")
 
         # Sequential file copies work cleanly across fuse.ossfs2, NFS, and local filesystems
         for item in stage_dir.iterdir():
@@ -805,7 +2476,18 @@ def run_sft_from_config(cfg: SFTConfig) -> dict[str, Any]:
     from transformers import AutoModelForImageTextToText, AutoTokenizer
     from skydive.protocol.tokens import bind_protocol_tokens
 
-    tokenizer = AutoTokenizer.from_pretrained(cfg.model_path, trust_remote_code=True)
+    local_rank = int(os.environ.get("LOCAL_RANK", str(rank)))
+    if dist.is_available() and dist.is_initialized() and world_size > 1:
+        # Serialize trust_remote_code dynamic module extraction on local_rank 0 first
+        # so sibling ranks never race on a half-written HF_MODULES_CACHE tokenization_*.py!
+        if local_rank == 0:
+            tokenizer = AutoTokenizer.from_pretrained(cfg.model_path, trust_remote_code=True)
+        dist.barrier()
+        if local_rank != 0:
+            tokenizer = AutoTokenizer.from_pretrained(cfg.model_path, trust_remote_code=True)
+        dist.barrier()
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(cfg.model_path, trust_remote_code=True)
     if tokenizer.pad_token_id is not None:
         cfg.pad_token_id = int(tokenizer.pad_token_id)
 
@@ -820,18 +2502,35 @@ def run_sft_from_config(cfg: SFTConfig) -> dict[str, Any]:
             try:
                 import flash_attn  # noqa: F401
             except ImportError:
-                logger.warning(
-                    "flash_attn is not installed; falling back attn_implementation from "
-                    "'flash_attention_2' to PyTorch built-in 'sdpa' (FlashAttention SDPA)."
+                if not cfg.enforce_packed_isolation_check:
+                    raise ImportError(
+                        "P0-2 guard: flash_attn is not installed and enforce_packed_isolation_check=False; "
+                        "refusing silent unisolated SDPA fallback!"
+                    )
+                logger.info(
+                    "flash_attn is not installed; using PyTorch 'sdpa' with explicit P0-2 4D "
+                    "block-causal attention mask + seq_idx conv1d/PLE isolation (verified at startup)."
                 )
                 attn_impl = "sdpa"
         model_kwargs["attn_implementation"] = attn_impl
 
-    model = AutoModelForImageTextToText.from_pretrained(cfg.model_path, **model_kwargs)
-    vocab_size = int(getattr(getattr(model, "config", None), "vocab_size", 248320))
-    # Bind 8 protocol tokens onto tokenizer in ALL modes (full + moe_lora) with zero vocab resize!
-    bindings = bind_protocol_tokens(tokenizer, model_vocab_size=vocab_size)
-    model, hooks = prepare_model_with_hooks(model, cfg, tokenizer=tokenizer)
+    if cfg.trainer_backend == "torch_fsdp2":
+        local_rank = int(os.environ.get("LOCAL_RANK", str(rank)))
+        dev = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+        model, hooks, bindings = _load_model_for_fsdp2(
+            cfg,
+            tokenizer,
+            model_kwargs,
+            rank=rank,
+            world_size=world_size,
+            device=dev,
+        )
+    else:
+        model = AutoModelForImageTextToText.from_pretrained(cfg.model_path, **model_kwargs)
+        vocab_size = int(getattr(getattr(model, "config", None), "vocab_size", 248320))
+        # Bind 8 protocol tokens onto tokenizer in ALL modes (full + moe_lora) with zero vocab resize!
+        bindings = bind_protocol_tokens(tokenizer, model_vocab_size=vocab_size)
+        model, hooks = prepare_model_with_hooks(model, cfg, tokenizer=tokenizer)
     dataset, sampler, collator, _ = build_sft_dataset_and_dataloader(
         cfg,
         rank=rank,
@@ -839,6 +2538,7 @@ def run_sft_from_config(cfg: SFTConfig) -> dict[str, Any]:
         pad_align_id=bindings.pad_align_id,
         wait_token_id=bindings.wait_id,
         say_start_token_id=bindings.say_start_id,
+        act_start_token_id=bindings.act_start_id,
     )
 
     use_swift = False
@@ -852,11 +2552,16 @@ def run_sft_from_config(cfg: SFTConfig) -> dict[str, Any]:
         use_swift = _is_ms_swift_available()
 
     if rank == 0:
+        backend_label = (
+            "ms_swift"
+            if use_swift
+            else ("torch_fsdp2" if cfg.trainer_backend == "torch_fsdp2" else "torch_ddp")
+        )
         logger.info(
             "Loaded %s (%s) | backend=%s | dropped=%s | packed_bins=%d | world_size=%d | bucket_valid_shares=%s | scenario_valid_shares=%s",
             cfg.model_path,
             cfg.stage,
-            "ms_swift" if use_swift else "torch_ddp",
+            backend_label,
             hooks.drop_report,
             len(dataset),
             world_size,

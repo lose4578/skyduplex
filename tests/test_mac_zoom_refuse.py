@@ -60,9 +60,12 @@ def test_ir_zoom_refuse_and_crop_norm_bbox_retina() -> None:
     assert ref.params.get("reason") == "target_not_found"
 
     # Retina 2880x1800 raw frame -> bottom-right yellow quadrant crop stays pure yellow
+    # with native 16:10 aspect ratio preserved (128x32-aligned, 448..880 merged tokens, NOT squished 512x512!)
     retina = _make_retina_quadrant_image(2880, 1800)
     crop = crop_norm_bbox(retina, (0.55, 0.55, 0.95, 0.95), target_size=DEFAULT_ZOOM_SIZE)
-    assert crop.size == DEFAULT_ZOOM_SIZE
+    assert crop.width % 128 == 0 and crop.height % 32 == 0
+    assert 448 <= (crop.width // 32) * (crop.height // 32) <= 1024
+    assert abs((crop.width / crop.height) - (2880 / 1800)) < 0.2
     mean_rgb = np.asarray(crop).mean(axis=(0, 1))
     assert mean_rgb[0] > 210 and mean_rgb[1] > 200 and mean_rgb[2] < 70
 
@@ -80,7 +83,8 @@ def test_capturer_retains_native_retina_raw_frame() -> None:
     assert cap.last_raw_image.size == (2880, 1800)
 
     crop = cap.crop_last_raw((0.05, 0.05, 0.45, 0.45))
-    assert crop.size == DEFAULT_ZOOM_SIZE
+    assert crop.width % 128 == 0 and crop.height % 32 == 0
+    assert 448 <= (crop.width // 32) * (crop.height // 32) <= 1024
     assert np.asarray(crop).mean(axis=(0, 1))[0] > 200  # top-left red
 
 
@@ -230,7 +234,8 @@ def test_mac_desktop_agent_zoom_to_click_and_refuse_loop() -> None:
     tel0 = agent.run_tick(0, 0.0)
     assert len(backend.zoom_crops) == 1
     assert backend.zoom_crops[0][0] == pytest.approx((0.2, 0.3, 0.6, 0.7))
-    assert backend.zoom_crops[0][1] == DEFAULT_ZOOM_SIZE
+    zw, zh = backend.zoom_crops[0][1]
+    assert zw % 128 == 0 and zh % 32 == 0 and 448 <= (zw // 32) * (zh // 32) <= 1024
     assert len(backend.verified_actions) == 1
     mapped_act = backend.verified_actions[0]
     assert mapped_act.action_type == ActionType.CLICK.value
@@ -352,8 +357,9 @@ def test_ws_protocol_and_server_zoom_crop_roundtrip() -> None:
             )()
 
         def step_zoom(self, bbox, crop_img, timestamp_sec=0.0, ack_id=None, on_token=None):
-            assert crop_img.size == DEFAULT_ZOOM_SIZE
-            self.cum_vis_fed += 256
+            assert crop_img.width % 128 == 0 and crop_img.height % 32 == 0
+            assert 448 <= (crop_img.width // 32) * (crop_img.height // 32) <= 1024
+            self.cum_vis_fed += (crop_img.width // 32) * (crop_img.height // 32)
             gx, gy = map_zoom_to_global(500, 500, bbox)
             return type(
                 "R",

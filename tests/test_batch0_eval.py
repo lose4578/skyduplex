@@ -637,4 +637,41 @@ def test_suite5_proactive_onset_timing_and_markdown() -> None:
     assert "0.500" in md
 
 
+def test_qwen4_eval_auto_detection_and_zoom_crop() -> None:
+    from types import SimpleNamespace
+    from PIL import Image
+    from skydive.eval.batch0_eval import (
+        _crop_image_for_zoom,
+        detect_model_family,
+        resolve_eval_model_family_and_effort,
+    )
+
+    q35_mock = SimpleNamespace(config=SimpleNamespace(model_type="qwen3_5"))
+    q4_mock = SimpleNamespace(
+        config=SimpleNamespace(model_type="qwen4_moe", text_config=SimpleNamespace(model_type="qwen4_moe_text"))
+    )
+
+    assert detect_model_family(q35_mock) == "qwen3_5"
+    assert detect_model_family(q4_mock) == "qwen4"
+
+    # Qwen3.5 strictly forbids non-None reasoning_effort
+    assert resolve_eval_model_family_and_effort(q35_mock) == ("qwen3_5", None)
+    assert resolve_eval_model_family_and_effort(q35_mock, proactive_video=True) == ("qwen3_5", None)
+    with pytest.raises(ValueError):
+        resolve_eval_model_family_and_effort(q35_mock, reasoning_effort="low")
+
+    # Qwen4 auto-defaults to "low" for GUI/S3/0-CoT and "off" for proactive B2R video
+    assert resolve_eval_model_family_and_effort(q4_mock) == ("qwen4", "low")
+    assert resolve_eval_model_family_and_effort(q4_mock, proactive_video=True) == ("qwen4", "off")
+    assert resolve_eval_model_family_and_effort(q4_mock, reasoning_effort="high") == ("qwen4", "high")
+
+    # Zoom crop helper bounds check
+    img = Image.new("RGB", (1280, 704), color=(10, 20, 30))
+    crop = _crop_image_for_zoom(img, (0.25, 0.25, 0.50, 0.50))
+    assert crop.size == (320, 176)
+    tiny = _crop_image_for_zoom(img, (0.999, 0.999, 1.0, 1.0))
+    assert tiny.size[0] >= 4 and tiny.size[1] >= 4
+
+
+
 

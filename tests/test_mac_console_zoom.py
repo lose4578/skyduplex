@@ -167,8 +167,11 @@ def test_console_zoom_chain_confirm_dodge_and_recording(tmp_path: Path) -> None:
 
     agent.run(goal="click the tiny send button", max_ticks=5, interactive_stdin=False)
 
-    # backend saw one zoom crop at the model's bbox
-    assert backend.zooms == [((0.2, 0.3, 0.6, 0.7), DEFAULT_ZOOM_SIZE)]
+    # backend saw one native-AR 128x32-aligned zoom crop at the model's bbox (not squished 512x512!)
+    assert len(backend.zooms) == 1
+    assert backend.zooms[0][0] == pytest.approx((0.2, 0.3, 0.6, 0.7))
+    zw, zh = backend.zooms[0][1]
+    assert zw % 128 == 0 and zh % 32 == 0 and (zw // 32) * (zh // 32) >= 448
     # only the remapped click was confirmed, dodged and posted -- all at the global point
     assert [a for a, _ in asked] == ["click"]
     assert asked[0][1] == pytest.approx(MAPPED_PT)
@@ -183,7 +186,7 @@ def test_console_zoom_chain_confirm_dodge_and_recording(tmp_path: Path) -> None:
     zoom_ev, follow_ev, refuse_ev = obs.ticks
     assert zoom_ev.zoom_crop is None and zoom_ev.telemetry.guard_status == "zoom_ready"
     assert follow_ev.zoom_bbox == pytest.approx((0.2, 0.3, 0.6, 0.7))
-    assert follow_ev.zoom_crop is not None and follow_ev.zoom_crop.size == DEFAULT_ZOOM_SIZE
+    assert follow_ev.zoom_crop is not None and follow_ev.zoom_crop.size == (zw, zh)
     assert follow_ev.telemetry.tick == zoom_ev.telemetry.tick
     assert refuse_ev.telemetry.guard_status == "refuse"
 

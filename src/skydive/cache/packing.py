@@ -73,6 +73,7 @@ class ThinkDropTransform:
         empty_think_token_ids: Sequence[int] = (271,),  # Qwen tokenizer ID for "\n\n"
         pad_align_id: int = 198,  # Single-token newline "\n" for pre-timestamp mod-4 re-alignment
         seed: int = 42,
+        effort_protected: bool = True,
     ) -> None:
         if not (0.0 <= drop_prob <= 1.0):
             raise ValueError(f"drop_prob must be in [0, 1], got {drop_prob}")
@@ -80,6 +81,7 @@ class ThinkDropTransform:
         self.empty_think_token_ids = [int(t) for t in empty_think_token_ids]
         self.pad_align_id = int(pad_align_id)
         self.seed = int(seed)
+        self.effort_protected = bool(effort_protected)
 
     def __call__(
         self,
@@ -90,6 +92,13 @@ class ThinkDropTransform:
     ) -> CachedSample:
         if self.drop_prob <= 0.0 or not sample.meta.think_spans:
             return sample
+        # Effort-conditioned SFT safety (#426): NEVER silently drop <think> on samples carrying
+        # an explicit Qwen-native reasoning_effort tag (off/low/high/xhigh) or disable_think_drop!
+        # Online random 0-CoT drop applies ONLY to untagged legacy SFT-v1 samples.
+        if self.effort_protected:
+            extra = sample.meta.extra or {}
+            if extra.get("reasoning_effort") is not None or bool(extra.get("disable_think_drop", False)):
+                return sample
 
         local_rng = rng if rng is not None else random.Random(
             self.seed if sample_seed is None else sample_seed
@@ -337,6 +346,9 @@ class PackedSequence:
     has_regular: bool
     sample_ids: list[str]
     buckets: list[str]
+    s3_fork_mask: torch.Tensor | None = None  # [L_pack], bool (exact S3 fork token positions)
+    truncated_samples: int = 0
+    truncated_tokens: int = 0
 
 
 def pack_samples(
@@ -345,6 +357,10 @@ def pack_samples(
     max_seq_len: int = 16384,
     truncate_oversized: bool = False,
     sample_max_lens: Sequence[int] | None = None,
+    forbid_b2r_positive_say_truncation: bool = True,
+    forbid_supervised_action_truncation: bool = False,
+    say_start_token_id: int | None = None,
+    act_start_token_id: int | None = None,
 ) -> PackedSequence:
     """Concatenate one or more CachedSample objects into a cu_seqlens-isolated PackedSequence.
 
@@ -360,18 +376,22 @@ def pack_samples(
     ple_chunks: list[torch.Tensor] = []
     vis_chunks: list[torch.Tensor] = []
     coord_chunks: list[torch.Tensor] = []
+    s3_mask_chunks: list[torch.Tensor] = []
     cu = [0]
     max_sub_len = 0
     has_s3 = False
     has_regular = False
     sample_ids: list[str] = []
     buckets: list[str] = []
+    truncated_samples = 0
+    truncated_tokens = 0
 
     d_llm = int(samples[0].visual_embeds.shape[1])
     total_len = 0
 
     for idx_s, sample in enumerate(samples):
-        L = int(sample.input_ids.shape[0])
+        L_orig = int(sample.input_ids.shape[0])
+        L = L_orig
         planned_cap = (
             int(sample_max_lens[idx_s])
             if (sample_max_lens is not None and idx_s < len(sample_max_lens))
@@ -392,6 +412,53 @@ def pack_samples(
                     f"Packed length {total_len + L} exceeds max_seq_len={max_seq_len} (no budget left)"
                 )
             L = min(L, budget)
+            if L < L_orig:
+                # Snap L backward to avoid slicing mid-<|vision_start|>...<|video_pad|>/<|image_pad|>...<|vision_end|>!
+                # Guarantees balanced vision markers (n_vs == n_ve) and intact 1x4 video quad spans (n_vp % 4 == 0).
+                prefix_ids = sample.input_ids[:L]
+                vs_pos = torch.nonzero(prefix_ids == VISION_START_ID, as_tuple=False).flatten()
+                ve_pos = torch.nonzero(prefix_ids == VISION_END_ID, as_tuple=False).flatten()
+                if int(vs_pos.numel()) > int(ve_pos.numel()):
+                    snap_l = int(vs_pos[int(ve_pos.numel())].item())
+                    if snap_l > 0:
+                        L = snap_l
+                # Verify `<|video_pad|>` count is quad-aligned (mod 4 == 0); if any malformed span remains, snap before its opener.
+                while L > 0:
+                    pref_chk = sample.input_ids[:L]
+                    n_vp_chk = int((pref_chk == VIDEO_TOKEN_ID).sum().item())
+                    if n_vp_chk % 4 == 0:
+                        break
+                    vs_chk = torch.nonzero(pref_chk == VISION_START_ID, as_tuple=False).flatten()
+                    if int(vs_chk.numel()) == 0:
+                        break
+                    snap_l = int(vs_chk[-1].item())
+                    if snap_l <= 0 or snap_l >= L:
+                        break
+                    L = snap_l
+                truncated_samples += 1
+                truncated_tokens += L_orig - L
+                # P0-N2 guard: NEVER silently drop supervised <|say|> (which turns a B2R positive
+                # into a pure-<|wait|> negative!), and optionally forbid dropping <|act|> too!
+                tail_ids = sample.input_ids[L:]
+                tail_sup = sample.loss_weights[L:] > 0.0
+                if bool(tail_sup.any().item()):
+                    say_id = int(say_start_token_id) if say_start_token_id is not None else 248077
+                    act_id = int(act_start_token_id) if act_start_token_id is not None else 248079
+                    dropped_say = int(((tail_ids == say_id) & tail_sup).sum().item())
+                    dropped_act = int(((tail_ids == act_id) & tail_sup).sum().item())
+                    if forbid_b2r_positive_say_truncation and dropped_say > 0:
+                        raise ValueError(
+                            f"P0-N2 guard: tail truncation of sample {sample.meta.sample_id!r} "
+                            f"(bucket={sample.meta.bucket!r}, len={L_orig} -> {L}) would drop "
+                            f"{dropped_say} supervised <|say|> token(s) (id={say_id}), silently "
+                            f"turning a positive proactive sample into a wait-only negative!"
+                        )
+                    if forbid_supervised_action_truncation and (dropped_say > 0 or dropped_act > 0):
+                        raise ValueError(
+                            f"P0-N2 guard: tail truncation of sample {sample.meta.sample_id!r} "
+                            f"(bucket={sample.meta.bucket!r}, len={L_orig} -> {L}) would drop "
+                            f"supervised action/say tokens (say={dropped_say}, act={dropped_act})!"
+                        )
             inp = sample.input_ids[:L]
             pos = sample.position_ids[:, :L]
             lw = sample.loss_weights[:L].clone()
@@ -411,10 +478,16 @@ def pack_samples(
         # Zero boundary start token weight to guarantee zero cross-sample CE leakage
         lw[0] = 0.0
 
+        s3_m = torch.zeros(L, dtype=torch.bool)
+        for fi in sample.meta.s3_fork_token_indices:
+            if 0 < int(fi) < L:
+                s3_m[int(fi)] = True
+
         input_chunks.append(inp)
         pos_chunks.append(pos)
         weight_chunks.append(lw)
         ple_chunks.append(ple)
+        s3_mask_chunks.append(s3_m)
         if vis.shape[0] > 0:
             vis_chunks.append(vis)
         if coords.shape[0] > 0:
@@ -454,6 +527,9 @@ def pack_samples(
         has_regular=has_regular,
         sample_ids=sample_ids,
         buckets=buckets,
+        s3_fork_mask=torch.cat(s3_mask_chunks, dim=0),
+        truncated_samples=truncated_samples,
+        truncated_tokens=truncated_tokens,
     )
 
 
@@ -537,29 +613,45 @@ class SequencePacker:
 
         # Step 1: If we have S3 samples, create dedicated mixed bins anchored by one regular sample
         # each whenever S3 samples need guaranteed room alongside regular samples.
+        # Uses O(N) capacity-bucketed packing (<=65 buckets) so >1M-sample manifests pack in <1s.
         max_s3_tok = int(math.floor(self.max_seq_len * self.max_s3_fraction_per_bin))
+        bucket_w = max(1, self.max_seq_len // 64)
+        num_buckets = (self.max_seq_len // bucket_w) + 1
 
         # Sort S3 descending for clean bin fitting
         s3_sorted = sorted(s3_items, key=lambda x: x[1], reverse=True)
         reg_pool = list(reg_items)
 
-        # First place all S3 items into bins that get paired with a fitting regular anchor
-        s3_bins: list[PackedBin] = []
+        # First place all S3 items into bins via O(N) S3-headroom bucketing
+        s3_open_buckets: list[list[PackedBin]] = [[] for _ in range(num_buckets)]
+        s3_closed_bins: list[PackedBin] = []
         for idx, length in s3_sorted:
-            placed = False
-            for b in s3_bins:
-                if (
-                    b.total_len + length <= self.max_seq_len
-                    and b.s3_tokens + length <= max(max_s3_tok, length)
-                ):
-                    b.sample_indices.append(idx)
-                    b.lengths.append(length)
-                    b.total_len += length
-                    b.has_s3 = True
-                    b.s3_tokens += length
-                    placed = True
-                    break
-            if not placed:
+            chosen: PackedBin | None = None
+            if length <= max_s3_tok:
+                k_tight = min(num_buckets - 1, length // bucket_w)
+                tb = s3_open_buckets[k_tight]
+                for probe in range(len(tb) - 1, max(-1, len(tb) - 9), -1):
+                    cand = tb[probe]
+                    if (
+                        cand.total_len + length <= self.max_seq_len
+                        and cand.s3_tokens + length <= max_s3_tok
+                    ):
+                        chosen = tb.pop(probe)
+                        break
+                if chosen is None:
+                    k_guar = (length + bucket_w - 1) // bucket_w
+                    for k in range(k_guar, num_buckets):
+                        if s3_open_buckets[k]:
+                            chosen = s3_open_buckets[k].pop()
+                            break
+            if chosen is not None:
+                chosen.sample_indices.append(idx)
+                chosen.lengths.append(length)
+                chosen.total_len += length
+                chosen.has_s3 = True
+                chosen.s3_tokens += length
+                b = chosen
+            else:
                 b = PackedBin(
                     sample_indices=[idx],
                     lengths=[length],
@@ -569,26 +661,38 @@ class SequencePacker:
                     s3_tokens=length,
                     regular_tokens=0,
                 )
-                s3_bins.append(b)
+            s3_rem = min(self.max_seq_len - b.total_len, max_s3_tok - b.s3_tokens)
+            if s3_rem > 0:
+                s3_open_buckets[min(num_buckets - 1, s3_rem // bucket_w)].append(b)
+            else:
+                s3_closed_bins.append(b)
 
-        # Anchor every S3 bin with at least one regular sample
+        s3_bins: list[PackedBin] = s3_closed_bins
+        for bk in s3_open_buckets:
+            s3_bins.extend(bk)
+
+        # Anchor every S3 bin with at least one regular sample in O(N) via length buckets
         if s3_bins and self.forbid_pure_s3_bins:
-            # Sort reg_pool by ascending length so we can always find a fitting regular anchor
-            reg_pool_indexed = list(enumerate(reg_pool))
+            reg_len_buckets: list[list[tuple[int, int, int]]] = [[] for _ in range(num_buckets)]
+            for pos, (r_idx, r_len) in enumerate(reg_pool):
+                reg_len_buckets[min(num_buckets - 1, r_len // bucket_w)].append((pos, r_idx, r_len))
+            # Sort each bucket descending by r_len so shortest fitting sample is at [-1] (O(1) pop)
+            for bk_reg in reg_len_buckets:
+                if len(bk_reg) > 1:
+                    bk_reg.sort(key=lambda t: t[2], reverse=True)
+
             used_reg_positions: set[int] = set()
             for b in s3_bins:
                 remaining = self.max_seq_len - b.total_len
-                chosen_pos: int | None = None
-                for pos, (r_idx, r_len) in reg_pool_indexed:
-                    if pos in used_reg_positions:
-                        continue
-                    if r_len <= remaining:
-                        chosen_pos = pos
+                max_k = min(num_buckets - 1, remaining // bucket_w)
+                picked: tuple[int, int, int] | None = None
+                for k in range(0, max_k + 1):
+                    bk_reg = reg_len_buckets[k]
+                    if bk_reg and bk_reg[-1][2] <= remaining:
+                        picked = bk_reg.pop()
                         break
-                if chosen_pos is None:
-                    # Try splitting an S3 bin if it holds multiple S3 samples
+                if picked is None:
                     if len(b.sample_indices) > 1:
-                        # Re-try with 1 S3 per bin below
                         raise ValueError(
                             f"Unable to fit any regular sample into S3 bin of length {b.total_len} "
                             f"(max_seq_len={self.max_seq_len}); reduce S3 sample lengths or increase max_seq_len."
@@ -597,8 +701,8 @@ class SequencePacker:
                         f"S3 sample length {b.total_len} leaves only {remaining} tokens, "
                         f"smaller than shortest regular sample; cannot form mixed S3+regular bin."
                     )
-                r_idx, r_len = reg_pool[chosen_pos]
-                used_reg_positions.add(chosen_pos)
+                pos, r_idx, r_len = picked
+                used_reg_positions.add(pos)
                 b.sample_indices.append(r_idx)
                 b.lengths.append(r_len)
                 b.total_len += r_len
@@ -609,32 +713,44 @@ class SequencePacker:
 
         bins.extend(s3_bins)
 
-        # Step 2: Pack remaining regular samples across open bins (skipping closed bins whose
-        # remaining space is smaller than the shortest remaining regular sample -> O(N) fast!).
+        # Step 2: Pack remaining regular samples via O(N) capacity-bucketed Best-Fit (<=65 buckets)
         if reg_pool:
             min_reg_len = min(l for _, l in reg_pool)
-            open_bins: list[PackedBin] = []
+            open_buckets: list[list[PackedBin]] = [[] for _ in range(num_buckets)]
             closed_bins: list[PackedBin] = []
             for b in bins:
-                if self.max_seq_len - b.total_len >= min_reg_len:
-                    open_bins.append(b)
+                rem = self.max_seq_len - b.total_len
+                if rem >= min_reg_len:
+                    open_buckets[min(num_buckets - 1, rem // bucket_w)].append(b)
                 else:
                     closed_bins.append(b)
 
             for r_idx, r_len in reg_pool:
-                placed = False
-                for bi, b in enumerate(open_bins):
-                    if b.total_len + r_len <= self.max_seq_len:
-                        b.sample_indices.append(r_idx)
-                        b.lengths.append(r_len)
-                        b.total_len += r_len
-                        b.has_regular = True
-                        b.regular_tokens += r_len
-                        if self.max_seq_len - b.total_len < min_reg_len:
-                            closed_bins.append(open_bins.pop(bi))
-                        placed = True
+                chosen_reg: PackedBin | None = None
+                k_tight = min(num_buckets - 1, r_len // bucket_w)
+                tb = open_buckets[k_tight]
+                for probe in range(len(tb) - 1, max(-1, len(tb) - 9), -1):
+                    if tb[probe].total_len + r_len <= self.max_seq_len:
+                        chosen_reg = tb.pop(probe)
                         break
-                if not placed:
+                if chosen_reg is None:
+                    k_guar = (r_len + bucket_w - 1) // bucket_w
+                    for k in range(k_guar, num_buckets):
+                        if open_buckets[k]:
+                            chosen_reg = open_buckets[k].pop()
+                            break
+                if chosen_reg is not None:
+                    chosen_reg.sample_indices.append(r_idx)
+                    chosen_reg.lengths.append(r_len)
+                    chosen_reg.total_len += r_len
+                    chosen_reg.has_regular = True
+                    chosen_reg.regular_tokens += r_len
+                    rem = self.max_seq_len - chosen_reg.total_len
+                    if rem >= min_reg_len:
+                        open_buckets[min(num_buckets - 1, rem // bucket_w)].append(chosen_reg)
+                    else:
+                        closed_bins.append(chosen_reg)
+                else:
                     nb = PackedBin(
                         sample_indices=[r_idx],
                         lengths=[r_len],
@@ -644,11 +760,15 @@ class SequencePacker:
                         s3_tokens=0,
                         regular_tokens=r_len,
                     )
-                    if self.max_seq_len - nb.total_len >= min_reg_len:
-                        open_bins.append(nb)
+                    rem = self.max_seq_len - nb.total_len
+                    if rem >= min_reg_len:
+                        open_buckets[min(num_buckets - 1, rem // bucket_w)].append(nb)
                     else:
                         closed_bins.append(nb)
-            bins = closed_bins + open_bins
+
+            bins = closed_bins
+            for bk in open_buckets:
+                bins.extend(bk)
 
         # Final strict assertion
         if self.forbid_pure_s3_bins:
@@ -864,8 +984,14 @@ class PackedCacheDataset(Dataset[PackedSequence]):
         scenario_loss_scales: Mapping[str, float] | None = None,
         b2r_wait_weight_scale: float = 1.0,
         b2r_say_open_weight_scale: float = 1.0,
+        gui_wait_weight_scale: float = 1.0,
+        gui_say_open_weight_scale: float = 1.0,
         wait_token_id: int | None = None,
         say_start_token_id: int | None = None,
+        act_start_token_id: int | None = None,
+        forbid_b2r_positive_say_truncation: bool = True,
+        forbid_supervised_action_truncation: bool = False,
+        entry_repeat_weights: Sequence[float] | None = None,
         data_fraction: float = 1.0,
         seed: int = 42,
         shuffle: bool = True,
@@ -894,19 +1020,36 @@ class PackedCacheDataset(Dataset[PackedSequence]):
                 raise ValueError(f"scenario_loss_scales[{sname!r}] must be > 0, got {sc}")
         self.b2r_wait_weight_scale = float(b2r_wait_weight_scale)
         self.b2r_say_open_weight_scale = float(b2r_say_open_weight_scale)
+        self.gui_wait_weight_scale = float(gui_wait_weight_scale)
+        self.gui_say_open_weight_scale = float(gui_say_open_weight_scale)
         if self.b2r_wait_weight_scale <= 0.0:
             raise ValueError(f"b2r_wait_weight_scale must be > 0, got {self.b2r_wait_weight_scale}")
         if self.b2r_say_open_weight_scale <= 0.0:
             raise ValueError(
                 f"b2r_say_open_weight_scale must be > 0, got {self.b2r_say_open_weight_scale}"
             )
+        if self.gui_wait_weight_scale <= 0.0:
+            raise ValueError(f"gui_wait_weight_scale must be > 0, got {self.gui_wait_weight_scale}")
+        if self.gui_say_open_weight_scale <= 0.0:
+            raise ValueError(
+                f"gui_say_open_weight_scale must be > 0, got {self.gui_say_open_weight_scale}"
+            )
         self.wait_token_id = int(wait_token_id) if wait_token_id is not None else None
         self.say_start_token_id = int(say_start_token_id) if say_start_token_id is not None else None
-        if self.b2r_wait_weight_scale != 1.0 and self.wait_token_id is None:
-            raise ValueError("wait_token_id (from ProtocolTokens.wait_id) is required when b2r_wait_weight_scale != 1.0")
-        if self.b2r_say_open_weight_scale != 1.0 and self.say_start_token_id is None:
+        self.act_start_token_id = int(act_start_token_id) if act_start_token_id is not None else None
+        self.forbid_b2r_positive_say_truncation = bool(forbid_b2r_positive_say_truncation)
+        self.forbid_supervised_action_truncation = bool(forbid_supervised_action_truncation)
+        if (self.b2r_wait_weight_scale != 1.0 or self.gui_wait_weight_scale != 1.0) and self.wait_token_id is None:
             raise ValueError(
-                "say_start_token_id (from ProtocolTokens.say_start_id) is required when b2r_say_open_weight_scale != 1.0"
+                "wait_token_id (from ProtocolTokens.wait_id) is required when "
+                "b2r_wait_weight_scale != 1.0 or gui_wait_weight_scale != 1.0"
+            )
+        if (
+            self.b2r_say_open_weight_scale != 1.0 or self.gui_say_open_weight_scale != 1.0
+        ) and self.say_start_token_id is None:
+            raise ValueError(
+                "say_start_token_id (from ProtocolTokens.say_start_id) is required when "
+                "b2r_say_open_weight_scale != 1.0 or gui_say_open_weight_scale != 1.0"
             )
         self.data_fraction = float(data_fraction)
         self.seed = int(seed)
@@ -914,11 +1057,46 @@ class PackedCacheDataset(Dataset[PackedSequence]):
         self.epoch = 0
 
         all_metas = [reader.get_meta(i) for i in range(len(reader))]
+        # Optional exact fractional entry_repeat_weights (e.g. 1.0x large pools, 1.5x compact pools)
+        base_indices: list[int] | None = None
+        if entry_repeat_weights is not None:
+            weights_list = [float(w) for w in entry_repeat_weights]
+            if any(w <= 0.0 for w in weights_list):
+                raise ValueError(f"All entry_repeat_weights must be > 0, got {weights_list}")
+            if any(abs(w - 1.0) > 1e-6 for w in weights_list):
+                manifests = getattr(reader, "manifests", None)
+                if manifests is None or len(manifests) != len(weights_list):
+                    raise ValueError(
+                        f"entry_repeat_weights length ({len(weights_list)}) must match "
+                        f"reader.manifests length ({len(manifests) if manifests is not None else 0})"
+                    )
+                expanded: list[int] = []
+                offset = 0
+                for entry_idx, (mf, w) in enumerate(zip(manifests, weights_list)):
+                    n_i = int(sum(int(s.num_samples) for s in mf.shards))
+                    idxs = list(range(offset, offset + n_i))
+                    offset += n_i
+                    full_reps = int(math.floor(w))
+                    for _ in range(full_reps):
+                        expanded.extend(idxs)
+                    frac = w - full_reps
+                    if frac > 1e-6 and n_i > 0:
+                        k_extra = max(1, int(round(n_i * frac)))
+                        extra = list(idxs)
+                        random.Random(self.seed + entry_idx * 7919).shuffle(extra)
+                        expanded.extend(extra[:k_extra])
+                if offset != len(all_metas):
+                    raise RuntimeError(
+                        f"reader.manifests total samples ({offset}) != len(reader) ({len(all_metas)})"
+                    )
+                base_indices = expanded
+
         if self.data_fraction < 1.0:
             # Deterministic bucket-stratified subsampling for 25%/50%/100% Tier A scaling curve
+            pool_indices = base_indices if base_indices is not None else list(range(len(all_metas)))
             by_bucket: dict[str, list[int]] = {}
-            for idx, m in enumerate(all_metas):
-                by_bucket.setdefault(m.bucket, []).append(idx)
+            for r_idx in pool_indices:
+                by_bucket.setdefault(all_metas[r_idx].bucket, []).append(r_idx)
             rng_sub = random.Random(self.seed)
             selected: list[int] = []
             for bname in sorted(by_bucket.keys()):
@@ -929,11 +1107,38 @@ class PackedCacheDataset(Dataset[PackedSequence]):
             selected.sort()
             self._selected_indices: list[int] | None = selected
             self.metas = [all_metas[i] for i in selected]
+        elif base_indices is not None:
+            self._selected_indices = base_indices
+            self.metas = [all_metas[i] for i in base_indices]
         else:
             self._selected_indices = None
             self.metas = all_metas
 
         self.bins = self.packer.pack_metadata(self.metas, seed=self.seed, shuffle=self.shuffle)
+        self.truncation_stats = self._compute_truncation_stats()
+
+    def _compute_truncation_stats(self) -> dict[str, Any]:
+        """Compute exact per-epoch sample & token truncation counts across packed bins (P1-1)."""
+        trunc_samples = 0
+        trunc_tokens = 0
+        by_bucket: dict[str, int] = {}
+        by_scenario: dict[str, int] = {}
+        for b in self.bins:
+            for local_idx, planned_len in zip(b.sample_indices, b.lengths):
+                m = self.metas[local_idx]
+                orig_len = int(m.seq_len)
+                if orig_len > int(planned_len):
+                    diff = orig_len - int(planned_len)
+                    trunc_samples += 1
+                    trunc_tokens += diff
+                    by_bucket[m.bucket] = by_bucket.get(m.bucket, 0) + 1
+                    by_scenario[m.scenario_type] = by_scenario.get(m.scenario_type, 0) + 1
+        return {
+            "truncated_samples": trunc_samples,
+            "truncated_tokens": trunc_tokens,
+            "by_bucket": by_bucket,
+            "by_scenario": by_scenario,
+        }
 
     def _resolve_loss_scale(self, meta: CacheSampleMeta) -> tuple[float, bool]:
         """Return ``(scale, is_scenario_override)`` for a sample meta."""
@@ -945,7 +1150,7 @@ class PackedCacheDataset(Dataset[PackedSequence]):
                     return sc, True
         return self.bucket_loss_scales.get(meta.bucket, 1.0), False
 
-    def effective_bucket_valid_token_shares(self) -> dict[str, dict[str, float]]:
+    def effective_bucket_valid_token_shares(self) -> dict[str, dict[str, Any]]:
         """Report raw vs loss_weight_scale-weighted valid-token shares per bucket."""
         raw_by_b: dict[str, float] = {}
         eff_by_b: dict[str, float] = {}
@@ -958,15 +1163,29 @@ class PackedCacheDataset(Dataset[PackedSequence]):
             eff_by_b[m.bucket] = eff_by_b.get(m.bucket, 0.0) + v * sc
         tot_raw = max(1.0, sum(raw_by_b.values()))
         tot_eff = max(1.0, sum(eff_by_b.values()))
-        return {
-            b: {
-                "raw_valid_tokens": int(raw_by_b[b]),
-                "raw_share": round(raw_by_b[b] / tot_raw, 4),
+        out: dict[str, dict[str, Any]] = {}
+        for b in sorted(raw_by_b.keys()):
+            raw_v = raw_by_b[b]
+            eff_v = eff_by_b[b]
+            entry: dict[str, Any] = {
+                "raw_valid_tokens": int(raw_v),
+                "raw_share": round(raw_v / tot_raw, 4),
                 "loss_weight_scale": self.bucket_loss_scales.get(b, 1.0),
-                "effective_share": round(eff_by_b[b] / tot_eff, 4),
+                "mean_effective_scale": round(eff_v / max(1.0, raw_v), 4),
+                "effective_share": round(eff_v / tot_eff, 4),
             }
-            for b in sorted(raw_by_b.keys())
-        }
+            if b == "bucket2_onestreamer":
+                if self.b2r_wait_weight_scale != 1.0:
+                    entry["b2r_wait_weight_scale"] = self.b2r_wait_weight_scale
+                if self.b2r_say_open_weight_scale != 1.0:
+                    entry["b2r_say_open_weight_scale"] = self.b2r_say_open_weight_scale
+            else:
+                if self.gui_wait_weight_scale != 1.0:
+                    entry["gui_wait_weight_scale"] = self.gui_wait_weight_scale
+                if self.gui_say_open_weight_scale != 1.0:
+                    entry["gui_say_open_weight_scale"] = self.gui_say_open_weight_scale
+            out[b] = entry
+        return out
 
     def effective_scenario_valid_token_shares(self) -> dict[str, dict[str, float]]:
         """Report raw vs scaled valid-token shares per scenario_type."""
@@ -995,6 +1214,7 @@ class PackedCacheDataset(Dataset[PackedSequence]):
         self.bins = self.packer.pack_metadata(
             self.metas, seed=self.seed + self.epoch * 9973, shuffle=self.shuffle
         )
+        self.truncation_stats = self._compute_truncation_stats()
 
     @property
     def is_s3_flags(self) -> list[bool]:
@@ -1024,22 +1244,37 @@ class PackedCacheDataset(Dataset[PackedSequence]):
             need_b2r_tok_scale = sample.meta.bucket == "bucket2_onestreamer" and (
                 self.b2r_wait_weight_scale != 1.0 or self.b2r_say_open_weight_scale != 1.0
             )
-            if scale != 1.0 or need_b2r_tok_scale:
+            need_gui_tok_scale = sample.meta.bucket != "bucket2_onestreamer" and (
+                self.gui_wait_weight_scale != 1.0 or self.gui_say_open_weight_scale != 1.0
+            )
+            if scale != 1.0 or need_b2r_tok_scale or need_gui_tok_scale:
                 lw = sample.loss_weights.clone()
+                # Build explicit S3 fork mask from metadata (NEVER rely on a fragile `lw > 0.5` heuristic!)
+                s3_mask = torch.zeros(lw.shape[0], dtype=torch.bool)
+                for fi in sample.meta.s3_fork_token_indices:
+                    if 0 <= int(fi) < lw.shape[0]:
+                        s3_mask[int(fi)] = True
+                non_s3_sup = (lw > 0.0) & (~s3_mask)
+
+                # 1. Apply sample-level scenario or bucket scale to supervised non-S3 tokens
+                if scale != 1.0 and (is_scen or not sample.meta.is_s3_fork):
+                    lw = torch.where(non_s3_sup, lw * float(scale), lw)
+
+                # 2. Apply per-token wait / say-open scales strictly to supervised non-S3 tokens
                 if need_b2r_tok_scale:
-                    # Strictly scoped to bucket2_onestreamer (never alters Bucket 1 GUI <|wait|>!)
                     if self.b2r_wait_weight_scale != 1.0 and self.wait_token_id is not None:
-                        w_mask = (sample.input_ids == self.wait_token_id) & (lw > 0.0)
+                        w_mask = (sample.input_ids == self.wait_token_id) & non_s3_sup
                         lw = torch.where(w_mask, lw * self.b2r_wait_weight_scale, lw)
                     if self.b2r_say_open_weight_scale != 1.0 and self.say_start_token_id is not None:
-                        s_mask = (sample.input_ids == self.say_start_token_id) & (lw > 0.0)
+                        s_mask = (sample.input_ids == self.say_start_token_id) & non_s3_sup
                         lw = torch.where(s_mask, lw * self.b2r_say_open_weight_scale, lw)
-                if scale != 1.0:
-                    if is_scen:
-                        # Scale ONLY regular 1.0 tokens; keep 0.0 masked (e.g. R2 misclick) and 0.20 S3 fork exact!
-                        lw = torch.where(lw > 0.5, lw * float(scale), lw)
-                    elif not sample.meta.is_s3_fork:
-                        lw = lw * float(scale)
+                if need_gui_tok_scale:
+                    if self.gui_wait_weight_scale != 1.0 and self.wait_token_id is not None:
+                        gw_mask = (sample.input_ids == self.wait_token_id) & non_s3_sup
+                        lw = torch.where(gw_mask, lw * self.gui_wait_weight_scale, lw)
+                    if self.gui_say_open_weight_scale != 1.0 and self.say_start_token_id is not None:
+                        gs_mask = (sample.input_ids == self.say_start_token_id) & non_s3_sup
+                        lw = torch.where(gs_mask, lw * self.gui_say_open_weight_scale, lw)
                 sample = CachedSample(
                     visual_embeds=sample.visual_embeds,
                     quad_coords=sample.quad_coords,
@@ -1055,4 +1290,8 @@ class PackedCacheDataset(Dataset[PackedSequence]):
             max_seq_len=self.max_seq_len,
             truncate_oversized=True,
             sample_max_lens=b.lengths,
+            forbid_b2r_positive_say_truncation=self.forbid_b2r_positive_say_truncation,
+            forbid_supervised_action_truncation=self.forbid_supervised_action_truncation,
+            say_start_token_id=self.say_start_token_id,
+            act_start_token_id=self.act_start_token_id,
         )

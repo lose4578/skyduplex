@@ -343,3 +343,281 @@ def test_mac_native_retina_aspect_ratio_and_ctx_size_plumbing() -> None:
     assert captured_kwargs["grid_hw"] is None
     assert captured_kwargs["context_window"] == 24576
     assert captured_kwargs["pixel_pregate_max_diff"] == 2
+
+
+def test_codex_round1_mac_runner_and_training_regression_fixes() -> None:
+    """Regression suite for #50 confirmed fixes: P1-10, P1-11, P1-18, P1-19, P1-20, P1-05, P1-08, collator."""
+    from skydive.mac.capture import crop_norm_bbox
+    from skydive.mac.console import ConsoleAgent, ConsoleSafetyMonitor, DispatchGate, GatedController, TaskScopedBackend
+    from skydive.mac.permissions import DisplayInfo
+    from skydive.protocol.ir import parse_action_text
+    from skydive.runner.guard import FreshFrameGuard
+    from skydive.train.collator import SkydiveOfflineCollator
+    from skydive.train.sft_runner import KahanAdamW
+    from skydive.train.swift_hooks import RouterEntropyMonitor
+
+    # 1. P1-10: Tall narrow sidebar crop preserves tall aspect ratio (NOT squished 512x512 square!)
+    wide_desktop = Image.new("RGB", (2880, 1800), (40, 50, 60))
+    tall_crop = crop_norm_bbox(wide_desktop, (0.0, 0.0, 0.15, 0.90))
+    assert tall_crop.width % 128 == 0 and tall_crop.height % 32 == 0
+    assert tall_crop.height > tall_crop.width
+    assert 448 <= (tall_crop.width // 32) * (tall_crop.height // 32) <= 1024
+
+    # 2. P1-18: Guard allocate_ack_id prevents zoom/click ACK ID collisions
+    guard = FreshFrameGuard()
+    z_ack = guard.allocate_ack_id(1)
+    assert z_ack == 1
+    assert guard.next_ack_id == 2
+    gdec = guard.evaluate(
+        step=parse_action_text("<|act|>click(500,500)<|/act|>"),
+        timestamp_sec=1.0,
+        pre_act_embeds=None,
+        fresh_embeds=None,
+    )
+    assert gdec.ack_id == 2  # never collides with zoom ack #1!
+
+    # 3. P1-18 + P1-19: LocalPyTorchBackend wires external_event_pending & report_action_result abort
+    seen_hooks: List[Any] = []
+    pushed_inputs: List[Tuple[str, float]] = []
+
+    class _FakeSession:
+        cum_vis_fed = 0
+        cum_vis_dense = 0
+
+        def __enter__(self) -> "_FakeSession":
+            return self
+
+        def __exit__(self, *a: Any) -> bool:
+            return False
+
+        def step(self, image: Any, *, timestamp_sec: float = 0.0, external_event_pending: Any = None, **kw: Any) -> Any:
+            seen_hooks.append(external_event_pending)
+            return type(
+                "R", (), {
+                    "timestamp_sec": timestamp_sec, "mode": "wait", "stop_reason": "wait",
+                    "think": "", "text": "", "raw_text": "<|wait|>", "action": None,
+                    "action_text": None, "compacted": False, "kv_len": 10,
+                    "decode_ms": 1.0, "next_wait_sec": 0.25, "compaction_ms": 0.0,
+                }
+            )()
+
+        def verify_and_ack(self, action: Any, fresh_image: Any, **kw: Any) -> Any:
+            return type("G", (), {"ack_id": 1, "status": "dispatched", "dispatched": True, "max_target_cos_dist": 0.0})()
+
+        def push_user_input(self, text: str, *, timestamp_sec: float = 0.0) -> None:
+            pushed_inputs.append((text, timestamp_sec))
+
+    class _FakeAgent:
+        def session(self, **kw: Any) -> _FakeSession:
+            return _FakeSession()
+
+    disp = DisplayInfo(1, 0.0, 0.0, 1440.0, 900.0, 2880, 1800, 2.0, True)
+    gate = DispatchGate()
+    sm = ConsoleSafetyMonitor(gate, target_bounds=(0.0, 0.0, 1440.0, 900.0))
+    ctl = GatedController(disp, dry_run=True, gate=gate, safety_monitor=sm)
+    pt_backend = LocalPyTorchBackend(agent=_FakeAgent())
+    pt_backend.connect(goal="test", mode="gui")
+    wrapped = TaskScopedBackend(pt_backend)
+    c_agent = ConsoleAgent(
+        MacClientConfig(dry_run=True, fresh_frame_delay_s=0.0, enable_global_hotkey_monitor=False),
+        backend=wrapped,
+        controller=ctl,
+        safety_monitor=sm,
+    )
+    assert pt_backend.external_event_pending is not None
+    assert pt_backend.external_event_pending() is False
+    c_agent.inbox.append(("input", "wait stop!"))
+    assert pt_backend.external_event_pending() is True
+    pt_backend.step_frame(Image.new("RGB", (256, 128)), 0.5)
+    assert seen_hooks and seen_hooks[-1] is pt_backend.external_event_pending
+
+    # report_action_result on declined action pushes abort feedback to session
+    pt_backend.verify_action(parse_action_text("click(500,500)"), 1, None, Image.new("RGB", (256, 128)), 1.0)
+    pt_backend.report_action_result(1, 1.0, dispatched=False, error="user_declined_risky_action")
+    assert any("aborted" in txt and "user_declined_risky_action" in txt for txt, _ in pushed_inputs)
+
+    # 4. P1-05: KahanAdamW non-Triton FP32 moment path must NOT corrupt exp_avg/exp_avg_sq in-place
+    p_fp32 = nn.Parameter(torch.ones(16, dtype=torch.float32))
+    opt = KahanAdamW([p_fp32], lr=1e-3, use_triton=False, moment_dtype=torch.float32)
+    p_fp32.grad = torch.full_like(p_fp32, 0.5)
+    opt.step()
+    st = opt.state[p_fp32]
+    assert torch.allclose(st["exp_avg"], torch.full((16,), 0.05), atol=1e-6)
+    assert torch.allclose(st["exp_avg_sq"], torch.full((16,), 0.0125), atol=1e-6)
+
+    # 5. P1-08: RouterEntropyMonitor catches 8/256 hard-routed dead-expert collapse even with tiny logit gap
+    mon = RouterEntropyMonitor(top_k=8)
+    router = nn.Linear(4, 256, bias=False)
+    with torch.no_grad():
+        router.weight.zero_()
+        router.weight[:8, 0] = 0.01  # top-8 experts get +0.01 vs 0.0 -> 248 dead experts!
+    mon.attach(nn.ModuleDict({"layers": nn.ModuleDict({"0": nn.ModuleDict({"mlp": nn.ModuleDict({"gate": router})})})}))
+    _ = router(torch.ones(64, 4))
+    metrics = mon.get_metrics()
+    assert metrics["router/collapse_alert_layers"] >= 1.0
+
+    # 6. Collator trailing pad segment updates max_seqlen for FA2 varlen
+    from skydive.cache.packing import PackedSequence
+
+    col = SkydiveOfflineCollator(pad_to_multiple_of=4096)
+    item = PackedSequence(
+        input_ids=torch.ones(1000, dtype=torch.long),
+        position_ids=torch.zeros((4, 1000), dtype=torch.long),
+        loss_weights=torch.ones(1000, dtype=torch.float32),
+        ple_input_ids=torch.ones(1000, dtype=torch.long),
+        s3_fork_mask=torch.zeros(1000, dtype=torch.bool),
+        visual_embeds=torch.empty((0, 8), dtype=torch.bfloat16),
+        quad_coords=torch.empty((0, 2), dtype=torch.int32),
+        cu_seqlens=torch.tensor([0, 1000], dtype=torch.int32),
+        max_seqlen=1000,
+        has_s3=False,
+        has_regular=True,
+        sample_ids=["s_pad"],
+        buckets=["bucket1_farm"],
+    )
+    batch = col([item])
+    assert batch["cu_seqlens"].tolist() == [0, 1000, 4096]
+    assert batch["max_seqlen"] == 3096
+
+
+def test_fable_round1_gguf_zoom_compaction_and_visual_span_truncation() -> None:
+    """Regression suite for #60: LocalGGUFBackend.step_zoom hard compaction preserves zoom crop,
+    and packing.py visual-span-safe truncation never slices mid-<|vision_start|>...<|vision_end|>.
+    """
+    from skydive.cache.packing import pack_samples
+    from skydive.cache.schema import VIDEO_TOKEN_ID, CacheSampleMeta, CachedSample
+    from skydive.mac.backends import LocalGGUFBackend
+    from skydive.protocol.tokens import VISION_END_ID, VISION_START_ID
+
+    # 1. packing.py snaps truncation BEFORE an open visual span (n_vs == n_ve and n_vp % 4 == 0!)
+    # Construct [10 text] + [VS + 8 video_pad + VE] + [4 text] + [VS + 8 video_pad + VE] + [6 text] = 38 tok
+    ids = (
+        [10] * 10
+        + [VISION_START_ID] + [VIDEO_TOKEN_ID] * 8 + [VISION_END_ID]
+        + [11] * 4
+        + [VISION_START_ID] + [VIDEO_TOKEN_ID] * 8 + [VISION_END_ID]
+        + [12] * 6
+    )
+    L = len(ids)
+    sample = CachedSample(
+        meta=CacheSampleMeta(sample_id="s_trunc_vis", bucket="bucket1_farm", is_s3_fork=False, scenario_type="recovery_r3"),
+        input_ids=torch.tensor(ids, dtype=torch.long),
+        position_ids=torch.zeros((4, L), dtype=torch.long),
+        loss_weights=torch.zeros(L, dtype=torch.float32),
+        ple_input_ids=torch.tensor(ids, dtype=torch.long),
+        visual_embeds=torch.zeros((16, 8), dtype=torch.bfloat16),
+        quad_coords=torch.zeros((4, 2), dtype=torch.int32),
+    )
+    # Truncate at 28 -> right in the middle of the 2nd visual span (starts at 24, ends at 33)!
+    packed = pack_samples([sample], max_seq_len=28, truncate_oversized=True)
+    out_ids = packed.input_ids
+    n_vs = int((out_ids == VISION_START_ID).sum().item())
+    n_ve = int((out_ids == VISION_END_ID).sum().item())
+    n_vp = int((out_ids == VIDEO_TOKEN_ID).sum().item())
+    assert n_vs == n_ve == 1
+    assert n_vp == 8 and n_vp % 4 == 0
+    assert packed.visual_embeds.shape[0] == 8
+    assert int(out_ids.shape[0]) == 24  # cleanly snapped right before 2nd VISION_START_ID!
+
+    # 2. LocalGGUFBackend.step_zoom triggers hard-watermark compaction BEFORE appending zoom crop
+    captured_payloads: List[dict[str, Any]] = []
+
+    def _fake_infer(prompt: str, *, b64_jpeg: Optional[str], img_id: Optional[int]) -> Tuple[str, str, int, float]:
+        captured_payloads.append(
+            {"prompt": prompt, "n_images": len(b._multimodal_data)}
+        )
+        return "<|act|>zoom_click(500,500)<|/act|>", "<|/act|>", 1200, 5.0
+
+    b = LocalGGUFBackend(llama_url="http://127.0.0.1:1", ctx_size=2048, target_size=(256, 128))
+    b._maybe_launch_server = lambda: None  # type: ignore[method-assign]
+    b._wait_until_healthy = lambda: None  # type: ignore[method-assign]
+    b._discover_media_marker = lambda: "<__img__>"  # type: ignore[method-assign]
+    b.connect(goal="Click tiny button", mode="gui")
+    b._last_image = Image.new("RGB", (256, 128), (10, 20, 30))
+    b._estimated_tokens = 2000  # above 95% hard watermark (1945)
+    b._infer_llama_completion = _fake_infer  # type: ignore[method-assign]
+
+    crop = Image.new("RGB", (256, 128), (200, 100, 50))
+    turn = b.step_zoom((0.2, 0.2, 0.6, 0.6), crop, timestamp_s=5.0, ack_id=1)
+    assert turn.compacted is True
+    assert len(captured_payloads) == 1
+    # Compaction rebuilt prefix with anchor image (img 0) AND THEN appended zoom_ready + zoom crop (img 1)!
+    assert "[ack #1: zoom_ready bbox=(200,200,600,600)]" in captured_payloads[0]["prompt"]
+    assert captured_payloads[0]["n_images"] == 2
+    assert turn.action is not None and turn.action.action_type == "click"
+
+
+def test_p0_04_p1_26_vit_bleed_guard_and_qsa_indexer_freeze() -> None:
+    """Verify #64/#65/#68 fixes: fail-closed post_wait_guard, RGB/drag/keyboard target_pixels_changed,
+    pixel-level floor blocking ViT global-attention bleed false keyframes, and QSA indexer freeze.
+    """
+    from skydive.mac.console import DispatchGate, GatedController, target_pixels_changed
+    from skydive.mac.permissions import DisplayInfo
+    from skydive.perception.gate import DualKeyBeliefGate, DualKeyGateConfig
+    from skydive.protocol.ir import parse_action_text
+    from skydive.train.sft_runner import freeze_zero_grad_qsa_indexer
+
+    # 1. P1-26: Isoluminant red -> green shift (same grayscale luminance ~76, huge RGB diff!) MUST trigger!
+    red_img = Image.new("RGB", (256, 128), (255, 0, 0))
+    green_img = Image.new("RGB", (256, 128), (0, 130, 0))  # ~same luma as (255,0,0)
+    click = parse_action_text("click(500,500)")
+    assert target_pixels_changed(click, red_img, green_img) is True
+
+    # P1-26: Drag end-point change MUST trigger even when start-point pixels are identical!
+    base_arr = np.full((256, 256, 3), 120, dtype=np.uint8)
+    end_arr = base_arr.copy()
+    end_arr[200:240, 200:240] = 240  # change near end (0.85, 0.85), start (0.1, 0.1) untouched
+    drag = parse_action_text("drag(100,100,850,850)")
+    assert target_pixels_changed(drag, Image.fromarray(base_arr), Image.fromarray(end_arr)) is True
+
+    # P1-26: Keyboard action ignores tiny 2px blinking caret, catches >=2% modal popup!
+    kb_key = parse_action_text('key("Return")')
+    caret_arr = base_arr.copy()
+    caret_arr[50:52, 50:52] = 250  # 4 pixels out of 65,536 (0.006%)
+    assert target_pixels_changed(kb_key, Image.fromarray(base_arr), Image.fromarray(caret_arr)) is False
+    modal_arr = base_arr.copy()
+    modal_arr[60:160, 60:160] = 250  # 10,000 pixels (15% modal)
+    assert target_pixels_changed(kb_key, Image.fromarray(base_arr), Image.fromarray(modal_arr)) is True
+
+    # 2. P0-04: GatedController.post_wait_guard runs AFTER confirm_action & fails closed on error
+    disp = DisplayInfo(1, 0.0, 0.0, 1440.0, 900.0, 2880, 1800, 2.0, True)
+    ctl = GatedController(disp, dry_run=False, gate=DispatchGate())
+    ctl.confirm_mode = "off"
+    ctl.post_wait_guard = lambda _s: (_ for _ in ()).throw(RuntimeError("capture broke"))
+    res = ctl.execute(click)
+    assert res.dispatched is False
+    assert "post-wait target check failed" in (res.error or "")
+
+    # 3. #65 Real Mac Hardware Fix: ViT global-attention bleed across 100% of embeddings with only 1
+    # pixel cell changed must stay sparse (NOT escalate to dense keyframe!)
+    gate = DualKeyBeliefGate(DualKeyGateConfig(tau_sem_floor=0.0274, keyframe_dirty_ratio=0.25, keyframe_max_dirty_quads=48))
+    f0 = torch.ones((10, 16, 8), dtype=torch.float32)  # 160 cells, 40 quads
+    gate.step(f0, timestamp_sec=0.0)
+    bleed = f0.clone()
+    bleed[:, :, 0] = -1.0  # ViT global attention bled across ALL 160 cells!
+    px_mask = torch.zeros((10, 16), dtype=torch.bool)
+    px_mask[0, 0] = True  # only 1 pixel cell (0.6%) actually changed!
+    dec = gate.step(bleed, timestamp_sec=1.0, pixel_dirty_mask=px_mask)
+    assert dec.is_keyframe is False
+    assert dec.has_visual_update is True
+    assert len(dec.quad_coords) <= 4  # localized to top-left 3x3 halo only!
+
+    # 4. P1-07 / F-P1-5: freeze_zero_grad_qsa_indexer freezes .indexer. & index_qk_proj only
+    class _MiniQ4(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(8, 8)
+            self.self_attn.indexer = nn.Module()
+            self.self_attn.indexer.wq_b = nn.Linear(8, 8)
+            self.self_attn.indexer.q_layernorm = nn.LayerNorm(8)
+
+    q4 = _MiniQ4()
+    frozen = freeze_zero_grad_qsa_indexer(q4)
+    assert len(frozen) >= 2
+    assert q4.self_attn.q_proj.weight.requires_grad is True
+    assert q4.self_attn.indexer.wq_b.weight.requires_grad is False
+    assert q4.self_attn.indexer.q_layernorm.weight.requires_grad is False
+
+
+

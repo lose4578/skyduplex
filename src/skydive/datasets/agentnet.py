@@ -22,6 +22,7 @@ Physical isolation: outputs strictly under ``clean/bucket3_agentnet/``.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import logging
 import random
@@ -172,82 +173,240 @@ def _parse_bool(val: Any, default: bool = False) -> bool:
     return default
 
 
-def _parse_step_action(val: Mapping[str, Any]) -> dict[str, Any]:
-    """Extract normalized ``[0, 1]`` action IR from an AgentNet step ``value`` dict.
+def _canon_key_token(k: str) -> str:
+    s = str(k or "").strip().lower()
+    aliases = {
+        "control": "ctrl",
+        "ctrl_l": "ctrl",
+        "ctrl_r": "ctrl",
+        "command": "cmd",
+        "super": "cmd",
+        "meta": "cmd",
+        "win": "cmd",
+        "return": "enter",
+        "escape": "esc",
+        "option": "alt",
+        "del": "delete",
+        "pgdn": "pagedown",
+        "pgup": "pageup",
+    }
+    return aliases.get(s, s)
 
-    Strips retrospective long CoT completely (ignores ``thought``/``cot``/``reflection``).
+
+def _ast_const(node: ast.AST) -> Any:
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        val = _ast_const(node.operand)
+        if isinstance(val, (int, float)):
+            return -val if isinstance(node.op, ast.USub) else +val
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return [_ast_const(e) for e in node.elts]
+    return None
+
+
+def _norm_coord_pair(x_val: Any, y_val: Any, val: Mapping[str, Any]) -> tuple[float, float] | None:
+    if not isinstance(x_val, (int, float)) or not isinstance(y_val, (int, float)):
+        return None
+    fx, fy = float(x_val), float(y_val)
+    if max(abs(fx), abs(fy)) > 1.5:
+        w = float(val.get("width") or 1920.0)
+        h = float(val.get("height") or 1080.0)
+        return _clamp01(fx / w), _clamp01(fy / h)
+    return _clamp01(fx), _clamp01(fy)
+
+
+def _extract_call_xy(call: ast.Call, val: Mapping[str, Any]) -> tuple[float, float] | None:
+    kw = {k.arg: _ast_const(k.value) for k in call.keywords if k.arg}
+    if "x" in kw and "y" in kw:
+        return _norm_coord_pair(kw["x"], kw["y"], val)
+    if len(call.args) >= 2:
+        return _norm_coord_pair(_ast_const(call.args[0]), _ast_const(call.args[1]), val)
+    return None
+
+
+def _parse_step_action(val: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract normalized ``[0, 1]`` action IR via ``ast`` (`P1-10`).
+
+    Properly distinguishes ``click`` vs ``double_click`` vs ``triple_click`` vs
+    ``right_click``, preserves drag endpoints, extracts full string literals for
+    ``type``, maps ``hotkey``/``press`` to canonical key names (no raw
+    ``pyautogui.*`` strings!), and strips retrospective long CoT completely.
     """
     raw_action = val.get("code") or val.get("action") or val.get("pyautogui") or ""
     act_str = str(raw_action).strip()
-    low = act_str.lower()
 
     action_type = "other"
     norm_x: float | None = None
     norm_y: float | None = None
+    norm_end_x: float | None = None
+    norm_end_y: float | None = None
     params: dict[str, Any] = {}
 
-    # Parse structured coords if provided directly.
+    # Structured coordinates if supplied directly.
     coord = val.get("coordinate") or val.get("point") or val.get("coords")
     if isinstance(coord, (list, tuple)) and len(coord) >= 2:
-        norm_x = _clamp01(float(coord[0]))
-        norm_y = _clamp01(float(coord[1]))
+        pt = _norm_coord_pair(float(coord[0]), float(coord[1]), val)
+        if pt is not None:
+            norm_x, norm_y = pt
 
-    # Parse common pyautogui expressions like click(x=0.42, y=0.73) or click(0.42, 0.73)
-    m_xy = re.search(r"x\s*=\s*([-+]?\d*\.?\d+)\s*,\s*y\s*=\s*([-+]?\d*\.?\d+)", act_str)
-    if m_xy and norm_x is None:
-        norm_x = _clamp01(float(m_xy.group(1)))
-        norm_y = _clamp01(float(m_xy.group(2)))
-    elif norm_x is None:
-        m_call = re.search(
-            r"(click|doubleclick|double_click|rightclick|right_click|moveto|move_to|dragto|drag_to)\s*\(([^)]*)\)",
-            act_str,
-            re.IGNORECASE,
-        )
-        if m_call:
-            nums = [float(n) for n in _COORD_NUM_RE.findall(m_call.group(2))[:2]]
-            if len(nums) == 2:
-                # AgentNet uses [0, 1] floats; guard against rare pixel values.
-                if max(nums) > 1.5:
-                    w = float(val.get("width") or 1920.0)
-                    h = float(val.get("height") or 1080.0)
-                    norm_x, norm_y = _clamp01(nums[0] / w), _clamp01(nums[1] / h)
+    # AST parse pyautogui statements (supports `;`-separated multi-call lines).
+    calls: list[tuple[str, ast.Call]] = []
+    if act_str:
+        try:
+            tree = ast.parse(act_str, mode="exec")
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    if isinstance(node.func, ast.Attribute):
+                        fn = node.func.attr.lower()
+                    elif isinstance(node.func, ast.Name):
+                        fn = node.func.id.lower()
+                    else:
+                        continue
+                    calls.append((fn, node))
+        except SyntaxError:
+            calls = []
+
+    _ACT_MAP = {
+        "tripleclick": "triple_click",
+        "triple_click": "triple_click",
+        "doubleclick": "double_click",
+        "double_click": "double_click",
+        "rightclick": "right_click",
+        "right_click": "right_click",
+        "middleclick": "middle_click",
+        "middle_click": "middle_click",
+        "click": "click",
+        "moveto": "move",
+        "move_to": "move",
+        "dragto": "drag",
+        "drag_to": "drag",
+        "drag": "drag",
+        "write": "type",
+        "type": "type",
+        "typewrite": "type",
+        "hotkey": "key",
+        "press": "key",
+        "keydown": "key",
+        "scroll": "scroll",
+        "hscroll": "scroll",
+        "vscroll": "scroll",
+    }
+
+    # Check ordered multi-call drag patterns like moveTo(x1,y1); dragTo(x2,y2)
+    ordered_calls: list[tuple[str, ast.Call]] = []
+    if act_str:
+        try:
+            tree = ast.parse(act_str, mode="exec")
+            for stmt in tree.body:
+                for node in ast.walk(stmt):
+                    if isinstance(node, ast.Call):
+                        fn = node.func.attr.lower() if isinstance(node.func, ast.Attribute) else (node.func.id.lower() if isinstance(node.func, ast.Name) else "")
+                        if fn in _ACT_MAP:
+                            ordered_calls.append((fn, node))
+        except SyntaxError:
+            ordered_calls = []
+
+    if ordered_calls:
+        move_pt: tuple[float, float] | None = None
+        for fn, call in ordered_calls:
+            mapped = _ACT_MAP[fn]
+            if mapped == "move":
+                pt = _extract_call_xy(call, val)
+                if pt is not None:
+                    move_pt = pt
+                if action_type == "other":
+                    action_type = "move"
+                    if pt is not None and norm_x is None:
+                        norm_x, norm_y = pt
+            elif mapped == "drag":
+                action_type = "drag"
+                kw = {k.arg: _ast_const(k.value) for k in call.keywords if k.arg}
+                # 4-arg drag(x1, y1, x2, y2) or moveTo + dragTo
+                if len(call.args) >= 4:
+                    p1 = _norm_coord_pair(_ast_const(call.args[0]), _ast_const(call.args[1]), val)
+                    p2 = _norm_coord_pair(_ast_const(call.args[2]), _ast_const(call.args[3]), val)
+                    if p1 is not None:
+                        norm_x, norm_y = p1
+                    if p2 is not None:
+                        norm_end_x, norm_end_y = p2
+                elif "start_x" in kw and "end_x" in kw:
+                    p1 = _norm_coord_pair(kw.get("start_x"), kw.get("start_y"), val)
+                    p2 = _norm_coord_pair(kw.get("end_x"), kw.get("end_y"), val)
+                    if p1 is not None:
+                        norm_x, norm_y = p1
+                    if p2 is not None:
+                        norm_end_x, norm_end_y = p2
                 else:
-                    norm_x, norm_y = _clamp01(nums[0]), _clamp01(nums[1])
+                    end_pt = _extract_call_xy(call, val)
+                    if move_pt is not None and end_pt is not None:
+                        norm_x, norm_y = move_pt
+                        norm_end_x, norm_end_y = end_pt
+                    elif end_pt is not None and norm_x is None:
+                        norm_x, norm_y = end_pt
+            elif mapped in {"click", "double_click", "triple_click", "right_click", "middle_click"}:
+                kw = {k.arg: _ast_const(k.value) for k in call.keywords if k.arg}
+                if mapped == "click":
+                    btn = str(kw.get("button") or "").strip().lower()
+                    n_clicks = kw.get("clicks")
+                    if btn == "right":
+                        mapped = "right_click"
+                    elif btn == "middle":
+                        mapped = "middle_click"
+                    elif n_clicks == 3:
+                        mapped = "triple_click"
+                    elif n_clicks == 2:
+                        mapped = "double_click"
+                action_type = mapped
+                pt = _extract_call_xy(call, val)
+                if pt is not None and norm_x is None:
+                    norm_x, norm_y = pt
+            elif mapped == "type":
+                action_type = "type"
+                kw = {k.arg: _ast_const(k.value) for k in call.keywords if k.arg}
+                txt_val = _ast_const(call.args[0]) if call.args else kw.get("message") or kw.get("text")
+                if isinstance(txt_val, str):
+                    params["text"] = txt_val
+            elif mapped == "key":
+                action_type = "key"
+                key_tokens: list[str] = []
+                for a in call.args:
+                    cv = _ast_const(a)
+                    if isinstance(cv, str):
+                        key_tokens.append(_canon_key_token(cv))
+                    elif isinstance(cv, list):
+                        key_tokens.extend(_canon_key_token(str(x)) for x in cv if x is not None)
+                if key_tokens:
+                    params["key"] = "+".join(key_tokens)
+            elif mapped == "scroll":
+                action_type = "scroll"
+                if call.args:
+                    dv = _ast_const(call.args[0])
+                    if isinstance(dv, (int, float)):
+                        params["delta"] = float(dv)
 
-    if "doubleclick" in low or "double_click" in low:
-        action_type = "double_click"
-    elif "rightclick" in low or "right_click" in low:
-        action_type = "right_click"
-    elif "dragto" in low or "drag_to" in low or "drag(" in low:
-        action_type = "drag"
-    elif "click(" in low:
-        action_type = "click"
-    elif "moveto" in low or "move_to" in low:
-        action_type = "move"
-    elif "write(" in low or "type(" in low or "typewrite" in low:
-        action_type = "type"
-        m_txt = re.search(r"""['"](.+?)['"]""", act_str)
-        if m_txt:
-            params["text"] = m_txt.group(1)
-    elif "hotkey(" in low or "press(" in low:
-        action_type = "key"
-        params["raw"] = act_str
-    elif "scroll(" in low:
-        action_type = "scroll"
-        nums = _COORD_NUM_RE.findall(act_str)
-        if nums:
-            params["delta"] = float(nums[0])
+    # Also support structured dict `key` / `text` / `delta` fallbacks
+    if action_type == "key" and "key" not in params:
+        if isinstance(val.get("key"), str):
+            params["key"] = _canon_key_token(val["key"])
 
     if norm_x is not None and norm_y is not None:
         params["x"] = round(norm_x, 6)
         params["y"] = round(norm_y, 6)
+    if norm_end_x is not None and norm_end_y is not None:
+        params["end_x"] = round(norm_end_x, 6)
+        params["end_y"] = round(norm_end_y, 6)
 
-    return {
+    out: dict[str, Any] = {
         "action_type": action_type,
         "norm_x": round(norm_x, 6) if norm_x is not None else None,
         "norm_y": round(norm_y, 6) if norm_y is not None else None,
         "params": params,
     }
+    if norm_end_x is not None and norm_end_y is not None:
+        out["norm_end_x"] = round(norm_end_x, 6)
+        out["norm_end_y"] = round(norm_end_y, 6)
+    return out
 
 
 def format_tool_call_response(
@@ -259,37 +418,46 @@ def format_tool_call_response(
 ) -> str:
     """Render Coordinate-Agnostic IR as a **non-streaming single-turn tool call**.
 
-    Explicitly forbids streaming tags, timestamps, and retrospective CoT.
+    Explicitly forbids streaming tags, timestamps, raw ``pyautogui.*``, and
+    retrospective CoT.
     """
     atype = str(action_ir.get("action_type", "other"))
     nx = action_ir.get("norm_x")
     ny = action_ir.get("norm_y")
+    ex = action_ir.get("norm_end_x")
+    ey = action_ir.get("norm_end_y")
     params = action_ir.get("params") or {}
 
-    if nx is not None and ny is not None:
+    def _fmt_pt(px: float, py: float) -> tuple[Any, Any]:
         if coord_format == "0-1000":
-            cx: Any = int(round(_clamp01(float(nx)) * 1000.0))
-            cy: Any = int(round(_clamp01(float(ny)) * 1000.0))
-        elif coord_format == "0-999":
-            cx = int(round(_clamp01(float(nx)) * 999.0))
-            cy = int(round(_clamp01(float(ny)) * 999.0))
-        elif coord_format == "pixel":
-            cx = int(round(_clamp01(float(nx)) * width))
-            cy = int(round(_clamp01(float(ny)) * height))
-        elif coord_format == "0-1":
-            cx = round(_clamp01(float(nx)), 4)
-            cy = round(_clamp01(float(ny)), 4)
-        else:
-            raise ValueError(f"Unsupported coord_format: {coord_format!r}")
+            return int(round(_clamp01(px) * 1000.0)), int(round(_clamp01(py) * 1000.0))
+        if coord_format == "0-999":
+            return int(round(_clamp01(px) * 999.0)), int(round(_clamp01(py) * 999.0))
+        if coord_format == "pixel":
+            return int(round(_clamp01(px) * width)), int(round(_clamp01(py) * height))
+        if coord_format == "0-1":
+            return round(_clamp01(px), 4), round(_clamp01(py), 4)
+        raise ValueError(f"Unsupported coord_format: {coord_format!r}")
+
+    if nx is not None and ny is not None:
+        cx, cy = _fmt_pt(float(nx), float(ny))
         payload: dict[str, Any] = {"action": atype, "coordinate": [cx, cy]}
+        if atype == "drag" and ex is not None and ey is not None:
+            ecx, ecy = _fmt_pt(float(ex), float(ey))
+            payload["end_coordinate"] = [ecx, ecy]
     else:
         payload = {"action": atype}
     if "text" in params:
         payload["text"] = params["text"]
     if "delta" in params:
         payload["delta"] = params["delta"]
-    if "raw" in params and atype == "key":
-        payload["key"] = params["raw"]
+    if "key" in params and atype == "key":
+        payload["key"] = params["key"]
+    elif "raw" in params and atype == "key":
+        # Parse legacy raw string on the fly instead of leaking `pyautogui.*`
+        reparsed = _parse_step_action({"code": str(params["raw"])})
+        if reparsed["params"].get("key"):
+            payload["key"] = reparsed["params"]["key"]
     return f"<tool_call>{json.dumps(payload, ensure_ascii=False)}</tool_call>"
 
 

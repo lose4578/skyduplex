@@ -29,7 +29,23 @@ from skydive.cache.schema import (
 from skydive.perception.gate import DualKeyBeliefGate, DualKeyGateConfig
 from skydive.perception.resize import ResizePreset, smart_resize_128x32
 from skydive.perception.vit_wrapper import FrameLike, FrozenStaticPairViT
+from skydive.protocol.effort import (
+    ModelFamily,
+    ReasoningEffort,
+    build_streaming_system_prefix,
+    effort_instruction_text,
+    encode_think_block_with_loss_mask,
+    format_effort_system_header,
+    infer_model_family,
+    normalize_reasoning_effort,
+)
 from skydive.protocol.mrope import compute_sparse_mrope_positions
+from skydive.protocol.rendering import (
+    DEFAULT_GUI_SYSTEM_PROMPT,
+    DEFAULT_PROACTIVE_SYSTEM_PROMPT,
+    render_compaction_prefix_before_visual,
+    render_system_prefix,
+)
 from skydive.protocol.ticks import (
     AckStatus,
     build_ack_tick,
@@ -37,11 +53,17 @@ from skydive.protocol.ticks import (
     build_user_input_tick,
     build_visual_tick,
     build_wait_heartbeat_tick,
+    format_timestamp,
     full_grid_quad_coords,
 )
 from skydive.protocol.tokens import (
+    ACT_START,
+    SAY_END,
+    SAY_START,
+    SLEEP_TOKEN,
     THINK_END_TOKEN,
     THINK_START_TOKEN,
+    WAIT_TOKEN,
     ProtocolTokens,
     bind_protocol_tokens,
 )
@@ -207,8 +229,13 @@ class StreamingEpisodeInput:
     force_keyframe_indices: set[int] = field(default_factory=set)
     mid_think_splice: MidThinkSpliceSpec | None = None
     emit_post_visual_wait_before_sec: float | None = None
+    post_visual_wait_windows: Sequence[tuple[float, float]] | None = None
     proactive_uniform_tick_mode: bool = False
     proactive_uniform_tick_say_text: str | None = None
+    proactive_onset_sec: float | None = None
+    proactive_max_seq_tokens: int | None = None
+    reasoning_effort: ReasoningEffort | None = None
+    model_family: ModelFamily | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -233,6 +260,19 @@ def _encode_text(tokenizer: Any, text: str) -> list[int]:
     if not text:
         return []
     return [int(t) for t in tokenizer.encode(text, add_special_tokens=False)]
+
+
+def _validate_native_effort_for_family(
+    reasoning_effort: ReasoningEffort | None,
+    model_family: ModelFamily,
+) -> None:
+    """Enforce strict native-only rule (#453): reasoning_effort is ONLY valid on Qwen4."""
+    if reasoning_effort is not None and model_family != "qwen4":
+        raise ValueError(
+            f"Non-native reasoning_effort={reasoning_effort!r} is strictly forbidden for "
+            f"model_family={model_family!r}; only model_family='qwen4' natively supports "
+            f"reasoning_effort (pass reasoning_effort=None for native Qwen3.5 format)."
+        )
 
 
 class OfflineViTExtractor:
@@ -296,17 +336,17 @@ class OfflineViTExtractor:
         _, h_merged, w_merged, d_llm = frame_grid_embeds.shape
         grid_hw = (int(h_merged), int(w_merged))
 
-        # 2. Merge frames and events chronologically:
-        #    At equal timestamp (e.g. t=0.0): system_prefix -> user_input -> frame -> action_ack -> ...
-        #    matching StatefulSessionRunner.start_session() 100% deterministically.
+        # 2. Merge frames and events chronologically (`P0-3` causal invariant):
+        #    At equal timestamp: system_prefix -> user_input -> frame -> wait_heartbeat -> model_think -> model_output -> action_ack
+        #    Guarantees action_ack NEVER sorts before its own model_output!
         kind_order = {
             "system_prefix": 0,
             "user_input": 1,
             "frame": 2,
-            "action_ack": 3,
-            "wait_heartbeat": 4,
-            "model_think": 5,
-            "model_output": 6,
+            "wait_heartbeat": 3,
+            "model_think": 4,
+            "model_output": 5,
+            "action_ack": 6,
         }
         timeline: list[tuple[float, int, int, str, Any]] = []
         for f_idx, ts in enumerate(episode.frame_timestamps_sec):
@@ -332,67 +372,209 @@ class OfflineViTExtractor:
         splice = episode.mid_think_splice
         splice_done = False
 
+        ep_effort: ReasoningEffort | None = (
+            normalize_reasoning_effort(episode.reasoning_effort)
+            if episode.reasoning_effort is not None
+            else None
+        )
+        ep_family: ModelFamily = (
+            episode.model_family
+            if episode.model_family is not None
+            else infer_model_family(self.vit.model_id)
+        )
+        _validate_native_effort_for_family(ep_effort, ep_family)
+        if ep_family == "qwen4" and ep_effort == "off":
+            if episode.mid_think_splice is not None:
+                raise ValueError("Qwen4 effort='off' episode cannot have mid_think_splice CoT!")
+            for _ev_chk in episode.events:
+                if _ev_chk.kind == "model_think" and _ev_chk.text.strip():
+                    raise ValueError(
+                        f"Qwen4 effort='off' episode cannot emit non-empty <think>: {_ev_chk.text[:60]!r}"
+                    )
+
+        head_trimmed_frames = 0
+        head_trim_shift_sec = 0.0
         if episode.proactive_uniform_tick_mode:
             # Exact 1:1 match to live StatefulSessionRunner / batch0_eval.py proactive loop (#372/#373):
             #   system_prefix -> <0.0s>user_input -> for every uniform frame f_idx:
             #     (visual_tick if gate fired else wait_heartbeat) ->
-            #     ({SUP:1.0: say_text} ONLY on final onset frame of positive, else {SUP:1.0: <|wait|>}).
-            # Mathematically guarantees ZERO consecutive visual ticks without <|wait|> in between!
+            #     ({SUP:1.0: say_text} ONLY on first frame >= onset, else {SUP:1.0: <|wait|>}).
+            # N2 fix: if proactive_max_seq_tokens is set (e.g. 15_800 < 16_384) and the full clip
+            # exceeds budget, deterministically head-trim excess pre-roll frames (binary search on
+            # already-encoded GPU ViT embeddings -> <2ms CPU!) so BOTH positives & negatives fit
+            # strictly <= budget and 100% of positive <|say|> + post-onset waits survive 16K packing!
             wait_ids = _encode_text(self.tokenizer, "<|wait|>")
+            prefix_ids_base: list[int] = []
             for ev in episode.events:
                 if ev.kind == "system_prefix":
-                    ids = list(ev.token_ids) if ev.token_ids is not None else _encode_text(self.tokenizer, ev.text)
-                    token_ids.extend(ids)
-                    loss_weights.extend([0.0] * len(ids))
+                    if ev.token_ids is not None:
+                        ids = list(ev.token_ids)
+                    else:
+                        sys_txt = render_system_prefix(
+                            ev.text, reasoning_effort=ep_effort, model_family=ep_family
+                        )
+                        ids = _encode_text(self.tokenizer, sys_txt)
+                    prefix_ids_base.extend(ids)
             for ev in episode.events:
                 if ev.kind == "user_input":
                     seg = build_user_input_tick(float(ev.timestamp_sec), ev.text, self.tokenizer)
-                    token_ids.extend(seg.token_ids)
-                    loss_weights.extend([0.0] * len(seg.token_ids))
-            for f_idx, ts_raw in enumerate(episode.frame_timestamps_sec):
-                ts = float(ts_raw)
-                is_gop = bool(gop_flags[f_idx]) if gop_flags is not None else False
-                force_kf = (f_idx == 0) or (f_idx in episode.force_keyframe_indices)
-                decision = gate.step(
-                    frame_grid_embeds[f_idx],
-                    timestamp_sec=ts,
-                    is_gop_keyframe=is_gop,
-                    force_keyframe=force_kf,
-                )
-                if decision.has_visual_update:
-                    assert decision.visual_embeds is not None
-                    seg = build_visual_tick(
-                        l_before=len(token_ids),
-                        timestamp_sec=ts,
-                        quad_coords=decision.quad_coords,
-                        tokenizer=self.tokenizer,
-                        protocol_tokens=self.protocol_tokens,
-                        is_keyframe=decision.is_keyframe,
-                    )
-                    token_ids.extend(seg.token_ids)
-                    loss_weights.extend([0.0] * len(seg.token_ids))
-                    expanded_vis_coords.extend(seg.visual_coords)
-                    quad_coords_list.extend(decision.quad_coords)
-                    vis_embed_chunks.append(decision.visual_embeds.to(dtype=torch.bfloat16))
-                else:
-                    seg = build_wait_heartbeat_tick(ts, self.tokenizer)
-                    token_ids.extend(seg.token_ids)
-                    loss_weights.extend([0.0] * len(seg.token_ids))
+                    prefix_ids_base.extend(seg.token_ids)
 
-                is_final_onset = (
-                    episode.proactive_uniform_tick_say_text is not None
-                    and f_idx == n_frames - 1
-                )
-                if is_final_onset:
-                    say_ids = _encode_text(self.tokenizer, episode.proactive_uniform_tick_say_text)
-                    token_ids.extend(say_ids)
-                    loss_weights.extend([1.0] * len(say_ids))
+            # P0-7: strictly place <|say|> on the FIRST frame whose ts >= proactive_onset_sec
+            orig_onset_idx: int | None = None
+            if episode.proactive_uniform_tick_say_text is not None:
+                if episode.proactive_onset_sec is not None:
+                    onset_target = float(episode.proactive_onset_sec) - 1e-6
+                    for cand_i, cand_ts in enumerate(episode.frame_timestamps_sec):
+                        if float(cand_ts) >= onset_target:
+                            orig_onset_idx = cand_i
+                            break
                 else:
-                    token_ids.extend(wait_ids)
-                    loss_weights.extend([1.0] * len(wait_ids))
+                    orig_onset_idx = n_frames - 1
+
+            def _assemble_proactive_window(
+                start_f: int,
+                end_f: int,
+            ) -> tuple[
+                list[int],
+                list[float],
+                list[tuple[int, int]],
+                list[tuple[int, int]],
+                list[torch.Tensor],
+            ]:
+                loc_gate = DualKeyBeliefGate(self.gate_config)
+                loc_ids = list(prefix_ids_base)
+                loc_lw = [0.0] * len(loc_ids)
+                loc_exp_coords: list[tuple[int, int]] = []
+                loc_quads: list[tuple[int, int]] = []
+                loc_vis: list[torch.Tensor] = []
+                t0_shift = float(episode.frame_timestamps_sec[start_f]) if start_f > 0 else 0.0
+                for f_idx in range(start_f, end_f):
+                    ts = max(0.0, float(episode.frame_timestamps_sec[f_idx]) - t0_shift)
+                    is_gop = bool(gop_flags[f_idx]) if gop_flags is not None else False
+                    force_kf = (f_idx == start_f) or (f_idx in episode.force_keyframe_indices)
+                    decision = loc_gate.step(
+                        frame_grid_embeds[f_idx],
+                        timestamp_sec=ts,
+                        is_gop_keyframe=is_gop,
+                        force_keyframe=force_kf,
+                    )
+                    if decision.has_visual_update:
+                        assert decision.visual_embeds is not None
+                        seg = build_visual_tick(
+                            l_before=len(loc_ids),
+                            timestamp_sec=ts,
+                            quad_coords=decision.quad_coords,
+                            tokenizer=self.tokenizer,
+                            protocol_tokens=self.protocol_tokens,
+                            is_keyframe=decision.is_keyframe,
+                        )
+                        loc_ids.extend(seg.token_ids)
+                        loc_lw.extend([0.0] * len(seg.token_ids))
+                        loc_exp_coords.extend(seg.visual_coords)
+                        loc_quads.extend(decision.quad_coords)
+                        loc_vis.append(decision.visual_embeds.to(dtype=torch.bfloat16))
+                    else:
+                        seg = build_wait_heartbeat_tick(ts, self.tokenizer)
+                        loc_ids.extend(seg.token_ids)
+                        loc_lw.extend([0.0] * len(seg.token_ids))
+
+                    is_onset_frame = (
+                        orig_onset_idx is not None
+                        and f_idx == orig_onset_idx
+                        and episode.proactive_uniform_tick_say_text is not None
+                    )
+                    if is_onset_frame:
+                        say_ids = _encode_text(self.tokenizer, episode.proactive_uniform_tick_say_text)
+                        loc_ids.extend(say_ids)
+                        loc_lw.extend([1.0] * len(say_ids))
+                    else:
+                        loc_ids.extend(wait_ids)
+                        loc_lw.extend([1.0] * len(wait_ids))
+                return loc_ids, loc_lw, loc_exp_coords, loc_quads, loc_vis
+
+            start_f_chosen = 0
+            end_f_chosen = n_frames
+            token_ids, loss_weights, expanded_vis_coords, quad_coords_list, vis_embed_chunks = (
+                _assemble_proactive_window(0, n_frames)
+            )
+            max_toks = episode.proactive_max_seq_tokens
+            if max_toks is not None and len(token_ids) > max_toks:
+                # Head-trim pre-roll frames first (keeping at least 1 pre-onset frame + onset + post-onset tail)
+                max_start = (
+                    max(0, orig_onset_idx - 1)
+                    if orig_onset_idx is not None
+                    else max(0, n_frames - 2)
+                )
+                if max_start > 0:
+                    lo, hi = 1, max_start
+                    best_start = max_start
+                    best_pack = None
+                    while lo <= hi:
+                        mid = (lo + hi) // 2
+                        cand = _assemble_proactive_window(mid, end_f_chosen)
+                        if len(cand[0]) <= max_toks:
+                            best_start = mid
+                            best_pack = cand
+                            hi = mid - 1
+                        else:
+                            lo = mid + 1
+                    # #539/#597: randomize head-trim offset deterministically per sample_id across
+                    # [best_start, max_jitter_start] (keeping >=3 pre-onset frames ~1.5s on positives)
+                    # to eliminate any deterministic 7.5-8.0s post-trim onset-time prior spike!
+                    jitter_hi = (
+                        max(best_start, orig_onset_idx - 3)
+                        if orig_onset_idx is not None
+                        else max(best_start, n_frames - 6)
+                    )
+                    jitter_hi = min(jitter_hi, max_start)
+                    if jitter_hi > best_start:
+                        import hashlib as _hl
+
+                        h_seed = int(
+                            _hl.sha256(f"{episode.sample_id}:b2r_trim".encode("utf-8")).hexdigest()[:8],
+                            16,
+                        )
+                        start_f_chosen = best_start + (h_seed % (jitter_hi - best_start + 1))
+                        token_ids, loss_weights, expanded_vis_coords, quad_coords_list, vis_embed_chunks = (
+                            _assemble_proactive_window(start_f_chosen, end_f_chosen)
+                        )
+                    else:
+                        start_f_chosen = best_start
+                        if best_pack is not None:
+                            token_ids, loss_weights, expanded_vis_coords, quad_coords_list, vis_embed_chunks = best_pack
+                        else:
+                            token_ids, loss_weights, expanded_vis_coords, quad_coords_list, vis_embed_chunks = (
+                                _assemble_proactive_window(start_f_chosen, end_f_chosen)
+                            )
+                # Edge case: if post-onset tail itself exceeds max_toks, trim trailing post-onset wait frames
+                # (NEVER dropping orig_onset_idx!)
+                min_end = (orig_onset_idx + 1) if orig_onset_idx is not None else (start_f_chosen + 1)
+                while len(token_ids) > max_toks and end_f_chosen > min_end:
+                    end_f_chosen -= 1
+                    token_ids, loss_weights, expanded_vis_coords, quad_coords_list, vis_embed_chunks = (
+                        _assemble_proactive_window(start_f_chosen, end_f_chosen)
+                    )
+                head_trimmed_frames = start_f_chosen
+                head_trim_shift_sec = (
+                    float(episode.frame_timestamps_sec[start_f_chosen]) if start_f_chosen > 0 else 0.0
+                )
             timeline = []
 
-        for ts, _, _, item_kind, payload in timeline:
+        wait_tok_id = self.protocol_tokens.token_to_id["<|wait|>"]
+        sleep_tok_id = self.protocol_tokens.token_to_id["<|sleep|>"]
+        wait_ids_single = _encode_text(self.tokenizer, "<|wait|>")
+
+        def _pop_dangling_trailing_wait() -> None:
+            """N1 structural guard: if the previous tick emitted a supervised <|wait|> and NO new
+            environment tick (visual/heartbeat/user/ack) appeared before this decision, pop the
+            dangling <|wait|> so a tick NEVER has both <|wait|> and <think>/<|act|>/<|say|>!"""
+            if token_ids and token_ids[-1] == wait_tok_id and loss_weights[-1] > 0.0:
+                token_ids.pop()
+                loss_weights.pop()
+
+        for tl_idx, (ts, _, _, item_kind, payload) in enumerate(timeline):
+            next_kind = timeline[tl_idx + 1][3] if (tl_idx + 1 < len(timeline)) else None
             if item_kind == "frame":
                 f_idx = int(payload)
                 is_gop = bool(gop_flags[f_idx]) if gop_flags is not None else False
@@ -456,6 +638,9 @@ class OfflineViTExtractor:
                         )
                         s_is_kf = False
 
+                    # N1 / Blocker-B guard (#539): never leave a supervised <|wait|> immediately
+                    # before an S3 mid-think splice <think> (248068)!
+                    _pop_dangling_trailing_wait()
                     think_start_pos = len(token_ids)
                     t_open = _encode_text(self.tokenizer, THINK_START_TOKEN)
                     pre_ids = _encode_text(self.tokenizer, splice.pre_clause)
@@ -514,19 +699,31 @@ class OfflineViTExtractor:
                     expanded_vis_coords.extend(seg.visual_coords)
                     quad_coords_list.extend(decision.quad_coords)
                     vis_embed_chunks.append(decision.visual_embeds.to(dtype=torch.bfloat16))
-                    # Supervise 1-token <|wait|> immediately after non-onset <|vision_end|> ticks
-                    # (prevents Bucket 2R P(<|say|> | prev == <|vision_end|>) = 1.0 shortcut, #339).
-                    if (
+                    # Supervise 1-token <|wait|> immediately after non-onset / non-feasible <|vision_end|> ticks
+                    # (P0-5b + N1 fix: NEVER emit <|wait|> if the immediately following timeline event is a
+                    # model_think/model_output decision on this same visual tick, nor within 40ms of w_hi!).
+                    in_post_vis_wait = (
                         episode.emit_post_visual_wait_before_sec is not None
-                        and ts < episode.emit_post_visual_wait_before_sec
-                    ):
-                        wait_ids = _encode_text(self.tokenizer, "<|wait|>")
-                        token_ids.extend(wait_ids)
-                        loss_weights.extend([1.0] * len(wait_ids))
+                        and ts < episode.emit_post_visual_wait_before_sec - 1e-6
+                    )
+                    if not in_post_vis_wait and episode.post_visual_wait_windows:
+                        for w_lo, w_hi in episode.post_visual_wait_windows:
+                            if (float(w_lo) - 1e-6) <= ts < (float(w_hi) - 0.04):
+                                in_post_vis_wait = True
+                                break
+                    if in_post_vis_wait and next_kind in ("frame", "wait_heartbeat", "user_input", "action_ack"):
+                        token_ids.extend(wait_ids_single)
+                        loss_weights.extend([1.0] * len(wait_ids_single))
 
             elif item_kind == "system_prefix":
                 ev: StreamingEvent = payload
-                ids = list(ev.token_ids) if ev.token_ids is not None else _encode_text(self.tokenizer, ev.text)
+                if ev.token_ids is not None:
+                    ids = list(ev.token_ids)
+                else:
+                    sys_txt = render_system_prefix(
+                        ev.text, reasoning_effort=ep_effort, model_family=ep_family
+                    )
+                    ids = _encode_text(self.tokenizer, sys_txt)
                 token_ids.extend(ids)
                 loss_weights.extend([0.0] * len(ids))
 
@@ -561,37 +758,66 @@ class OfflineViTExtractor:
 
             elif item_kind == "model_think":
                 ev = payload
+                _pop_dangling_trailing_wait()
                 start_pos = len(token_ids)
                 if ev.decision_target is not None:
                     dt = dict(ev.decision_target)
                     dt["prefix_end_idx"] = start_pos
                     decision_targets.append(dt)
-                t_start = _encode_text(self.tokenizer, THINK_START_TOKEN)
-                t_inner = (
-                    list(ev.token_ids)
-                    if ev.token_ids is not None
-                    else _encode_text(self.tokenizer, ev.text)
-                )
-                t_end = _encode_text(self.tokenizer, THINK_END_TOKEN)
-                seg_ids = t_start + t_inner + t_end
-                c_start = start_pos + len(t_start)
-                c_end = c_start + len(t_inner)
-                end_pos = start_pos + len(seg_ids)
-
-                token_ids.extend(seg_ids)
-                if ev.supervised:
-                    w = [1.0] * len(seg_ids)
-                    if ev.is_s3_fork_start and len(t_inner) > 0:
-                        # 0.20 ONLY on the first fork token inside the think response
-                        fork_local = len(t_start)
-                        w[fork_local] = S3_FORK_LOSS_WEIGHT
-                        s3_fork_indices.append(start_pos + fork_local)
-                    elif ev.is_s3_fork_start and len(seg_ids) > 0:
-                        w[0] = S3_FORK_LOSS_WEIGHT
-                        s3_fork_indices.append(start_pos)
-                    loss_weights.extend(w)
+                if ep_effort is not None and ev.token_ids is None:
+                    # P0-11: streaming runner does NOT prefill <think>, so pass streaming_decision=True
+                    # to guarantee <think> open token carries trainable loss > 0 at every decision tick!
+                    seg_ids, eff_w = encode_think_block_with_loss_mask(
+                        self.tokenizer,
+                        ev.text,
+                        reasoning_effort=ep_effort,
+                        model_family=ep_family,
+                        compact_streaming=True,
+                        streaming_decision=True,
+                    )
+                    t_open_len = len(_encode_text(self.tokenizer, THINK_START_TOKEN))
+                    t_close_len = len(_encode_text(self.tokenizer, THINK_END_TOKEN))
+                    c_start = min(start_pos + t_open_len, start_pos + len(seg_ids))
+                    c_end = max(c_start, start_pos + len(seg_ids) - t_close_len)
+                    end_pos = start_pos + len(seg_ids)
+                    token_ids.extend(seg_ids)
+                    if ev.supervised:
+                        w = list(eff_w)
+                        if ev.is_s3_fork_start and len(w) > 0:
+                            # 0.20 strictly on 1st inner fork token (when present), else index 0
+                            fork_local = t_open_len if (c_end > c_start and t_open_len < len(w)) else 0
+                            w[fork_local] = S3_FORK_LOSS_WEIGHT
+                            s3_fork_indices.append(start_pos + fork_local)
+                        loss_weights.extend(w)
+                    else:
+                        loss_weights.extend([0.0] * len(seg_ids))
                 else:
-                    loss_weights.extend([0.0] * len(seg_ids))
+                    t_start = _encode_text(self.tokenizer, THINK_START_TOKEN)
+                    t_inner = (
+                        list(ev.token_ids)
+                        if ev.token_ids is not None
+                        else _encode_text(self.tokenizer, ev.text)
+                    )
+                    t_end = _encode_text(self.tokenizer, THINK_END_TOKEN)
+                    seg_ids = t_start + t_inner + t_end
+                    c_start = start_pos + len(t_start)
+                    c_end = c_start + len(t_inner)
+                    end_pos = start_pos + len(seg_ids)
+
+                    token_ids.extend(seg_ids)
+                    if ev.supervised:
+                        w = [1.0] * len(seg_ids)
+                        if ev.is_s3_fork_start and len(t_inner) > 0:
+                            # 0.20 ONLY on the first fork token inside the think response
+                            fork_local = len(t_start)
+                            w[fork_local] = S3_FORK_LOSS_WEIGHT
+                            s3_fork_indices.append(start_pos + fork_local)
+                        elif ev.is_s3_fork_start and len(seg_ids) > 0:
+                            w[0] = S3_FORK_LOSS_WEIGHT
+                            s3_fork_indices.append(start_pos)
+                        loss_weights.extend(w)
+                    else:
+                        loss_weights.extend([0.0] * len(seg_ids))
 
                 think_spans.append(
                     ThinkSpan(
@@ -606,12 +832,24 @@ class OfflineViTExtractor:
 
             elif item_kind == "model_output":
                 ev = payload
+                ids = list(ev.token_ids) if ev.token_ids is not None else _encode_text(self.tokenizer, ev.text)
+                is_wait_only = len(ids) == 1 and ids[0] == wait_tok_id
+                if is_wait_only:
+                    # N1 guard: never emit duplicate consecutive <|wait|>, and never emit <|wait|>
+                    # immediately before a same-tick model_think / model_output decision!
+                    if token_ids and token_ids[-1] in (wait_tok_id, sleep_tok_id) and loss_weights[-1] > 0.0:
+                        continue
+                    if next_kind in ("model_think", "model_output"):
+                        continue
+                else:
+                    # N1 guard: if a previous frame/heartbeat left a dangling trailing <|wait|>
+                    # (e.g., intervening frames were gated out), pop it so this tick acts cleanly!
+                    _pop_dangling_trailing_wait()
                 start_pos = len(token_ids)
                 if ev.decision_target is not None:
                     dt = dict(ev.decision_target)
                     dt["prefix_end_idx"] = start_pos
                     decision_targets.append(dt)
-                ids = list(ev.token_ids) if ev.token_ids is not None else _encode_text(self.tokenizer, ev.text)
                 token_ids.extend(ids)
                 if ev.supervised and ids:
                     w = [1.0] * len(ids)
@@ -646,6 +884,15 @@ class OfflineViTExtractor:
 
         has_s3_fork = len(s3_fork_indices) > 0
         extra_meta = dict(episode.extra)
+        if head_trimmed_frames > 0:
+            extra_meta["head_trimmed_frames"] = head_trimmed_frames
+            extra_meta["head_trim_shift_sec"] = round(head_trim_shift_sec, 4)
+            if extra_meta.get("t_vis_ms") is not None:
+                extra_meta["orig_t_vis_ms"] = extra_meta["t_vis_ms"]
+                extra_meta["t_vis_ms"] = max(0.0, float(extra_meta["t_vis_ms"]) - head_trim_shift_sec * 1000.0)
+        if ep_effort is not None:
+            extra_meta["reasoning_effort"] = ep_effort
+            extra_meta["model_family"] = ep_family
         if decision_targets:
             extra_meta["decision_targets"] = decision_targets
         meta = CacheSampleMeta(
@@ -944,6 +1191,9 @@ def extract_showui_jsonl_to_cache(
                 fps = float(row.get("fps", 10.0)) or 10.0
                 timestamps = [i / fps for i in range(len(frames))]
 
+                showui_fam: ModelFamily = infer_model_family(extractor.vit.model_id)
+                showui_eff: ReasoningEffort | None = "off" if showui_fam == "qwen4" else None
+
                 events: list[StreamingEvent] = [
                     StreamingEvent(kind="system_prefix", timestamp_sec=0.0, text=system_prompt)
                 ]
@@ -960,8 +1210,13 @@ def extract_showui_jsonl_to_cache(
                             StreamingEvent(kind="model_output", timestamp_sec=t_sec, text="<|wait|>")
                         )
                     elif kind == "action":
+                        act_str = str(ev.get("text", ""))
+                        if showui_fam == "qwen4" and not act_str.lstrip().startswith("<think>"):
+                            events.append(
+                                StreamingEvent(kind="model_think", timestamp_sec=t_sec, text="")
+                            )
                         events.append(
-                            StreamingEvent(kind="model_output", timestamp_sec=t_sec, text=str(ev.get("text", "")))
+                            StreamingEvent(kind="model_output", timestamp_sec=t_sec, text=act_str)
                         )
 
                 ep_input = StreamingEpisodeInput(
@@ -975,6 +1230,8 @@ def extract_showui_jsonl_to_cache(
                     variant_id=str(row.get("domain", "v0")),
                     is_s3_fork=False,
                     bitrate_tier=bitrate_tier,
+                    reasoning_effort=showui_eff,
+                    model_family=showui_fam,
                     extra={"domain": row.get("domain", ""), "shard_name": shard_name},
                 )
                 sample, grid_hw = extractor.extract_streaming_episode(ep_input)
@@ -1193,6 +1450,8 @@ def extract_static_jsonl_to_cache(
     batch_size: int = 32,
     max_shard_bytes: int = 512 * 1024 * 1024,
     skip_jsonl: str | Path | None = None,
+    default_reasoning_effort: ReasoningEffort | None = None,
+    model_family: ModelFamily | None = None,
 ) -> tuple[CacheShardManifest, Path]:
     """Convert Bucket 3 (AgentNet) or Bucket 5 (pixmo-docs) JSONL into an offline BF16 ViT cache.
 
@@ -1238,9 +1497,24 @@ def extract_static_jsonl_to_cache(
     if not rows:
         raise ValueError(f"Rank {shard_rank}/{shard_world_size} received zero samples")
 
-    # Group by (resized_width, resized_height) for efficient fixed-grid ViT batching
+    # Partition rows into:
+    #   1. Single-image rows -> grouped by (rw, rh) for fast fixed-grid batched GPU ViT encoding
+    #   2. Multi-image (e.g. Option A zoom Turn-0 full + Turn-1 crop) or text-only (Pack D) rows
     by_size: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    special_rows: list[dict[str, Any]] = []
     for r in rows:
+        imgs_list = r.get("images")
+        has_img_flag = r.get("has_image", True)
+        is_multi_img = isinstance(imgs_list, list) and len(imgs_list) >= 2
+        is_text_only = (has_img_flag is False) or (
+            not r.get("image_path") and not (isinstance(imgs_list, list) and len(imgs_list) >= 1)
+        )
+        if is_multi_img or is_text_only:
+            special_rows.append(r)
+            continue
+        if not r.get("image_path") and isinstance(imgs_list, list) and len(imgs_list) == 1:
+            r = dict(r)
+            r["image_path"] = imgs_list[0]
         rw = int(r.get("resized_width", 0))
         rh = int(r.get("resized_height", 0))
         if rw <= 0 or rh <= 0:
@@ -1335,16 +1609,73 @@ def extract_static_jsonl_to_cache(
                     )
                     out_dir = resolve_bucket_cache_dir(cache_root, bucket, cache_key.cache_key_hash())
 
+                def _split_assistant_think(m_dict: dict[str, Any]) -> tuple[str, str]:
+                    raw_c = str(m_dict.get("content") or "")
+                    if m_dict.get("reasoning_content") is not None or m_dict.get("reasoning") is not None:
+                        r_txt = str(
+                            m_dict.get("reasoning_content")
+                            if m_dict.get("reasoning_content") is not None
+                            else (m_dict.get("reasoning") or "")
+                        )
+                        return r_txt.strip(), raw_c.strip()
+                    stripped = raw_c.lstrip()
+                    if stripped.startswith(THINK_START_TOKEN) and THINK_END_TOKEN in stripped:
+                        after_open = stripped[len(THINK_START_TOKEN) :]
+                        r_part, rest = after_open.split(THINK_END_TOKEN, 1)
+                        return r_part.strip(), rest.strip()
+                    return "", raw_c.strip()
+
                 for local_i, r in enumerate(valid_rows):
-                    msgs = r.get("messages", [])
+                    msgs = list(r.get("messages") or [])
+                    if not msgs and r.get("turns"):
+                        for turn in r["turns"]:
+                            if isinstance(turn, dict):
+                                if turn.get("user") is not None:
+                                    msgs.append({"role": "user", "content": str(turn["user"])})
+                                if turn.get("assistant") is not None:
+                                    msgs.append({"role": "assistant", "content": str(turn["assistant"])})
+
+                    raw_eff = r.get("reasoning_effort") or default_reasoning_effort
+                    row_effort: ReasoningEffort | None = (
+                        normalize_reasoning_effort(str(raw_eff)) if raw_eff is not None else None
+                    )
+                    row_family: ModelFamily = (
+                        model_family
+                        if model_family is not None
+                        else infer_model_family(extractor.vit.model_id)
+                    )
+                    _validate_native_effort_for_family(row_effort, row_family)
+
                     token_ids: list[int] = []
                     loss_weights: list[float] = []
+                    sample_think_spans: list[ThinkSpan] = []
                     inserted_vision = False
+                    num_assistant_turns = 0
+
+                    if row_effort is not None:
+                        expected_eff_txt = effort_instruction_text(row_effort)
+                        already_prefixed = bool(
+                            msgs
+                            and str(msgs[0].get("role", "")).lower() == "system"
+                            and str(msgs[0].get("content", "")).strip() == expected_eff_txt
+                        )
+                        if not already_prefixed:
+                            eff_hdr_ids = _encode_text(
+                                extractor.tokenizer, format_effort_system_header(row_effort)
+                            )
+                            token_ids.extend(eff_hdr_ids)
+                            loss_weights.extend([0.0] * len(eff_hdr_ids))
 
                     for m in msgs:
-                        role = str(m.get("role", "user"))
+                        role = str(m.get("role", "user")).lower()
                         content = str(m.get("content", ""))
-                        if role == "user":
+                        if role in ("system", "developer"):
+                            sys_ids = _encode_text(
+                                extractor.tokenizer, f"<|im_start|>system\n{content}<|im_end|>\n"
+                            )
+                            token_ids.extend(sys_ids)
+                            loss_weights.extend([0.0] * len(sys_ids))
+                        elif role == "user":
                             hdr = _encode_text(extractor.tokenizer, "<|im_start|>user\n")
                             token_ids.extend(hdr)
                             loss_weights.extend([0.0] * len(hdr))
@@ -1354,7 +1685,7 @@ def extract_static_jsonl_to_cache(
                                 inserted_vision = True
                                 body_txt = "\n" + _strip_vision_placeholder(content)
                             else:
-                                body_txt = content
+                                body_txt = _strip_vision_placeholder(content)
                             body_ids = _encode_text(extractor.tokenizer, body_txt + "<|im_end|>\n")
                             token_ids.extend(body_ids)
                             loss_weights.extend([0.0] * len(body_ids))
@@ -1362,9 +1693,50 @@ def extract_static_jsonl_to_cache(
                             hdr = _encode_text(extractor.tokenizer, "<|im_start|>assistant\n")
                             token_ids.extend(hdr)
                             loss_weights.extend([0.0] * len(hdr))
-                            ans_ids = _encode_text(extractor.tokenizer, content + "<|im_end|>\n")
-                            token_ids.extend(ans_ids)
-                            loss_weights.extend([1.0] * len(ans_ids))
+                            if row_effort is not None:
+                                r_txt, body_txt = _split_assistant_think(m)
+                                t_start_pos = len(token_ids)
+                                t_ids, t_w = encode_think_block_with_loss_mask(
+                                    extractor.tokenizer,
+                                    r_txt,
+                                    reasoning_effort=row_effort,
+                                    model_family=row_family,
+                                )
+                                token_ids.extend(t_ids)
+                                loss_weights.extend(t_w)
+                                t_open_len = len(_encode_text(extractor.tokenizer, THINK_START_TOKEN))
+                                t_close_len = len(_encode_text(extractor.tokenizer, THINK_END_TOKEN))
+                                sample_think_spans.append(
+                                    ThinkSpan(
+                                        start=t_start_pos,
+                                        end=len(token_ids),
+                                        step_idx=num_assistant_turns,
+                                        is_s3_exempt=False,
+                                        content_start=min(t_start_pos + t_open_len, len(token_ids)),
+                                        content_end=max(
+                                            min(t_start_pos + t_open_len, len(token_ids)),
+                                            len(token_ids) - t_close_len,
+                                        ),
+                                    )
+                                )
+                                if body_txt:
+                                    b_ids = _encode_text(extractor.tokenizer, body_txt)
+                                    token_ids.extend(b_ids)
+                                    loss_weights.extend([1.0] * len(b_ids))
+                                im_end_ids = _encode_text(extractor.tokenizer, "<|im_end|>")
+                                token_ids.extend(im_end_ids)
+                                loss_weights.extend([1.0] * len(im_end_ids))
+                                nl_ids = _encode_text(extractor.tokenizer, "\n")
+                                token_ids.extend(nl_ids)
+                                loss_weights.extend([0.0] * len(nl_ids))
+                            else:
+                                ans_ids = _encode_text(extractor.tokenizer, content + "<|im_end|>")
+                                token_ids.extend(ans_ids)
+                                loss_weights.extend([1.0] * len(ans_ids))
+                                nl_ids = _encode_text(extractor.tokenizer, "\n")
+                                token_ids.extend(nl_ids)
+                                loss_weights.extend([0.0] * len(nl_ids))
+                            num_assistant_turns += 1
 
                     if not inserted_vision or not any(w > 0.0 for w in loss_weights):
                         continue
@@ -1378,23 +1750,33 @@ def extract_static_jsonl_to_cache(
                         image_token_id=IMAGE_TOKEN_ID,
                     )
                     flat_vis = batch_embeds[local_i].reshape(h_m * w_m, d_llm).contiguous()
+                    extra_dict: dict[str, Any] = {
+                        "grid_hw": [h_m, w_m],
+                        "category": r.get("category", ""),
+                        "source": r.get("source", ""),
+                        "num_turns": num_assistant_turns,
+                    }
+                    if row_effort is not None:
+                        extra_dict["reasoning_effort"] = row_effort
+                        extra_dict["model_family"] = row_family
                     meta = CacheSampleMeta(
                         sample_id=str(r.get("id", f"{bucket}_{local_i}")),
                         bucket=bucket,
-                        scenario_type=(
-                            "static_agentnet" if bucket == "bucket3_agentnet" else "replay_vqa"
+                        scenario_type=str(
+                            r.get("scenario_type")
+                            or (
+                                f"static_{bucket}"
+                                if bucket.startswith("tier_b_")
+                                else ("static_agentnet" if bucket == "bucket3_agentnet" else "replay_vqa")
+                            )
                         ),
                         is_s3_fork=False,
-                        think_spans=[],
+                        think_spans=sample_think_spans,
                         script_id=str(r.get("id", "")),
                         variant_id=str(r.get("category", "v0")),
                         visual_token_id=IMAGE_TOKEN_ID,
                         s3_fork_token_indices=[],
-                        extra={
-                            "grid_hw": [h_m, w_m],
-                            "category": r.get("category", ""),
-                            "source": r.get("source", ""),
-                        },
+                        extra=extra_dict,
                     )
                     sample = CachedSample(
                         visual_embeds=flat_vis,
@@ -1407,6 +1789,266 @@ def extract_static_jsonl_to_cache(
                     )
                     sample.validate(strict_s3_weights=True)
                     writer.add(sample)
+
+        # Process multi-image (e.g. Option A zoom_foveation_pack_v1 Turn 0 full + Turn 1 crop)
+        # and text-only multi-turn (e.g. full_duplex_chat_pack_v1 Pack D) rows cleanly!
+        if special_rows:
+            _ph_tag = "<|vision_start|><|image_pad|><|vision_end|>"
+            d_llm_cached: int | None = writer._d_llm if writer is not None else None
+
+            def _split_assistant_think_sp(m_dict: dict[str, Any]) -> tuple[str, str]:
+                raw_c = str(m_dict.get("content") or "")
+                if m_dict.get("reasoning_content") is not None or m_dict.get("reasoning") is not None:
+                    r_txt = str(
+                        m_dict.get("reasoning_content")
+                        if m_dict.get("reasoning_content") is not None
+                        else (m_dict.get("reasoning") or "")
+                    )
+                    return r_txt.strip(), raw_c.strip()
+                stripped = raw_c.lstrip()
+                if stripped.startswith(THINK_START_TOKEN) and THINK_END_TOKEN in stripped:
+                    after_open = stripped[len(THINK_START_TOKEN) :]
+                    r_part, rest = after_open.split(THINK_END_TOKEN, 1)
+                    return r_part.strip(), rest.strip()
+                return "", raw_c.strip()
+
+            for sp_i, r in enumerate(special_rows):
+                msgs = list(r.get("messages") or [])
+                if not msgs and r.get("turns"):
+                    for turn in r["turns"]:
+                        if isinstance(turn, dict):
+                            if turn.get("user") is not None:
+                                msgs.append({"role": "user", "content": str(turn["user"])})
+                            if turn.get("assistant") is not None:
+                                msgs.append({"role": "assistant", "content": str(turn["assistant"])})
+                if not msgs:
+                    continue
+
+                raw_imgs = r.get("images") if isinstance(r.get("images"), list) else []
+                img_embeds_list: list[torch.Tensor] = []
+                img_toks_list: list[list[int]] = []
+                img_coords_list: list[list[tuple[int, int]]] = []
+                img_quads_list: list[tuple[int, int]] = []
+                max_h_m, max_w_m = 1, 1
+                all_imgs_ok = True
+                for raw_p in raw_imgs:
+                    p = Path(str(raw_p)) if Path(str(raw_p)).is_absolute() else (img_root / str(raw_p))
+                    if not p.is_file():
+                        all_imgs_ok = False
+                        break
+                    with Image.open(p) as im_f:
+                        im_rgb = im_f.convert("RGB")
+                        rw_k, rh_k = (
+                            extractor.target_size
+                            if extractor.target_size is not None
+                            else smart_resize_128x32(im_rgb.width, im_rgb.height, preset=extractor.preset)
+                        )
+                        emb_k = extractor._encode_frames_batched([im_rgb], target_size=(rw_k, rh_k))[0]  # [H, W, D]
+                    h_k, w_k, d_k = emb_k.shape
+                    d_llm_cached = int(d_k)
+                    max_h_m = max(max_h_m, int(h_k))
+                    max_w_m = max(max_w_m, int(w_k))
+                    vt_k, vc_k = build_static_image_tokens(int(h_k), int(w_k))
+                    img_embeds_list.append(emb_k.reshape(int(h_k) * int(w_k), int(d_k)).contiguous())
+                    img_toks_list.append(vt_k)
+                    img_coords_list.append(vc_k)
+                    if int(w_k) % 4 == 0:
+                        img_quads_list.extend(full_grid_quad_coords(int(h_k), int(w_k)))
+                if not all_imgs_ok:
+                    continue
+
+                if d_llm_cached is None:
+                    # Resolve d_llm once for pure text-only shards via a tiny dummy ViT encode
+                    dummy_im = Image.new("RGB", (128, 64), color=(0, 0, 0))
+                    d_llm_cached = int(extractor._encode_frames_batched([dummy_im], target_size=(128, 64)).shape[-1])
+
+                if writer is None:
+                    cache_key = CacheKeySpec(
+                        vit_model_id=extractor.vit.model_id,
+                        grid_hw=canonical_grid,
+                        bitrate_tier=bitrate_tier,
+                        gate_params_hash=gate_hash,
+                    )
+                    writer = CacheShardWriter(
+                        cache_root=cache_root,
+                        bucket=bucket,
+                        cache_key=cache_key,
+                        max_shard_bytes=max_shard_bytes,
+                        shard_prefix=shard_prefix,
+                    )
+                    out_dir = resolve_bucket_cache_dir(cache_root, bucket, cache_key.cache_key_hash())
+
+                raw_eff = r.get("reasoning_effort") or default_reasoning_effort
+                row_effort: ReasoningEffort | None = (
+                    normalize_reasoning_effort(str(raw_eff)) if raw_eff is not None else None
+                )
+                row_family: ModelFamily = (
+                    model_family
+                    if model_family is not None
+                    else infer_model_family(extractor.vit.model_id)
+                )
+                _validate_native_effort_for_family(row_effort, row_family)
+
+                token_ids = []
+                loss_weights = []
+                sample_think_spans = []
+                used_vis_coords: list[tuple[int, int]] = []
+                used_vis_embeds: list[torch.Tensor] = []
+                img_cursor = 0
+                num_assistant_turns = 0
+
+                if row_effort is not None:
+                    expected_eff_txt = effort_instruction_text(row_effort)
+                    already_prefixed = bool(
+                        msgs
+                        and str(msgs[0].get("role", "")).lower() == "system"
+                        and str(msgs[0].get("content", "")).strip() == expected_eff_txt
+                    )
+                    if not already_prefixed:
+                        eff_hdr_ids = _encode_text(
+                            extractor.tokenizer, format_effort_system_header(row_effort)
+                        )
+                        token_ids.extend(eff_hdr_ids)
+                        loss_weights.extend([0.0] * len(eff_hdr_ids))
+
+                for m in msgs:
+                    role = str(m.get("role", "user")).lower()
+                    content = str(m.get("content", ""))
+                    if role in ("system", "developer"):
+                        sys_ids = _encode_text(
+                            extractor.tokenizer, f"<|im_start|>system\n{content}<|im_end|>\n"
+                        )
+                        token_ids.extend(sys_ids)
+                        loss_weights.extend([0.0] * len(sys_ids))
+                    elif role == "user":
+                        hdr = _encode_text(extractor.tokenizer, "<|im_start|>user\n")
+                        token_ids.extend(hdr)
+                        loss_weights.extend([0.0] * len(hdr))
+                        # Replace every <|vision_start|><|image_pad|><|vision_end|> in-place in exact order!
+                        rem = content
+                        while _ph_tag in rem and img_cursor < len(img_toks_list):
+                            pre, rem = rem.split(_ph_tag, 1)
+                            if pre:
+                                pre_ids = _encode_text(extractor.tokenizer, pre)
+                                token_ids.extend(pre_ids)
+                                loss_weights.extend([0.0] * len(pre_ids))
+                            token_ids.extend(img_toks_list[img_cursor])
+                            loss_weights.extend([0.0] * len(img_toks_list[img_cursor]))
+                            used_vis_coords.extend(img_coords_list[img_cursor])
+                            used_vis_embeds.append(img_embeds_list[img_cursor])
+                            img_cursor += 1
+                        if rem:
+                            rem_ids = _encode_text(extractor.tokenizer, rem)
+                            token_ids.extend(rem_ids)
+                            loss_weights.extend([0.0] * len(rem_ids))
+                        end_u = _encode_text(extractor.tokenizer, "<|im_end|>\n")
+                        token_ids.extend(end_u)
+                        loss_weights.extend([0.0] * len(end_u))
+                    elif role == "assistant":
+                        hdr = _encode_text(extractor.tokenizer, "<|im_start|>assistant\n")
+                        token_ids.extend(hdr)
+                        loss_weights.extend([0.0] * len(hdr))
+                        if row_effort is not None:
+                            r_txt, body_txt = _split_assistant_think_sp(m)
+                            t_start_pos = len(token_ids)
+                            t_ids, t_w = encode_think_block_with_loss_mask(
+                                extractor.tokenizer,
+                                r_txt,
+                                reasoning_effort=row_effort,
+                                model_family=row_family,
+                            )
+                            token_ids.extend(t_ids)
+                            loss_weights.extend(t_w)
+                            t_open_len = len(_encode_text(extractor.tokenizer, THINK_START_TOKEN))
+                            t_close_len = len(_encode_text(extractor.tokenizer, THINK_END_TOKEN))
+                            sample_think_spans.append(
+                                ThinkSpan(
+                                    start=t_start_pos,
+                                    end=len(token_ids),
+                                    step_idx=num_assistant_turns,
+                                    is_s3_exempt=False,
+                                    content_start=min(t_start_pos + t_open_len, len(token_ids)),
+                                    content_end=max(
+                                        min(t_start_pos + t_open_len, len(token_ids)),
+                                        len(token_ids) - t_close_len,
+                                    ),
+                                )
+                            )
+                            if body_txt:
+                                b_ids = _encode_text(extractor.tokenizer, body_txt)
+                                token_ids.extend(b_ids)
+                                loss_weights.extend([1.0] * len(b_ids))
+                            im_end_ids = _encode_text(extractor.tokenizer, "<|im_end|>")
+                            token_ids.extend(im_end_ids)
+                            loss_weights.extend([1.0] * len(im_end_ids))
+                            nl_ids = _encode_text(extractor.tokenizer, "\n")
+                            token_ids.extend(nl_ids)
+                            loss_weights.extend([0.0] * len(nl_ids))
+                        else:
+                            ans_ids = _encode_text(extractor.tokenizer, content + "<|im_end|>")
+                            token_ids.extend(ans_ids)
+                            loss_weights.extend([1.0] * len(ans_ids))
+                            nl_ids = _encode_text(extractor.tokenizer, "\n")
+                            token_ids.extend(nl_ids)
+                            loss_weights.extend([0.0] * len(nl_ids))
+                        num_assistant_turns += 1
+
+                if not any(w > 0.0 for w in loss_weights):
+                    continue
+                if raw_imgs and img_cursor != len(raw_imgs):
+                    continue
+
+                flat_vis_sp = (
+                    torch.cat(used_vis_embeds, dim=0)
+                    if used_vis_embeds
+                    else torch.empty((0, d_llm_cached), dtype=torch.bfloat16)
+                )
+                n_vis_sp = int(flat_vis_sp.shape[0])
+                quad_sp = (
+                    torch.tensor(img_quads_list, dtype=torch.int32)
+                    if (n_vis_sp > 0 and len(img_quads_list) * 4 == n_vis_sp)
+                    else torch.empty((0, 2), dtype=torch.int32)
+                )
+                mrope_sp = compute_sparse_mrope_positions(
+                    input_ids=token_ids,
+                    visual_coords=used_vis_coords or None,
+                    grid_hw=(max_h_m, max_w_m),
+                    mode="full_canvas",
+                    video_token_id=VIDEO_TOKEN_ID,
+                    image_token_id=IMAGE_TOKEN_ID,
+                )
+                extra_sp: dict[str, Any] = {
+                    "num_images": len(used_vis_embeds),
+                    "sub_kind": r.get("sub_kind", ""),
+                    "lang": r.get("lang", ""),
+                    "num_turns": num_assistant_turns,
+                }
+                if row_effort is not None:
+                    extra_sp["reasoning_effort"] = row_effort
+                    extra_sp["model_family"] = row_family
+                meta_sp = CacheSampleMeta(
+                    sample_id=str(r.get("id", f"{bucket}_sp_{sp_i}")),
+                    bucket=bucket,
+                    scenario_type=str(r.get("sub_kind") or r.get("scenario_type") or f"static_{bucket}"),
+                    is_s3_fork=False,
+                    think_spans=sample_think_spans,
+                    script_id=str(r.get("id", "")),
+                    variant_id=str(r.get("lang", "v0")),
+                    visual_token_id=IMAGE_TOKEN_ID,
+                    s3_fork_token_indices=[],
+                    extra=extra_sp,
+                )
+                sample_sp = CachedSample(
+                    visual_embeds=flat_vis_sp,
+                    quad_coords=quad_sp,
+                    input_ids=torch.tensor(token_ids, dtype=torch.int64),
+                    position_ids=mrope_sp.position_ids,
+                    loss_weights=torch.tensor(loss_weights, dtype=torch.float32),
+                    ple_input_ids=mrope_sp.ple_input_ids,
+                    meta=meta_sp,
+                )
+                sample_sp.validate(strict_s3_weights=True)
+                writer.add(sample_sp)
 
         if writer is None or out_dir is None:
             raise RuntimeError(f"No static samples extracted from {jp}")
@@ -1663,7 +2305,11 @@ def extract_farm_bucket1_to_cache(
     max_shard_bytes: int = 512 * 1024 * 1024,
     flips_jsonl: str | Path | None = None,
     rerender_jsonl: str | Path | None = None,
+    renders_jsonl: str | Path | None = None,
     extra_rewrites_jsonl: str | Path | None = None,
+    only_extra_rewrites: bool = False,
+    reasoning_effort: ReasoningEffort | None = None,
+    model_family: ModelFamily | None = None,
 ) -> tuple[CacheShardManifest, Path]:
     """Convert Bucket 1 Replay Farm (Phase 1 scripts + Phase 2 CFR MKVs + Phase 3 rewrites) to ViT cache.
 
@@ -1682,12 +2328,25 @@ def extract_farm_bucket1_to_cache(
     from skydive.cache.schema import resolve_bucket_cache_dir
 
     fdir = Path(farm_dir)
-    p1_path = fdir / "phase1_scripts.jsonl"
-    if not p1_path.is_file() and (fdir / "recovery_scripts.jsonl").is_file():
-        p1_path = fdir / "recovery_scripts.jsonl"
-    p2_path = fdir / "phase2_renders.jsonl"
-    if not p2_path.is_file() and (fdir / "recovery_renders.jsonl").is_file():
-        p2_path = fdir / "recovery_renders.jsonl"
+    p1_candidates = [
+        fdir / "phase1_scripts.jsonl",
+        fdir / "recovery_scripts.jsonl",
+        fdir / "composite_scripts.jsonl",
+    ]
+    p1_path = next((c for c in p1_candidates if c.is_file()), p1_candidates[0])
+    if renders_jsonl is not None:
+        p2_path = Path(renders_jsonl)
+    else:
+        # P0-3/P0-4: Prefer repaired causal-timing JSONLs automatically whenever present so
+        # extraction NEVER silently ingests stale un-repaired phase2_renders / recovery_renders!
+        p2_candidates = [
+            fdir / "phase2_renders_p03_repaired.jsonl",
+            fdir / "recovery_renders_p03_repaired.jsonl",
+            fdir / "composite_renders.jsonl",
+            fdir / "phase2_renders.jsonl",
+            fdir / "recovery_renders.jsonl",
+        ]
+        p2_path = next((c for c in p2_candidates if c.is_file()), p2_candidates[-2])
     p3_path = fdir / "phase3_rewrites.jsonl"
 
     scripts: dict[str, dict[str, Any]] = {}
@@ -1704,7 +2363,9 @@ def extract_farm_bucket1_to_cache(
     # Load Phase 3 pixel-only CoT rewrites keyed by (script_id, variant_id, step_idx) or (script_id, step_idx)
     rewrites: dict[tuple[str, str, int], dict[str, Any]] = {}
     rewrites_by_script: dict[tuple[str, int], dict[str, Any]] = {}
+    extra_rewrites_by_key: dict[tuple[str, str, int], dict[str, Any]] = {}
     extra_rewrites_by_script: dict[tuple[str, int], dict[str, Any]] = {}
+    extra_rewrite_sids: set[str] = set()
     if p3_path.is_file():
         with open(p3_path, "r", encoding="utf-8") as f:
             for line in f:
@@ -1727,8 +2388,12 @@ def extract_farm_bucket1_to_cache(
                     continue
                 rw = json.loads(line)
                 sid = str(rw.get("script_id", ""))
+                vid = str(rw.get("variant_id", ""))
                 sidx = int(rw.get("step_idx", 0))
                 if sid:
+                    extra_rewrite_sids.add(sid)
+                    if vid:
+                        extra_rewrites_by_key[(sid, vid, sidx)] = rw
                     extra_rewrites_by_script[(sid, sidx)] = rw
                     rewrites_by_script[(sid, sidx)] = rw
 
@@ -1791,6 +2456,8 @@ def extract_farm_bucket1_to_cache(
             rsid = str(r.get("script_id", ""))
             if rsid not in scripts:
                 continue
+            if only_extra_rewrites and extra_rewrite_sids and rsid not in extra_rewrite_sids:
+                continue
             rvid = str(r.get("variant_id", "v0"))
             if (rsid, rvid) in rerenders_by_key:
                 renders.append(rerenders_by_key[(rsid, rvid)])
@@ -1827,22 +2494,20 @@ def extract_farm_bucket1_to_cache(
             if not frames:
                 continue
 
+            eff_fam: ModelFamily = (
+                model_family if model_family is not None else infer_model_family(extractor.vit.model_id)
+            )
+            empty_think_str = "<think></think>" if eff_fam == "qwen4" else "<think>\n\n</think>"
+
             events: list[StreamingEvent] = []
             s4 = r.get("s4_prefix")
-            if isinstance(s4, dict) and isinstance(s4.get("sections"), dict):
-                sec = s4["sections"]
-                prefix_txt = "\n".join(
-                    str(sec.get(k, ""))
-                    for k in ("section1_system", "section2_goal_stack", "section3_ack_ledger", "section4_note")
-                    if sec.get(k)
-                )
-                events.append(StreamingEvent(kind="system_prefix", timestamp_sec=0.0, text=prefix_txt))
-            else:
+            has_s4_prefix = isinstance(s4, dict) and isinstance(s4.get("sections"), dict)
+            if not has_s4_prefix:
                 events.append(
                     StreamingEvent(
                         kind="system_prefix",
                         timestamp_sec=0.0,
-                        text="You are Skydive, a real-time full-duplex GUI agent.",
+                        text=DEFAULT_GUI_SYSTEM_PROMPT,
                     )
                 )
                 events.append(
@@ -1890,6 +2555,26 @@ def extract_farm_bucket1_to_cache(
             }
             s3_target_step = 0 if is_s3_positive else -1
             step_targets_meta: list[dict[str, Any]] = []
+            ep_effort: ReasoningEffort | None = (
+                normalize_reasoning_effort(reasoning_effort)
+                if reasoning_effort is not None
+                else None
+            )
+            if ep_effort is None:
+                for st_scan in steps_list:
+                    sidx_scan = int(st_scan.get("step_idx", 0))
+                    rw_scan = (
+                        extra_rewrites_by_key.get((sid, vid, sidx_scan))
+                        or extra_rewrites_by_script.get((sid, sidx_scan))
+                        or rewrites.get((sid, vid, sidx_scan))
+                        or rewrites_by_script.get((sid, sidx_scan))
+                    )
+                    if rw_scan is not None and rw_scan.get("reasoning_effort"):
+                        ep_effort = normalize_reasoning_effort(str(rw_scan["reasoning_effort"]))
+                        break
+            if ep_effort is not None:
+                eff_fam = model_family if model_family is not None else infer_model_family(extractor.vit.model_id)
+                _validate_native_effort_for_family(ep_effort, eff_fam)
             # True mid-think clause-boundary visual splicing for BOTH S3 positive & benign twin negative!
             rw0 = rewrites.get((sid, vid, 0)) or rewrites_by_script.get((sid, 0))
             ft0 = timings_by_step.get(0, {})
@@ -1914,20 +2599,42 @@ def extract_farm_bucket1_to_cache(
                     max_frame_idx=max_f,
                 )
 
+            import hashlib as _hashlib
+
+            post_vis_wait_windows: list[tuple[float, float]] = []
+            prev_step_ack_sec = 0.0
+            prev_was_noop_misclick = False
             for st in steps_list:
                 sidx = int(st.get("step_idx", 0))
                 ft = timings_by_step.get(sidx, {})
+                t_step = max(0.0, float(ft.get("t_feasible_ms", 100.0 * (sidx + 1))) / 1000.0)
                 for w_ms in (ft.get("wait_ticks_ms") or []):
                     wt = max(0.0, float(w_ms) / 1000.0)
+                    # N1 guard: never emit a wait_heartbeat+<|wait|> colliding within 50ms of t_step!
+                    if wt >= t_step - 0.05:
+                        continue
                     events.append(StreamingEvent(kind="wait_heartbeat", timestamp_sec=wt))
                     events.append(StreamingEvent(kind="model_output", timestamp_sec=wt, text="<|wait|>"))
 
-                t_step = max(0.0, float(ft.get("t_feasible_ms", 100.0 * (sidx + 1))) / 1000.0)
+                cur_is_noop = bool(st.get("is_noop_misclick", False))
+                # P0-5b: Supervise 1-token <|wait|> after any unsettled visual delta arriving
+                # strictly before this step becomes feasible (>100ms gap, skipping S3 step-0 splice
+                # and R2 masked noop-misclick prefixes).
+                if (
+                    t_step > prev_step_ack_sec + 0.10
+                    and not (sidx == 0 and mid_think_splice is not None)
+                    and not cur_is_noop
+                    and not prev_was_noop_misclick
+                ):
+                    post_vis_wait_windows.append((prev_step_ack_sec, t_step))
                 rw = (
-                    extra_rewrites_by_script.get((sid, sidx))
+                    extra_rewrites_by_key.get((sid, vid, sidx))
+                    or extra_rewrites_by_script.get((sid, sidx))
                     or rewrites.get((sid, vid, sidx))
                     or rewrites_by_script.get((sid, sidx))
                 )
+                if ep_effort is None and rw is not None and rw.get("reasoning_effort"):
+                    ep_effort = normalize_reasoning_effort(str(rw["reasoning_effort"]))
                 canon_act_type, act_txt, canon_params = _render_farm_step_action_text(st)
                 pt = st.get("point_norm")
 
@@ -1941,21 +2648,42 @@ def extract_farm_bucket1_to_cache(
                             supervised=True,
                         )
                     )
+                    prev_step_ack_sec = max(prev_step_ack_sec, t_step + 0.001)
                     continue
+
+                # P0-5a: Emit a wait_heartbeat immediately before ~30% of feasible supervised action ticks
+                # (skipping S3 step-0 mid-think splice and noop misclicks) so P(act | wait_heartbeat) > 0!
+                if (
+                    not bool(st.get("is_noop_misclick", False))
+                    and not (sidx == 0 and mid_think_splice is not None)
+                    and (_hashlib.md5(f"{sid}:{vid}:{sidx}".encode("utf-8")).digest()[0] % 10 < 3)
+                ):
+                    events.append(StreamingEvent(kind="wait_heartbeat", timestamp_sec=t_step))
 
                 # R2 backdrop-misclick recovery conditioning: keep misclick + its no-op receipt
                 # in the autoregressive context so the next step learns to recover, but strictly
                 # mask loss_weight=0.0 on the intentional misclick itself!
                 is_noop_misclick = bool(st.get("is_noop_misclick", False))
                 if is_noop_misclick:
-                    events.append(
-                        StreamingEvent(
-                            kind="model_output",
-                            timestamp_sec=t_step,
-                            text="<think>\n\n</think>",
-                            supervised=False,
+                    if ep_effort is not None:
+                        events.append(
+                            StreamingEvent(
+                                kind="model_think",
+                                timestamp_sec=t_step,
+                                text="",
+                                supervised=False,
+                                step_idx=sidx,
+                            )
                         )
-                    )
+                    else:
+                        events.append(
+                            StreamingEvent(
+                                kind="model_output",
+                                timestamp_sec=t_step,
+                                text=empty_think_str,
+                                supervised=False,
+                            )
+                        )
                     events.append(
                         StreamingEvent(
                             kind="model_output",
@@ -1965,7 +2693,8 @@ def extract_farm_bucket1_to_cache(
                         )
                     )
                     for rec in receipts_by_step.get(sidx, []):
-                        t_ack = max(t_step, float(rec.get("t_fresh_frame_ms", t_step * 1000.0 + 33.3)) / 1000.0)
+                        t_ack = max(t_step + 0.001, float(rec.get("t_fresh_frame_ms", t_step * 1000.0 + 33.3)) / 1000.0)
+                        prev_step_ack_sec = max(prev_step_ack_sec, t_ack)
                         events.append(
                             StreamingEvent(
                                 kind="action_ack",
@@ -1975,7 +2704,9 @@ def extract_farm_bucket1_to_cache(
                                 action_target_norm_xy=(float(pt[0]), float(pt[1])) if (pt and len(pt) >= 2) else None,
                             )
                         )
+                    prev_was_noop_misclick = True
                     continue
+                prev_was_noop_misclick = False
 
                 is_mid_task_s3_pivot = bool(rmeta.get("is_s3_positive", False)) and (sidx in explicit_s3_pivot_steps)
                 is_s3_step = (
@@ -2058,39 +2789,191 @@ def extract_farm_bucket1_to_cache(
                         )
                     )
                 else:
+                    if ep_effort is not None:
+                        events.append(
+                            StreamingEvent(
+                                kind="model_think",
+                                timestamp_sec=t_step,
+                                text="",
+                                supervised=True,
+                                step_idx=sidx,
+                                decision_target=step_dt,
+                            )
+                        )
+                    else:
+                        events.append(
+                            StreamingEvent(
+                                kind="model_output",
+                                timestamp_sec=t_step,
+                                text=empty_think_str,
+                                supervised=True,
+                                decision_target=step_dt,
+                            )
+                        )
+
+                # P0-4 + Blocker-B guard (#539): S1 rejection expansion without ever colliding on
+                # the same receipt_seq or timestamp as s3_modal_dismiss_events!
+                modal_dismiss_evs = list(rmeta.get("s3_modal_dismiss_events") or [])
+                modal_dismiss_seqs = {
+                    int(m.get("receipt_seq", -1))
+                    for m in modal_dismiss_evs
+                    if m.get("receipt_seq") is not None
+                }
+                s1_rej_map = {
+                    int(ev_s1.get("step_idx", -1)): ev_s1
+                    for ev_s1 in (rmeta.get("s1_reject_events") or [])
+                }
+                if sidx in s1_rej_map:
+                    ev_s1 = s1_rej_map[sidx]
+                    t_rej_ack = max(
+                        t_step + 0.001,
+                        float(ev_s1.get("t_reject_fresh_ms", t_step * 1000.0 + 33.3)) / 1000.0,
+                    )
+                    retry_seq_raw = ev_s1.get("retry_seq")
+                    has_distinct_retry = (
+                        retry_seq_raw is not None
+                        and int(retry_seq_raw) not in modal_dismiss_seqs
+                        and ev_s1.get("t_retry_close_ms") is not None
+                    )
                     events.append(
                         StreamingEvent(
                             kind="model_output",
                             timestamp_sec=t_step,
-                            text="<think>\n\n</think>",
+                            text=act_txt,
                             supervised=True,
-                            decision_target=step_dt,
                         )
                     )
-
-                events.append(
-                    StreamingEvent(
-                        kind="model_output",
-                        timestamp_sec=t_step,
-                        text=act_txt,
-                        supervised=True,
-                    )
-                )
-
-                for rec in receipts_by_step.get(sidx, []):
-                    t_ack = max(t_step, float(rec.get("t_fresh_frame_ms", t_step * 1000.0 + 33.3)) / 1000.0)
                     events.append(
                         StreamingEvent(
                             kind="action_ack",
-                            timestamp_sec=t_ack,
-                            ack_id=max(1, int(rec.get("seq", 1))),
-                            ack_status=str(rec.get("status", "dispatched")),
+                            timestamp_sec=t_rej_ack,
+                            ack_id=max(1, int(ev_s1.get("reject_seq", 1))),
+                            ack_status="rejected: target_changed",
                             action_target_norm_xy=(float(pt[0]), float(pt[1])) if (pt and len(pt) >= 2) else None,
                         )
                     )
+                    if has_distinct_retry:
+                        t_retry_act = max(
+                            t_rej_ack + 0.050,
+                            float(ev_s1.get("t_retry_close_ms", t_rej_ack * 1000.0 + 120.0)) / 1000.0,
+                        )
+                        t_retry_ack = max(
+                            t_retry_act + 0.001,
+                            float(ev_s1.get("t_retry_fresh_ms", t_retry_act * 1000.0 + 33.3)) / 1000.0,
+                        )
+                        # P0-4: Match uniform B1 <think> wrapper before S1 retry action
+                        if ep_effort is not None:
+                            events.append(
+                                StreamingEvent(
+                                    kind="model_think",
+                                    timestamp_sec=t_retry_act,
+                                    text="",
+                                    supervised=True,
+                                    step_idx=sidx,
+                                )
+                            )
+                        else:
+                            events.append(
+                                StreamingEvent(
+                                    kind="model_output",
+                                    timestamp_sec=t_retry_act,
+                                    text=empty_think_str,
+                                    supervised=True,
+                                )
+                            )
+                        events.append(
+                            StreamingEvent(
+                                kind="model_output",
+                                timestamp_sec=t_retry_act,
+                                text=act_txt,
+                                supervised=True,
+                            )
+                        )
+                        events.append(
+                            StreamingEvent(
+                                kind="action_ack",
+                                timestamp_sec=t_retry_ack,
+                                ack_id=max(2, int(retry_seq_raw)),
+                                ack_status="dispatched",
+                                action_target_norm_xy=(float(pt[0]), float(pt[1])) if (pt and len(pt) >= 2) else None,
+                            )
+                        )
+                        prev_step_ack_sec = max(prev_step_ack_sec, t_retry_ack)
+                    else:
+                        prev_step_ack_sec = max(prev_step_ack_sec, t_rej_ack)
+                else:
+                    events.append(
+                        StreamingEvent(
+                            kind="model_output",
+                            timestamp_sec=t_step,
+                            text=act_txt,
+                            supervised=True,
+                        )
+                    )
+                    step_last_ack = t_step + 0.001
+                    for rec in receipts_by_step.get(sidx, []):
+                        t_ack = max(t_step + 0.001, float(rec.get("t_fresh_frame_ms", t_step * 1000.0 + 33.3)) / 1000.0)
+                        step_last_ack = max(step_last_ack, t_ack)
+                        events.append(
+                            StreamingEvent(
+                                kind="action_ack",
+                                timestamp_sec=t_ack,
+                                ack_id=max(1, int(rec.get("seq", 1))),
+                                ack_status=str(rec.get("status", "dispatched")),
+                                action_target_norm_xy=(float(pt[0]), float(pt[1])) if (pt and len(pt) >= 2) else None,
+                            )
+                        )
+                    prev_step_ack_sec = max(prev_step_ack_sec, step_last_ack)
 
-            # Blueprint §6.1: supervise past-tense <note>...</note> ONLY on the ~6% s4_chained
-            # cross-boundary long sessions (strictly past-tense summary of completed steps).
+            # P0-4: Explicit supervised S3 modal dismissal actions from phase2_render / p03_repaired
+            for md_ev in (rmeta.get("s3_modal_dismiss_events") or []):
+                md_pt = md_ev.get("point_norm")
+                if not (isinstance(md_pt, (list, tuple)) and len(md_pt) >= 2):
+                    continue
+                md_x = int(round(max(0.0, min(1.0, float(md_pt[0]))) * 1000.0))
+                md_y = int(round(max(0.0, min(1.0, float(md_pt[1]))) * 1000.0))
+                t_md_act = max(0.0, float(md_ev.get("t_close_ms", 0.0)) / 1000.0)
+                t_md_ack = max(t_md_act + 0.001, float(md_ev.get("t_fresh_frame_ms", t_md_act * 1000.0 + 33.3)) / 1000.0)
+                md_sup = bool(md_ev.get("supervised", True))
+                # P0-4: Match uniform B1 <think> wrapper before S3 modal dismissal click
+                if ep_effort is not None:
+                    events.append(
+                        StreamingEvent(
+                            kind="model_think",
+                            timestamp_sec=t_md_act,
+                            text="",
+                            supervised=md_sup,
+                            step_idx=-1,
+                        )
+                    )
+                else:
+                    events.append(
+                        StreamingEvent(
+                            kind="model_output",
+                            timestamp_sec=t_md_act,
+                            text=empty_think_str,
+                            supervised=md_sup,
+                        )
+                    )
+                events.append(
+                    StreamingEvent(
+                        kind="model_output",
+                        timestamp_sec=t_md_act,
+                        text=f"<|act|>click({md_x},{md_y})<|/act|>",
+                        supervised=md_sup,
+                    )
+                )
+                events.append(
+                    StreamingEvent(
+                        kind="action_ack",
+                        timestamp_sec=t_md_ack,
+                        ack_id=max(1, int(md_ev.get("receipt_seq", 1))),
+                        ack_status="dispatched",
+                        action_target_norm_xy=(float(md_pt[0]), float(md_pt[1])),
+                    )
+                )
+
+            # Blueprint §6.1 & P0-5: supervise past-tense <note> on s4_chained, and <|sleep|> on completion
             t_end = max(timestamps[-1], max((e.timestamp_sec for e in events), default=0.0)) + 0.05
             if scenario.lower() == "s4_chained":
                 completed_desc = ", ".join(
@@ -2106,16 +2989,69 @@ def extract_farm_bucket1_to_cache(
                         supervised=True,
                     )
                 )
-            elif scenario.lower() == "user_interrupt":
-                # Supervised <|sleep|> after goal stack completes cleanly
+            elif rmeta.get("completion_sleep_ms") is not None or scenario.lower() == "user_interrupt":
+                t_sleep = (
+                    max(t_end, float(rmeta["completion_sleep_ms"]) / 1000.0)
+                    if rmeta.get("completion_sleep_ms") is not None
+                    else t_end
+                )
                 events.append(
                     StreamingEvent(
                         kind="model_output",
-                        timestamp_sec=t_end,
+                        timestamp_sec=t_sleep,
                         text="<|sleep|>",
                         supervised=True,
                     )
                 )
+
+            # #618 BUG #1 & #2 fix: finalize Qwen4 native effort from the ACTUAL built events
+            # + mid_think_splice BEFORE rendering S4 prefix so `effort="off"` NEVER carries
+            # non-empty CoT/splice and NO Qwen4 B1 episode ever omits its native effort header!
+            has_any_nonempty_cot = (mid_think_splice is not None) or any(
+                ev.kind == "model_think" and bool(ev.text.strip()) for ev in events
+            )
+            if eff_fam == "qwen4":
+                if ep_effort is None:
+                    ep_effort = "low" if has_any_nonempty_cot else "off"
+                elif ep_effort == "off" and has_any_nonempty_cot:
+                    ep_effort = "low"
+                _validate_native_effort_for_family(ep_effort, eff_fam)
+
+            if has_s4_prefix:
+                assert isinstance(s4, dict) and isinstance(s4.get("sections"), dict)
+                sec = s4["sections"]
+                raw_sys = str(sec.get("section1_system") or DEFAULT_GUI_SYSTEM_PROMPT).strip()
+                if raw_sys in (
+                    "You are a real-time full-duplex GUI agent.",
+                    "You are a real-time full-duplex desktop agent.",
+                ):
+                    raw_sys = DEFAULT_GUI_SYSTEM_PROMPT
+                raw_goals = [
+                    ln.lstrip("- ").strip()
+                    for ln in str(sec.get("section2_goal_stack") or "").splitlines()
+                    if ln.strip() and not ln.strip().startswith("[") and ln.strip() != "(none)"
+                ]
+                raw_ledger = [
+                    ln.strip()
+                    for ln in str(sec.get("section3_ack_ledger") or "").splitlines()
+                    if ln.strip()
+                    and not ln.strip().startswith("[Goal")
+                    and not ln.strip().startswith("[ACTION_LEDGER")
+                    and not ln.strip().startswith("[/ACTION_LEDGER")
+                    and ln.strip() != "(none)"
+                ]
+                raw_note = str(sec.get("section4_note") or "").strip()
+                s4_ids, _ = render_compaction_prefix_before_visual(
+                    system_prompt=raw_sys,
+                    goal_stack=raw_goals or [str(sc.get("goal", ""))],
+                    ledger_lines=raw_ledger,
+                    note_text=raw_note,
+                    tokenizer=extractor.tokenizer,
+                    protocol_tokens=extractor.protocol_tokens,
+                    reasoning_effort=ep_effort,
+                    model_family=eff_fam,
+                )
+                events.insert(0, StreamingEvent(kind="system_prefix", timestamp_sec=0.0, token_ids=s4_ids))
 
             ep_input = StreamingEpisodeInput(
                 sample_id=f"{sid}_{vid}",
@@ -2134,6 +3070,9 @@ def extract_farm_bucket1_to_cache(
                 bitrate_tier=bitrate_tier,
                 frame_is_gop_keyframe=is_gop,
                 mid_think_splice=mid_think_splice,
+                post_visual_wait_windows=post_vis_wait_windows or None,
+                reasoning_effort=ep_effort,
+                model_family=model_family,
                 extra={
                     "app_id": r.get("app_id", ""),
                     "template_id": r.get("template_id", ""),
@@ -2219,7 +3158,8 @@ def extract_onestreamer_bucket2r_to_cache(
     cache_root: str | Path,
     bucket: str = "bucket2_onestreamer",
     bitrate_tier: str = "mixed_1_4_8_20Mbps",
-    sample_fps: float | None = 5.0,
+    sample_fps: float | None = 2.0,
+    max_seq_tokens: int = 15800,
     max_episodes: int | None = None,
     shard_rank: int = 0,
     shard_world_size: int = 1,
@@ -2288,7 +3228,7 @@ def extract_onestreamer_bucket2r_to_cache(
                 StreamingEvent(
                     kind="system_prefix",
                     timestamp_sec=0.0,
-                    text="You are Skydive, a real-time full-duplex proactive visual assistant.",
+                    text=DEFAULT_PROACTIVE_SYSTEM_PROMPT,
                 )
             ]
             say_text: str | None = None
@@ -2304,6 +3244,9 @@ def extract_onestreamer_bucket2r_to_cache(
             if is_pos and not say_text:
                 continue
 
+            b2r_fam: ModelFamily = infer_model_family(extractor.vit.model_id)
+            b2r_eff: ReasoningEffort | None = "off" if b2r_fam == "qwen4" else None
+
             ep_input = StreamingEpisodeInput(
                 sample_id=sid,
                 bucket=bucket,
@@ -2318,6 +3261,10 @@ def extract_onestreamer_bucket2r_to_cache(
                 frame_is_gop_keyframe=is_gop,
                 proactive_uniform_tick_mode=True,
                 proactive_uniform_tick_say_text=say_text if is_pos else None,
+                proactive_onset_sec=(float(t_vis_ms) / 1000.0) if (is_pos and t_vis_ms is not None) else None,
+                proactive_max_seq_tokens=max_seq_tokens,
+                reasoning_effort=b2r_eff,
+                model_family=b2r_fam,
                 extra={
                     "sample_role": role,
                     "event_type": row.get("event_type", ""),
@@ -2379,6 +3326,303 @@ def extract_onestreamer_bucket2r_to_cache(
             writer.close()
 
 
+def _strip_vision_placeholders(text: str) -> str:
+    """Remove static `<|vision_start|><|image_pad|><|vision_end|>` and screenshot header labels cleanly."""
+    out = text.replace("<|vision_start|><|image_pad|><|vision_end|>", "")
+    out = out.replace("Initial screenshot:\n", "").replace("Current screenshot:\n", "")
+    out = out.replace("Initial screenshot:", "").replace("Current screenshot:", "")
+    return out.strip()
+
+
+def _split_think_and_body(m_dict: dict[str, Any]) -> tuple[str, str]:
+    raw_c = str(m_dict.get("content") or "")
+    if m_dict.get("reasoning_content") is not None or m_dict.get("reasoning") is not None:
+        r_txt = str(
+            m_dict.get("reasoning_content")
+            if m_dict.get("reasoning_content") is not None
+            else (m_dict.get("reasoning") or "")
+        )
+        return r_txt.strip(), raw_c.strip()
+    stripped = raw_c.lstrip()
+    if stripped.startswith(THINK_START_TOKEN) and THINK_END_TOKEN in stripped:
+        after_open = stripped[len(THINK_START_TOKEN) :]
+        r_part, rest = after_open.split(THINK_END_TOKEN, 1)
+        return r_part.strip(), rest.strip()
+    return "", raw_c.strip()
+
+
+def build_streaming_zoom_or_chat_sample(
+    *,
+    sample_id: str,
+    bucket: str,
+    scenario_type: str,
+    messages: Sequence[dict[str, Any]],
+    image_grids: Sequence[torch.Tensor],
+    tokenizer: Any,
+    protocol_tokens: ProtocolTokens,
+    model_family: ModelFamily,
+    reasoning_effort: ReasoningEffort | None = None,
+    force_corner_anchors: bool = True,
+    inject_initial_wait_prob: float = 0.0,
+    script_id: str = "",
+    variant_id: str = "v0",
+    extra: dict[str, Any] | None = None,
+    max_seq_len: int = 16384,
+) -> CachedSample:
+    """Render a verified Zoom (`zoom_foveation_pack_v1`) or visual Full-Duplex Chat (Packs A/B/C) sample
+    in exact 1:1 `StatefulSessionRunner` streaming Skydive protocol (`#690` Part B):
+
+    - System prefix: `render_system_prefix(DEFAULT_GUI_SYSTEM_PROMPT, reasoning_effort, model_family)`.
+    - User turn 0: `<0.0 seconds>User: {prompt}\\n` (`build_user_input_tick`).
+    - Frame 0: mod-4 aligned `<0.0 seconds><|vision_start|><|video_pad|>...<|vision_end|>` (`is_keyframe=True`).
+    - Optional deterministic 0–1 `<|wait|>` + `<0.5 seconds>` heartbeat (disabled by default: `inject_initial_wait_prob=0.0`).
+    - Zoom Z1/Z2: supervised `<think>...</think><|act|>zoom(x1,y1,x2,y2)<|/act|>` ->
+      `<t.t seconds>[ack #1: zoom_ready bbox=(...)]<|vision_start|><|image_pad|>...<|vision_end|>`
+      (exact match to `StatefulSessionRunner.ingest_zoom_observation`) -> supervised Turn 2
+      `<think>...</think><|act|>zoom_click(...)<|/act|>` or `<think>...</think><|say|>...<|/say|>`.
+    - Pack B 2-frame (`b1_completion_narration`): Frame 1 runs `DualKeyBeliefGate(..., force_corner_anchors=True)`
+      emitting a native 2-corner-anchored `<|video_pad|>` delta (or keyframe if >25% changed).
+    - Packs A/C multi-turn follow-ups: `<t.t seconds>User: {u_k}\\n` -> supervised assistant turn.
+    """
+    import hashlib
+    import re as _re
+
+    if not image_grids:
+        raise ValueError(f"build_streaming_zoom_or_chat_sample requires >=1 image_grids (got 0 for {sample_id})")
+
+    turns: list[tuple[str, str, str]] = []
+    pending_user: str | None = None
+    for m in messages:
+        role = str(m.get("role", "")).lower()
+        if role in ("system", "developer"):
+            continue
+        if role == "user":
+            pending_user = str(m.get("content") or "")
+        elif role == "assistant":
+            think_b, body = _split_think_and_body(m)
+            if body and not (
+                ACT_START in body or SAY_START in body or WAIT_TOKEN in body or SLEEP_TOKEN in body
+            ):
+                body = f"{SAY_START}{body}{SAY_END}"
+            turns.append((pending_user or "", think_b, body))
+            pending_user = None
+    if not turns:
+        raise ValueError(f"No assistant turns found in {sample_id}")
+
+    has_nonempty_think = any(bool(tb) for _, tb, _ in turns)
+    ep_effort: ReasoningEffort | None = reasoning_effort
+    if model_family == "qwen4":
+        if ep_effort is None:
+            ep_effort = "low" if has_nonempty_think else "off"
+        elif ep_effort == "off" and has_nonempty_think:
+            ep_effort = "low"
+    else:
+        ep_effort = None
+    _validate_native_effort_for_family(ep_effort, model_family)
+
+    emb0 = image_grids[0]
+    if emb0.ndim != 3:
+        raise ValueError(f"Expected 3D [H, W, D] image grid 0, got {tuple(emb0.shape)}")
+    h0, w0, d0 = int(emb0.shape[0]), int(emb0.shape[1]), int(emb0.shape[2])
+    if w0 % 4 != 0:
+        raise ValueError(f"Frame 0 width w0={w0} not divisible by 4 in {sample_id}")
+
+    token_ids: list[int] = []
+    loss_weights: list[float] = []
+    vis_coords: list[tuple[int, int]] = []
+    quad_coords_all: list[tuple[int, int]] = []
+    vis_chunks: list[torch.Tensor] = []
+    think_spans: list[ThinkSpan] = []
+
+    def _append_unsupervised(tids: Sequence[int]) -> None:
+        token_ids.extend(int(x) for x in tids)
+        loss_weights.extend([0.0] * len(tids))
+
+    def _append_assistant(think_b: str, body: str, step_idx: int) -> None:
+        t_start = len(token_ids)
+        if model_family == "qwen4":
+            if think_b:
+                open_ids = _encode_text(tokenizer, THINK_START_TOKEN)
+                body_t_ids = _encode_text(tokenizer, think_b)
+                close_ids = _encode_text(tokenizer, THINK_END_TOKEN)
+                c_start = t_start + len(open_ids)
+                c_end = c_start + len(body_t_ids)
+                all_t = open_ids + body_t_ids + close_ids
+                token_ids.extend(all_t)
+                loss_weights.extend([1.0] * len(all_t))
+                think_spans.append(
+                    ThinkSpan(
+                        start=t_start,
+                        end=t_start + len(all_t),
+                        step_idx=step_idx,
+                        is_s3_exempt=False,
+                        content_start=c_start,
+                        content_end=c_end,
+                    )
+                )
+            else:
+                et_ids = _encode_text(tokenizer, f"{THINK_START_TOKEN}{THINK_END_TOKEN}")
+                token_ids.extend(et_ids)
+                loss_weights.extend([1.0] * len(et_ids))
+        else:
+            if think_b:
+                open_ids = _encode_text(tokenizer, f"{THINK_START_TOKEN}\n")
+                body_t_ids = _encode_text(tokenizer, think_b)
+                close_ids = _encode_text(tokenizer, f"\n{THINK_END_TOKEN}")
+                c_start = t_start + len(open_ids)
+                c_end = c_start + len(body_t_ids)
+                all_t = open_ids + body_t_ids + close_ids
+                token_ids.extend(all_t)
+                loss_weights.extend([1.0] * len(all_t))
+                think_spans.append(
+                    ThinkSpan(
+                        start=t_start,
+                        end=t_start + len(all_t),
+                        step_idx=step_idx,
+                        is_s3_exempt=False,
+                        content_start=c_start,
+                        content_end=c_end,
+                    )
+                )
+            else:
+                et_ids = _encode_text(tokenizer, f"{THINK_START_TOKEN}\n\n{THINK_END_TOKEN}")
+                token_ids.extend(et_ids)
+                loss_weights.extend([1.0] * len(et_ids))
+        if body:
+            b_ids = _encode_text(tokenizer, body)
+            token_ids.extend(b_ids)
+            loss_weights.extend([1.0] * len(b_ids))
+
+    sys_prefix = render_system_prefix(
+        DEFAULT_GUI_SYSTEM_PROMPT,
+        reasoning_effort=ep_effort,
+        model_family=model_family,
+    )
+    _append_unsupervised(_encode_text(tokenizer, sys_prefix))
+
+    user0_clean = _strip_vision_placeholders(turns[0][0])
+    if user0_clean:
+        usr0_tick = build_user_input_tick(0.0, user0_clean, tokenizer)
+        _append_unsupervised(usr0_tick.token_ids)
+
+    kf_quads = full_grid_quad_coords(h0, w0)
+    kf_tick = build_visual_tick(
+        l_before=len(token_ids),
+        timestamp_sec=0.0,
+        quad_coords=kf_quads,
+        tokenizer=tokenizer,
+        protocol_tokens=protocol_tokens,
+        is_keyframe=True,
+    )
+    _append_unsupervised(kf_tick.token_ids)
+    vis_coords.extend(kf_tick.visual_coords)
+    quad_coords_all.extend(kf_quads)
+    vis_chunks.append(emb0.reshape(h0 * w0, d0).detach().to(dtype=torch.bfloat16).contiguous())
+
+    is_zoom_bucket = bucket == "zoom_foveation_pack_v1"
+    is_two_frame_b1_chat = (not is_zoom_bucket) and len(image_grids) == 2
+
+    t_now = 0.0
+    if is_two_frame_b1_chat:
+        emb1 = image_grids[1]
+        t_now = 2.0
+        gcfg = DualKeyGateConfig(
+            tau_sem_floor=0.0274,
+            k_sigma=3.0,
+            k_sigma_lossy=1.82,
+            force_corner_anchors=force_corner_anchors,
+        )
+        gate = DualKeyBeliefGate(gcfg)
+        gate.step(emb0, timestamp_sec=0.0)
+        dec = gate.step(emb1, timestamp_sec=t_now)
+        if dec.has_visual_update and dec.visual_embeds is not None:
+            f1_tick = build_visual_tick(
+                l_before=len(token_ids),
+                timestamp_sec=t_now,
+                quad_coords=dec.quad_coords,
+                tokenizer=tokenizer,
+                protocol_tokens=protocol_tokens,
+                is_keyframe=dec.is_keyframe,
+            )
+            _append_unsupervised(f1_tick.token_ids)
+            vis_coords.extend(f1_tick.visual_coords)
+            quad_coords_all.extend(dec.quad_coords)
+            vis_chunks.append(dec.visual_embeds.detach().to(dtype=torch.bfloat16).contiguous())
+        else:
+            hb = build_wait_heartbeat_tick(t_now, tokenizer)
+            _append_unsupervised(hb.token_ids)
+    elif inject_initial_wait_prob > 0.0:
+        h_byte = hashlib.sha256(sample_id.encode("utf-8")).digest()[0]
+        if h_byte < int(round(min(1.0, max(0.0, float(inject_initial_wait_prob))) * 256.0)):
+            token_ids.append(protocol_tokens.wait_id)
+            loss_weights.append(1.0)
+            t_now = 0.5
+            hb = build_wait_heartbeat_tick(t_now, tokenizer)
+            _append_unsupervised(hb.token_ids)
+
+    _append_assistant(turns[0][1], turns[0][2], step_idx=0)
+
+    for t_idx in range(1, len(turns)):
+        u_raw, tb_k, body_k = turns[t_idx]
+        if is_zoom_bucket and t_idx == 1 and len(image_grids) >= 2:
+            t_now += 0.5
+            emb_crop = image_grids[1]
+            hz, wz, dz = int(emb_crop.shape[0]), int(emb_crop.shape[1]), int(emb_crop.shape[2])
+            m_ack = _re.search(r"\[ack\s+#\d+:\s*zoom_ready\s+bbox=\([^\)]+\)\]", u_raw)
+            ack_str = m_ack.group(0) if m_ack is not None else "[ack #1: zoom_ready bbox=(0,0,1000,1000)]"
+            header_ids = _encode_text(tokenizer, f"{format_timestamp(t_now)}{ack_str}")
+            z_tok_ids, z_coords = build_static_image_tokens(hz, wz)
+            _append_unsupervised(header_ids + z_tok_ids)
+            vis_coords.extend(z_coords)
+            vis_chunks.append(emb_crop.reshape(hz * wz, dz).detach().to(dtype=torch.bfloat16).contiguous())
+        else:
+            t_now += 2.0
+            u_clean = _strip_vision_placeholders(u_raw)
+            if u_clean:
+                u_tick = build_user_input_tick(t_now, u_clean, tokenizer)
+                _append_unsupervised(u_tick.token_ids)
+        _append_assistant(tb_k, body_k, step_idx=t_idx)
+
+    mrope = compute_sparse_mrope_positions(
+        input_ids=token_ids,
+        visual_coords=vis_coords,
+        grid_hw=(h0, w0),
+        mode="full_canvas",
+    )
+    if len(token_ids) > max_seq_len:
+        raise ValueError(f"Streaming sample {sample_id} length {len(token_ids)} > max_seq_len {max_seq_len}")
+
+    out_extra = dict(extra or {})
+    out_extra["streaming_protocol_v2"] = True
+    out_extra["force_corner_anchors"] = bool(force_corner_anchors)
+    if ep_effort is not None:
+        out_extra["reasoning_effort"] = ep_effort
+
+    meta = CacheSampleMeta(
+        sample_id=sample_id,
+        bucket=bucket,
+        scenario_type=scenario_type,
+        is_s3_fork=False,
+        think_spans=think_spans,
+        script_id=script_id or sample_id,
+        variant_id=variant_id,
+        visual_token_id=VIDEO_TOKEN_ID,
+        s3_fork_token_indices=[],
+        extra=out_extra,
+    )
+    sample = CachedSample(
+        visual_embeds=torch.cat(vis_chunks, dim=0).to(dtype=torch.bfloat16).contiguous(),
+        quad_coords=torch.tensor(quad_coords_all, dtype=torch.int32),
+        input_ids=torch.tensor(token_ids, dtype=torch.int64),
+        position_ids=mrope.position_ids.to(dtype=torch.int64),
+        loss_weights=torch.tensor(loss_weights, dtype=torch.float32),
+        ple_input_ids=mrope.ple_input_ids.to(dtype=torch.int64),
+        meta=meta,
+    )
+    sample.validate(strict_s3_weights=True)
+    return sample
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """CLI entrypoint for batch GPU offline ViT extraction and online-vs-offline parity check."""
     import argparse
@@ -2400,13 +3644,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--cache-root", default="", help="Root vit_cache directory")
     parser.add_argument("--flips-jsonl", default="", help="Optional 32+32 flipped_steps.jsonl for SFT-v2")
     parser.add_argument("--rerender-jsonl", default="", help="Optional re-rendered JSONL from @farm-teacher")
+    parser.add_argument("--renders-jsonl", default="", help="Optional explicit renders JSONL override for farm_bucket1 (defaults to *_p03_repaired.jsonl if present)")
     parser.add_argument("--extra-rewrites-jsonl", default="", help="Optional extra Phase 3 pixel-only rewrites JSONL")
+    parser.add_argument("--only-extra-rewrites", action="store_true", help="Filter farm_bucket1 to script_ids present in --extra-rewrites-jsonl")
+    parser.add_argument("--reasoning-effort", default="", choices=["", "off", "low", "high", "xhigh"], help="Optional Qwen-native reasoning_effort tag")
+    parser.add_argument("--model-family", default="", choices=["", "qwen4", "qwen3_5"], help="Optional explicit model_family (auto-inferred from --vit-model-id when omitted)")
     parser.add_argument("--skip-jsonl", default="", help="Optional JSONL of already-cached static samples to skip")
     parser.add_argument("--max-episodes", type=int, default=None)
     parser.add_argument("--vit-batch-size", type=int, default=32)
     parser.add_argument("--shard-rank", type=int, default=-1, help="Explicit shard rank (bypasses torchrun/NCCL)")
     parser.add_argument("--shard-world-size", type=int, default=1, help="Explicit shard world size")
-    parser.add_argument("--sample-fps", type=float, default=5.0, help="Sampling FPS for onestreamer_bucket2r (0=native)")
+    parser.add_argument("--sample-fps", type=float, default=2.0, help="Sampling FPS for onestreamer_bucket2r (0=native)")
     parser.add_argument("--preset", default="default", choices=["default", "low_res", "zero_distortion"])
     parser.add_argument("--tau-sem-floor", type=float, default=G3_LOCKED_TAU_SEM_FLOOR)
     parser.add_argument("--k-sigma", type=float, default=G3_LOCKED_K_SIGMA)
@@ -2450,17 +3698,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     else:
         rank, world_size, device = 0, 1, args.device
 
-    from transformers import AutoModelForImageTextToText, AutoTokenizer
+    from transformers import AutoTokenizer
+    from skydive.perception.vit_wrapper import load_visual_only_from_checkpoint
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=True)
-    model = AutoModelForImageTextToText.from_pretrained(
-        args.model_path, dtype=torch.bfloat16, use_kernels=False, trust_remote_code=True
+    visual_module, vocab_size = load_visual_only_from_checkpoint(
+        args.model_path,
+        device=device,
+        dtype=torch.bfloat16,
     )
-    vocab_size = int(getattr(getattr(model, "config", None), "vocab_size", 248320))
     ptok = bind_protocol_tokens(tokenizer, model_vocab_size=vocab_size)
-    visual_module = getattr(model, "visual", None) or getattr(model.model, "visual")
-    visual_module = visual_module.to(device)
-    del model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     vit = FrozenStaticPairViT(visual_module=visual_module, model_id=args.vit_model_id)
@@ -2480,6 +3727,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         preset=args.preset,
         vit_batch_size=args.vit_batch_size,
     )
+    eff_arg: ReasoningEffort | None = args.reasoning_effort or None  # type: ignore[assignment]
+    fam_arg: ModelFamily | None = args.model_family or None  # type: ignore[assignment]
     if args.mode == "showui_smoke":
         manifest, out_dir = extract_showui_jsonl_to_cache(
             args.jsonl_path,
@@ -2491,17 +3740,26 @@ def main(argv: Sequence[str] | None = None) -> None:
             shard_world_size=world_size,
         )
     elif args.mode == "farm_bucket1":
+        b1_bucket = (
+            args.bucket
+            if args.bucket in ("bucket1_farm", "tier_b_deep_think_b1", "b1_composite_ops_v1")
+            else "bucket1_farm"
+        )
         manifest, out_dir = extract_farm_bucket1_to_cache(
             args.raw_dir,
             extractor=extractor,
             cache_root=args.cache_root,
-            bucket="bucket1_farm",
+            bucket=b1_bucket,
             max_renders=args.max_episodes,
             shard_rank=rank,
             shard_world_size=world_size,
             flips_jsonl=args.flips_jsonl or None,
             rerender_jsonl=args.rerender_jsonl or None,
+            renders_jsonl=args.renders_jsonl or None,
             extra_rewrites_jsonl=args.extra_rewrites_jsonl or None,
+            only_extra_rewrites=bool(args.only_extra_rewrites),
+            reasoning_effort=eff_arg,
+            model_family=fam_arg,
         )
     elif args.mode == "onestreamer_bucket2r":
         manifest, out_dir = extract_onestreamer_bucket2r_to_cache(
@@ -2526,6 +3784,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             shard_world_size=world_size,
             batch_size=args.vit_batch_size,
             skip_jsonl=args.skip_jsonl or None,
+            default_reasoning_effort=eff_arg,
+            model_family=fam_arg,
         )
 
     if is_dist:

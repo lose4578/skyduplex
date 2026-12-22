@@ -68,7 +68,7 @@ FIELDS: Tuple[Field, ...] = (
           section="shortcuts", description="Pauses or resumes the running task. Empty = off."),
     Field("action_speed", "action_speed", "choice", "normal", "Action pace",
           (("normal", "Normal"), ("slow", "Slow (pause before each action)")), hot=True, section="safety"),
-    Field("target_guard", "target_guard", "choice", "off", "Target-change check",
+    Field("target_guard", "target_guard", "choice", "pixel", "Target-change check",
           (("off", "Off"), ("pixel", "Only if the target's pixels changed"), ("strict", "Strict (model features)")), hot=True, section="safety"),
     Field("notify", "notify", "bool", True, "Notify when a task ends", hot=True, section="shortcuts"),
     Field("notify_sound", "notify_sound", "bool", True, "Play a sound when a task ends", hot=True, section="shortcuts"),

@@ -21,7 +21,7 @@ def render_file_manager_page(theme_name: str = "slate", font_scale: float = 1.0)
   <div style="display:grid; grid-template-columns:1.6fr 1fr; gap:12px;">
     <div class="card">
       <table>
-        <thead><tr><th>Name</th><th>Kind</th><th>Size</th><th>Modified</th><th>Actions</th></tr></thead>
+        <thead><tr><th>ID</th><th>Name</th><th>Kind</th><th>Size</th><th>Modified</th><th>Actions</th></tr></thead>
         <tbody id="fm-tbody"></tbody>
       </table>
     </div>
@@ -55,6 +55,7 @@ def render_file_manager_page(theme_name: str = "slate", font_scale: float = 1.0)
     const list = state.items.filter(x => x.path === cwd && (!q || x.name.toLowerCase().includes(q)));
     document.getElementById('fm-tbody').innerHTML = list.map(x => `
       <tr data-testid="fm-row-${x.id}">
+        <td class="muted"><code>${x.id}</code></td>
         <td><a href="#" data-testid="fm-open-${x.id}" onclick="window.__fmOpen('${x.id}');return false;">${x.kind === 'folder' ? '📁 ' : '📄 '}${x.name}</a></td>
         <td><span class="badge">${x.kind}</span></td>
         <td>${x.kind === 'folder' ? '-' : (x.size + ' KB')}</td>
@@ -63,7 +64,7 @@ def render_file_manager_page(theme_name: str = "slate", font_scale: float = 1.0)
           <button class="sm" data-testid="fm-rename-${x.id}" onclick="window.__fmRename('${x.id}')">Rename</button>
           <button class="sm danger" data-testid="fm-del-${x.id}" onclick="window.__fmDel('${x.id}')">Delete</button>
         </td>
-      </tr>`).join('') || '<tr><td colspan="5" class="muted">Folder is empty.</td></tr>';
+      </tr>`).join('') || '<tr><td colspan="6" class="muted">Folder is empty.</td></tr>';
   }
 
   async function load() {

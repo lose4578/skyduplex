@@ -31,7 +31,7 @@ from skydive.protocol.ir import ActionStep
 MERGED_PATCH_PIXELS: int = 32
 QUAD_WIDTH_PIXELS: int = 128
 DEFAULT_TARGET_SIZE: Tuple[int, int] = (1280, 704)
-DEFAULT_ZOOM_SIZE: Tuple[int, int] = (512, 512)
+DEFAULT_ZOOM_SIZE: Optional[Tuple[int, int]] = None
 
 
 def crop_norm_bbox(
@@ -43,8 +43,9 @@ def crop_norm_bbox(
     """Crop a normalized ``[0, 1]`` (or ``0..1000``) bounding box from a high-res raw frame.
 
     Designed for Option A native region zoom (``zoom(x1,y1,x2,y2)``) on macOS Retina / 4K
-    displays: crops directly from the unscaled raw screenshot before resizing to a
-    ``128x32``-aligned high-res canvas (default ``512x512`` = ``16x16`` patches).
+    displays: crops directly from the unscaled raw screenshot and resizes to a ``128x32``-aligned
+    high-res canvas preserving the crop's native aspect ratio via :func:`smart_resize_128x32`
+    when ``target_size is None`` (matching training & ``eval_zoom_20`` `448..880` visual tokens).
     """
     x1, y1, x2, y2 = [float(c) for c in bbox]
     if max(abs(x1), abs(y1), abs(x2), abs(y2)) > 1.0:
@@ -63,8 +64,6 @@ def crop_norm_bbox(
     right = max(left + 1, min(w, int(round(x2 * w))))
     bottom = max(top + 1, min(h, int(round(y2 * h))))
     cropped = rgb.crop((left, top, right, bottom))
-    if target_size is None:
-        return cropped
     return resize_to_grid(cropped, target_size=target_size)
 
 

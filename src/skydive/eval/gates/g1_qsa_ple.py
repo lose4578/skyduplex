@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 import torch
 import torch.nn.functional as F
 
@@ -33,6 +33,17 @@ from skydive.runner.stateful_runner import (
 )
 
 
+def _load_legible_font(size: int = 24) -> Any:
+    for p in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ):
+        if Path(p).is_file():
+            return ImageFont.truetype(p, size=size)
+    return ImageFont.load_default()
+
+
 def _make_overwrite_frame(
     width: int,
     height: int,
@@ -41,13 +52,13 @@ def _make_overwrite_frame(
     box_quad_row: int = 8,
     box_quad_col: int = 12,
 ) -> Image.Image:
-    """Render a synthetic desktop frame with a clear target readout inside a specific 1x4 quad."""
+    """Render a synthetic desktop frame with a legible 24pt target readout inside a 2x4 quad box."""
     img = Image.new("RGB", (width, height), color=bg_rgb)
     draw = ImageDraw.Draw(img)
     x0 = box_quad_col * 32
     y0 = box_quad_row * 32
-    draw.rectangle([x0, y0, x0 + 128, y0 + 32], fill=(255, 255, 255), outline=(0, 0, 0), width=2)
-    draw.text((x0 + 14, y0 + 10), code_text, fill=(0, 0, 0))
+    draw.rectangle([x0, y0, x0 + 128, y0 + 64], fill=(255, 255, 255), outline=(0, 0, 0), width=3)
+    draw.text((x0 + 12, y0 + 18), code_text, fill=(0, 0, 0), font=_load_legible_font(24))
     return img
 
 
@@ -65,7 +76,7 @@ def _resolve_model_vocab_size(model: Any) -> int:
 def build_g1_stream_sequence(
     vit: FrozenStaticPairViT,
     tokenizer: Any,
-    num_keyframes: int = 10,
+    num_keyframes: int = 18,
     num_overwrites: int = 4,
     grid_hw: Tuple[int, int] = (22, 40),
     include_stale_keyframes: bool = True,
@@ -117,18 +128,18 @@ def build_g1_stream_sequence(
         chunk_embeds.append(flat)
         t_sec += 1.0
 
-    # Same-slot quad overwrites at (row=8, col=12..15)
-    target_quad = (8, 12)
+    # Same-slot 2x4 quad overwrites at (row=8..9, col=12..15)
+    target_quads = [(8, 12), (9, 12)]
     latest_code = ""
     for j in range(num_overwrites):
         latest_code = f"{5000 + seed * 37 + j * 13}"
         img = _make_overwrite_frame(width, height, (120, 130, 140), latest_code)
         embeds = vit.encode_frame(img, target_size=(width, height))
-        quad_emb = embeds[8, 12:16, :].clone()
+        quad_emb = torch.cat([embeds[8, 12:16, :].clone(), embeds[9, 12:16, :].clone()], dim=0)
         tick = build_visual_tick(
             l_before=len(all_ids),
             timestamp_sec=t_sec,
-            quad_coords=[target_quad],
+            quad_coords=target_quads,
             tokenizer=tokenizer,
             protocol_tokens=pt,
             is_keyframe=False,
@@ -176,7 +187,7 @@ def _load_tokenizer_compat(model_path: str) -> Any:
 def evaluate_g1_g1b(
     model_path: str,
     num_trials: int = 20,
-    num_keyframes: int = 10,
+    num_keyframes: int = 18,
     num_overwrites: int = 4,
     grid_hw: Tuple[int, int] = (22, 40),
 ) -> Dict[str, Any]:
@@ -269,9 +280,44 @@ def evaluate_g1_g1b(
     drop = dense_recall - qsa_recall
     g1_passed = qsa_recall >= 0.90 and drop <= 0.03
 
+    # G1b linguistic PLE probe: evaluate real vs EOS-corrupted ple_input_ids on natural desktop-agent prose
+    ling_text = (
+        "You are Skydive, a real-time full-duplex desktop agent observing a live software repository code review. "
+        "When the reviewer clicks the Approve button after verifying all unit tests pass, confirm the pull request status "
+        "changed from Pending Review to Approved, then check whether any merge conflict banner appeared before clicking "
+        "Squash and Merge. If a confirmation modal interrupts the workflow, dismiss or confirm it cleanly without clicking stale coordinates."
+    )
+    ling_ids = [int(i) for i in tokenizer.encode(ling_text, add_special_tokens=False)]
+    ling_t = torch.tensor([ling_ids], dtype=torch.long, device=embed_device)
+    ling_mres = compute_sparse_mrope_positions(ling_ids, None, grid_hw=grid_hw, mode="full_canvas")
+    ling_emb = embed_layer(ling_t)
+    with torch.inference_mode():
+        l_real_ling, _ = _forward_lm_with_embeds(
+            model=model,
+            inputs_embeds=ling_emb,
+            attention_mask=torch.ones_like(ling_t),
+            position_ids=ling_mres.position_ids.unsqueeze(1).to(embed_device),
+            ple_input_ids=ling_mres.ple_input_ids.unsqueeze(0).to(embed_device),
+            cache=None,
+            use_cache=False,
+        )
+        l_eos_ling, _ = _forward_lm_with_embeds(
+            model=model,
+            inputs_embeds=ling_emb,
+            attention_mask=torch.ones_like(ling_t),
+            position_ids=ling_mres.position_ids.unsqueeze(1).to(embed_device),
+            ple_input_ids=torch.full_like(ling_t, eos_id),
+            cache=None,
+            use_cache=False,
+        )
+    ling_targets = ling_t[0, 1:]
+    ling_nll_real = float(F.cross_entropy(l_real_ling[0, :-1].float(), ling_targets).item())
+    ling_nll_eos = float(F.cross_entropy(l_eos_ling[0, :-1].float(), ling_targets).item())
+
     return {
         "model_path": model_path,
         "num_trials": num_trials,
+        "num_keyframes": num_keyframes,
         "qsa_16k_recall": qsa_recall,
         "dense_control_recall": dense_recall,
         "recall_drop": drop,
@@ -279,6 +325,9 @@ def evaluate_g1_g1b(
         "g1b_ple_real_mean_nll": float(np.mean(ple_real_nlls)),
         "g1b_ple_eos_mean_nll": float(np.mean(ple_eos_nlls)),
         "g1b_ple_delta_nll": float(np.mean(ple_eos_nlls) - np.mean(ple_real_nlls)),
+        "g1b_linguistic_ple_real_nll": ling_nll_real,
+        "g1b_linguistic_ple_eos_nll": ling_nll_eos,
+        "g1b_linguistic_ple_delta_nll": ling_nll_eos - ling_nll_real,
         "incremental_logit_parity": parity_report,
     }
 
@@ -287,7 +336,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 0 Gate G1 & G1b: QSA Recall + PLE/Cache Parity")
     parser.add_argument("--model", required=True, help="Local Qwen4-35B-A3B model path")
     parser.add_argument("--num-trials", type=int, default=20)
-    parser.add_argument("--num-keyframes", type=int, default=10)
+    parser.add_argument("--num-keyframes", type=int, default=18)
     parser.add_argument("--num-overwrites", type=int, default=4)
     parser.add_argument("--output-json", type=Path, required=True)
     args = parser.parse_args()

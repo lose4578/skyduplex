@@ -165,13 +165,16 @@ class SyncCompactor:
         if not (soft_ready or goal_switch_ready):
             return (False, "")
 
+        # Soft compaction must NEVER interrupt an open `<think>`/`<|say|>`/`<|act|>` block;
+        # only `hard_watermark` above may preempt mid-block (preserving `unclosed_tail_text`).
+        if not is_safe_point:
+            return (False, "")
+
         if incoming_keyframe:
             return (True, "soft_incoming_keyframe")
-        if is_safe_point:
-            if goal_switch_ready and not soft_ready:
-                return (True, "goal_switch_stale_keyframes")
-            return (True, "soft_safe_point")
-        return (False, "")
+        if goal_switch_ready and not soft_ready:
+            return (True, "goal_switch_stale_keyframes")
+        return (True, "soft_safe_point")
 
     def build_prefix(
         self,

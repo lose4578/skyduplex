@@ -17,6 +17,40 @@ from skydive.cache.schema import IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, CachedSample
 from skydive.train.swift_hooks import scatter_offline_visual_embeds
 
 
+def build_packed_block_causal_mask(
+    seq_idx: torch.Tensor,
+    attention_mask: torch.Tensor | None = None,
+    *,
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Construct an exact 4D block-diagonal causal mask ``[B, 1, L, L]`` from ``seq_idx``.
+
+    Prevents ALL cross-sample attention leakage in packed 16K rows under SDPA/eager backends
+    (P0-2). For padded query rows (``attention_mask == 0``), enables diagonal self-attention
+    so softmax never divides by zero / emits NaN gradients while ``loss_weights == 0`` masks loss.
+    """
+    if seq_idx.ndim != 2:
+        raise ValueError(f"Expected seq_idx of shape [B, L], got {tuple(seq_idx.shape)}")
+    B, L = seq_idx.shape
+    device = seq_idx.device
+    same_sample = seq_idx[:, :, None] == seq_idx[:, None, :]  # [B, L, L]
+    causal = torch.tril(torch.ones((L, L), dtype=torch.bool, device=device)).unsqueeze(0)
+    if attention_mask is not None:
+        valid = attention_mask.to(device=device).bool()  # [B, L]
+        valid_q = valid[:, :, None]
+        valid_k = valid[:, None, :]
+        eye = torch.eye(L, dtype=torch.bool, device=device).unsqueeze(0)
+        allow = (same_sample & causal & valid_q & valid_k) | ((~valid_q) & eye)
+    else:
+        allow = same_sample & causal
+
+    mask_4d = allow.unsqueeze(1)  # [B, 1, L, L] bool
+    if dtype is not None and dtype.is_floating_point:
+        min_val = torch.finfo(dtype).min
+        return torch.where(mask_4d, torch.zeros((), dtype=dtype, device=device), torch.full((), min_val, dtype=dtype, device=device))
+    return mask_4d
+
+
 class SkydiveOfflineCollator:
     """Collates CachedSample or PackedSequence items into training batches for ms-swift.
 
@@ -49,6 +83,12 @@ class SkydiveOfflineCollator:
 
     def _normalize_item(self, item: CachedSample | PackedSequence) -> dict[str, Any]:
         if isinstance(item, PackedSequence):
+            L = int(item.input_ids.shape[0])
+            s3_m = (
+                item.s3_fork_mask
+                if item.s3_fork_mask is not None
+                else torch.zeros(L, dtype=torch.bool)
+            )
             return {
                 "input_ids": item.input_ids,
                 "position_ids": item.position_ids,
@@ -59,6 +99,8 @@ class SkydiveOfflineCollator:
                 "max_seqlen": item.max_seqlen,
                 "has_s3": item.has_s3,
                 "has_regular": item.has_regular,
+                "s3_fork_mask": s3_m,
+                "buckets": list(item.buckets),
             }
         if isinstance(item, CachedSample):
             sample = item
@@ -69,6 +111,10 @@ class SkydiveOfflineCollator:
             lw = sample.loss_weights.clone()
             lw[0] = 0.0
             is_s3 = bool(sample.meta.has_s3_downweighted_tokens or sample.meta.is_s3_fork)
+            s3_m = torch.zeros(L, dtype=torch.bool)
+            for fi in sample.meta.s3_fork_token_indices:
+                if 0 < int(fi) < L:
+                    s3_m[int(fi)] = True
             return {
                 "input_ids": sample.input_ids,
                 "position_ids": sample.position_ids,
@@ -79,6 +125,8 @@ class SkydiveOfflineCollator:
                 "max_seqlen": L,
                 "has_s3": is_s3,
                 "has_regular": not is_s3,
+                "s3_fork_mask": s3_m,
+                "buckets": [sample.meta.bucket],
             }
         raise TypeError(f"Unsupported item type for SkydiveOfflineCollator: {type(item).__name__}")
 
@@ -112,6 +160,9 @@ class SkydiveOfflineCollator:
         position_ids = torch.zeros((4, batch_size, max_len), dtype=torch.int64)
         loss_weights = torch.zeros((batch_size, max_len), dtype=torch.float32)
         attention_mask = torch.zeros((batch_size, max_len), dtype=torch.int64)
+        seq_idx = torch.zeros((batch_size, max_len), dtype=torch.int32)
+        s3_fork_mask = torch.zeros((batch_size, max_len), dtype=torch.bool)
+        row_buckets: list[list[str]] = []
 
         vis_chunks: list[torch.Tensor] = []
         unpadded_cu_parts: list[int] = [0]
@@ -120,6 +171,7 @@ class SkydiveOfflineCollator:
         unpadded_offset = 0
         padded_offset = 0
         has_row_padding = False
+        has_multi_packed_seqs = False
 
         for b_idx, it in enumerate(norm_items):
             L = lengths[b_idx]
@@ -128,20 +180,31 @@ class SkydiveOfflineCollator:
             position_ids[:, b_idx, :L] = it["position_ids"]
             loss_weights[b_idx, :L] = it["loss_weights"]
             attention_mask[b_idx, :L] = 1
+            s3_fork_mask[b_idx, :L] = it["s3_fork_mask"]
+            row_buckets.append(it["buckets"])
 
             vis = it["visual_embeds"]
             if vis.shape[0] > 0:
                 vis_chunks.append(vis.to(dtype=torch.bfloat16))
 
             sub_cu = it["cu_seqlens"].tolist()
+            n_sub = max(1, len(sub_cu) - 1)
+            if n_sub > 1:
+                has_multi_packed_seqs = True
+            for seg_i in range(n_sub):
+                s_start = int(sub_cu[seg_i])
+                s_end = int(sub_cu[seg_i + 1])
+                seq_idx[b_idx, s_start:s_end] = seg_i
             for endpoint in sub_cu[1:]:
                 unpadded_cu_parts.append(unpadded_offset + int(endpoint))
                 padded_cu_parts.append(padded_offset + int(endpoint))
             unpadded_offset += L
             if L < max_len:
                 has_row_padding = True
-                # Isolate trailing pad tokens into their own masked (loss_weight=0) segment
+                # Isolate trailing pad tokens into their own strictly monotonic segment id (n_sub)
+                seq_idx[b_idx, L:max_len] = n_sub
                 padded_cu_parts.append(padded_offset + max_len)
+                max_sub_seqlen = max(max_sub_seqlen, max_len - L)
             padded_offset += max_len
             max_sub_seqlen = max(max_sub_seqlen, int(it["max_seqlen"]))
 
@@ -167,6 +230,10 @@ class SkydiveOfflineCollator:
         if batch_size == 1 or not has_row_padding:
             cu_seqlens: torch.Tensor | None = torch.tensor(padded_cu_parts, dtype=torch.int32)
             assert int(cu_seqlens[-1].item()) == batch_size * max_len
+            if cu_seqlens.numel() >= 2:
+                exact_max_seg = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+                max_sub_seqlen = max(max_sub_seqlen, exact_max_seg)
+                assert max_sub_seqlen >= exact_max_seg
         else:
             cu_seqlens = None
 
@@ -176,12 +243,16 @@ class SkydiveOfflineCollator:
             "loss_weights": loss_weights,
             "ple_input_ids": ple_input_ids,
             "attention_mask": attention_mask,
+            "seq_idx": seq_idx,
+            "s3_fork_mask": s3_fork_mask,
             "visual_embeds": visual_embeds,
             "cu_seqlens": cu_seqlens,
             "unpadded_cu_seqlens": torch.tensor(unpadded_cu_parts, dtype=torch.int32),
             "max_seqlen": max_sub_seqlen,
             "has_s3": has_s3,
             "has_regular": has_regular,
+            "has_multi_packed_seqs": has_multi_packed_seqs,
+            "buckets": row_buckets,
         }
         return batch
 

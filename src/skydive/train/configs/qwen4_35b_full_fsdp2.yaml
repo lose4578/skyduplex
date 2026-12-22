@@ -1,0 +1,115 @@
+# Full-Parameter SFT (NO LoRA) via PyTorch FSDP2 for Native BF16 Qwen/Qwen4-35B-A3B
+# 16x 80 GB GPUs (1,280 GB VRAM total, RDMA):
+#   - Drops online visual (~0.5B) + MTP (~1.0B) via Hook 1
+#   - Keeps 20B ngram_embedding frozen in shared read-only /dev/shm mmap CPU pinned RAM via Hook 4c (outside FSDP2)
+#   - Shards all ~35B trainable LLM params across 16 GPUs with FP32 master weights (~8.75 GB/GPU) +
+#     FP32 AdamW (~17.5 GB/GPU) + BF16 forward/backward MixedPrecisionPolicy (~54.6 GB / 80 GB per GPU)
+#   - Accelerators: native grouped_mm + sparse logits_to_keep + Liger SwiGLU + FSDP2 prefetch
+#   - Native Qwen4 4-tier reasoning_effort (off/low/high/xhigh, tight <think></think>)
+#   - Zero ULP underflow, QSA sdpa compression mask + dilated seq_idx conv1d/PLE + cu_seq_lens_q fla
+#   - Hook 4b native Qwen4 Switch-Transformer aux router load-balancing loss (router_aux_loss_coef=0.001)
+# Path placeholders (${SKY_OSS_CKPT}, ${SKY_OSS_DATA}, ${SKY_LOG_DIR}) expand via SFTConfig.from_yaml()
+# with portable defaults (./checkpoints, ./data, ./logs).
+stage: sft_v2
+run_name: skydive_qwen4_35b_full_fsdp2
+model_path: ${SKY_OSS_CKPT}/models/Qwen4-35B-A3B
+output_dir: ${SKY_OSS_CKPT}/sft_v2/qwen4_35b_full_fsdp2
+live_log_dir: ${SKY_LOG_DIR}/live_qwen4_35b_full_fsdp2
+train_mode: full
+trainer_backend: torch_fsdp2
+allow_research_only: true
+enforce_clean_base_for_v2: true
+
+# Populated with all 21 d_llm=2048 Qwen4 native caches (2-corner anchors + 1:1 streaming zoom & FDC)
+training_manifest: ${SKY_OSS_DATA}/vit_cache_qwen4_corners/qwen4_35b_full_corners_manifest.json
+expected_vit_model_id: Qwen/Qwen4-35B-A3B
+force_corner_anchors: true
+
+# Calibrated gradient weights (2-corner anchors + 1:1 streaming zoom/FDC + anti-wait-bias rebalance)
+bucket_loss_scales:
+  # Group 1: Streaming / Interactive / Proactive / Memory / Zoom / Chat / ShowUI
+  bucket1_farm: 8.5
+  b1_composite_ops_v1: 10.0
+  tier_b_deep_think_b1: 6.5
+  ablation_c_s4_c2: 6.5
+  bucket2_onestreamer: 10.0
+  bucket4_showui: 3.5
+  tier_b_deep_think_desktop: 2.5
+  zoom_foveation_pack_v1: 8.0
+  full_duplex_chat_pack_v1: 1.0
+  # Group 2: Static Real-OS & Grounding/Docs (<tool_call> JSON, ALL 1.0x repeat)
+  bucket3_agentnet: 0.85
+  tier_b_os_atlas: 0.55
+  tier_b_os_atlas_extra_turns: 0.55
+  tier_b_jedi: 0.45
+  tier_b_uground_v1: 0.50
+  tier_b_uground_v1_g3b_hybrid: 0.10
+  bucket5_replay: 0.45
+
+scenario_loss_scales:
+  recovery_: 2.0
+  s3_fork_neg: 2.5
+  s3_fork_pos: 1.5
+  a1_: 4.0
+  a2_: 4.0
+  a3_: 4.0
+  b1_completion_narration: 4.0
+  b2_: 4.0
+  c_: 4.0
+b2r_wait_weight_scale: 0.06
+b2r_say_open_weight_scale: 1.5
+gui_wait_weight_scale: 0.25
+
+max_seq_len: 16384
+forbid_pure_s3_bins: true
+max_s3_fraction_per_bin: 0.50
+min_regular_per_batch: 1
+enforce_mixed_s3_batch: true
+pad_to_multiple_of: 4096
+
+think_drop_prob: 0.0
+empty_think_token_ids: []
+
+# 16x 80 GB GPUs RDMA FSDP2 -> global batch 16 x 16,384 = 262,144 tok/step
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 1
+num_train_epochs: 1.0
+max_steps: -1
+learning_rate: 1.0e-5
+weight_decay: 0.01
+warmup_ratio: 0.03
+lr_scheduler_type: cosine
+max_grad_norm: 1.0
+bf16: true
+gradient_checkpointing: true
+gradient_checkpointing_every_n: 1
+attn_implementation: sdpa
+experts_implementation: grouped_mm
+use_liger_kernel: true
+seed: 42
+
+# FSDP2 FP32 master weights + native FP32 AdamW (0% ULP underflow across all 35B params)
+fsdp2_fp32_master_weights: true
+fsdp2_reshard_after_forward: true
+save_full_state_dict_on_checkpoints: true
+optimizer_mode: adamw_fp32
+promote_sensitive_fp32: true
+init_distinct_protocol_embeddings: true
+enforce_packed_isolation_check: true
+enforce_weight_update_check: true
+weight_check_step: 10
+logging_steps: 20
+save_steps: 2500
+save_total_limit: 1
+save_trainer_state: false
+dataloader_num_workers: 2
+
+# Hooks 1-4 (CPU-pinned 20B PLE outside FSDP2 + native router aux loss + router entropy monitor)
+drop_visual: true
+drop_mtp: true
+strict_4d_position_ids: true
+pass_ple_input_ids: true
+offload_ple_to_cpu_pinned: true
+monitor_router_entropy: true
+router_top_k: 8
+router_aux_loss_coef: 0.001
