@@ -643,12 +643,16 @@ class _TokenModeTracker:
 
 def _force_compact_transformers_session(session: Any) -> Tuple[bool, int, int]:
     """Force synchronous 5-section 16K compaction on a `StreamSession` / `StatefulSessionRunner`."""
+    if hasattr(session, "compact") and callable(session.compact):
+        try:
+            ok = session.compact(reason="manual_control")
+        except TypeError:
+            ok = session.compact()
+        compacted = True if ok is None else bool(ok)
+        return compacted, int(getattr(session, "kv_len", 0)), int(getattr(session, "compaction_count", 0))
+
     runner = getattr(session, "runner", None)
     if runner is None:
-        if hasattr(session, "compact") and callable(session.compact):
-            ok = session.compact()
-            compacted = True if ok is None else bool(ok)
-            return compacted, int(getattr(session, "kv_len", 0)), int(getattr(session, "compaction_count", 0))
         return False, int(getattr(session, "kv_len", 0)), int(getattr(session, "compaction_count", 0))
 
     if hasattr(runner, "compact_now") and callable(runner.compact_now):

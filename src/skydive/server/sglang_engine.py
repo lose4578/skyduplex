@@ -534,6 +534,8 @@ class SGLangSessionEngine:
         self._next_ack_id: int = 1
         self.last_note: str = ""
         self.compaction_count: int = 0
+        self._pending_compacted: bool = False
+        self._pending_compaction_ms: float = 0.0
         self.kv_len: int = 0
         self.stale_keyframes: int = 0
         self.has_active_keyframe: bool = False
@@ -650,6 +652,8 @@ class SGLangSessionEngine:
         self._next_ack_id = 1
         self.last_note = ""
         self.compaction_count = 0
+        self._pending_compacted = False
+        self._pending_compaction_ms = 0.0
         self.kv_len = 0
         self.stale_keyframes = 0
         self.has_active_keyframe = False
@@ -693,11 +697,14 @@ class SGLangSessionEngine:
         if had_prior_goal and self._latest_frame_b64 is not None:
             should_comp, comp_reason = self._should_compact(incoming_keyframe=False, goal_switched=True)
             if should_comp:
-                self.compact(
+                comp_ok, comp_ms = self.compact(
                     latest_frame_b64=self._latest_frame_b64,
                     timestamp_s=ts,
                     reason=comp_reason,
                 )
+                if comp_ok:
+                    self._pending_compacted = True
+                    self._pending_compaction_ms += comp_ms
         self.silence.push_goal(text)
         ts_str = format_timestamp(ts)
         self.dialogue_history.append(f"{ts_str} User: {text}")
@@ -851,8 +858,8 @@ class SGLangSessionEngine:
         self.stale_keyframes = 0
         self.compaction_count += 1
         self.kv_len = self._estimate_tokens()
-        self.compactor.metrics.record_compaction(self.kv_len)
         compaction_ms = (time.perf_counter() - t0) * 1000.0
+        self.compactor.metrics.record_compaction(self.kv_len, compaction_ms=compaction_ms)
         return True, compaction_ms
 
     # ------------------------------------------------------------------
@@ -984,8 +991,10 @@ class SGLangSessionEngine:
         )
         dense_tokens = self.grid_hw[0] * self.grid_hw[1]
 
-        compacted = False
-        compaction_ms = 0.0
+        compacted = self._pending_compacted
+        compaction_ms = self._pending_compaction_ms
+        self._pending_compacted = False
+        self._pending_compaction_ms = 0.0
         sent_image = False
 
         if changed:
@@ -997,12 +1006,15 @@ class SGLangSessionEngine:
             # Check proactive 5-section compaction before appending another full keyframe.
             should_comp, comp_reason = self._should_compact(incoming_keyframe=True)
             if should_comp and self.has_active_keyframe:
-                compacted, compaction_ms = self.compact(
+                pre_ok, pre_ms = self.compact(
                     latest_frame_b64=frame_b64,
                     latest_tile_means=tile_means,
                     timestamp_s=ts,
                     reason=comp_reason,
                 )
+                if pre_ok:
+                    compacted = True
+                    compaction_ms += pre_ms
             else:
                 ts_str = format_timestamp(ts)
                 self._prompt_text += f"{ts_str}{VISION_START_TOKEN}{IMAGE_PAD_TOKEN}{VISION_END_TOKEN}"

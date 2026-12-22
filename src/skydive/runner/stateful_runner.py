@@ -468,6 +468,8 @@ class StatefulSessionRunner:
         self.completed_goals: List[str] = []
         self.dialogue_history: List[str] = []
         self.active_zoom_bbox: Optional[Tuple[float, float, float, float]] = None
+        self.last_ingest_compacted: bool = False
+        self.last_ingest_compaction_ms: float = 0.0
 
     def _get_embed_layer(self) -> nn.Module:
         if hasattr(self.model, "get_input_embeddings"):
@@ -545,6 +547,8 @@ class StatefulSessionRunner:
         self.completed_goals.clear()
         self.dialogue_history.clear()
         self.active_zoom_bbox = None
+        self.last_ingest_compacted = False
+        self.last_ingest_compaction_ms = 0.0
         self.last_timestamp_sec = float(timestamp_sec)
         self.cursor.reset()
         self.gate.reset()
@@ -678,6 +682,7 @@ class StatefulSessionRunner:
         note_text: Optional[str] = None,
     ) -> CompactedPrefix:
         """Rebuild the 5-section prefix with `s = 0` M-RoPE reset and re-prefill live KV/DeltaNet state."""
+        t0 = time.perf_counter()
         resolved_note = note_text
         if resolved_note is None and self.compactor.config.uses_model_generated_note:
             resolved_note = self.generate_compaction_note()
@@ -724,7 +729,9 @@ class StatefulSessionRunner:
             visual_embeds=prefix.visual_embeds,
             reset_cache=True,
         )
-        self.compactor.metrics.record_compaction(len(prefix.token_ids))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        prefix.compaction_ms = elapsed_ms
+        self.compactor.metrics.record_compaction(len(prefix.token_ids), compaction_ms=elapsed_ms)
         return prefix
 
     def compact_now(
@@ -910,20 +917,24 @@ class StatefulSessionRunner:
         self.last_seen_frame_embeds = frame_embeds.detach().clone()
 
         if not decision.has_visual_update:
+            self.last_ingest_compacted = False
+            self.last_ingest_compaction_ms = 0.0
             return (decision, None, False)
 
         # Global visual update supersedes any active zoom crop canvas.
         self.active_zoom_bbox = None
         self.silence.on_real_event()
 
-        # Check soft/hard compaction with incoming keyframe before appending.
-        if decision.is_keyframe:
+        # Check soft/hard compaction with incoming keyframe (or hard watermark on sparse dirty frames) before appending.
+        if decision.is_keyframe or self.seq_len >= self.compactor.config.hard_watermark_tokens:
             compacted = self.maybe_compact(
                 latest_frame_embeds=frame_embeds,
                 timestamp_sec=timestamp_sec,
-                incoming_keyframe=True,
+                incoming_keyframe=decision.is_keyframe,
             )
             if compacted is not None:
+                self.last_ingest_compacted = True
+                self.last_ingest_compaction_ms = float(compacted.compaction_ms)
                 compacted_tick = TickSegment(
                     tick_type="compaction_keyframe",
                     timestamp_sec=timestamp_sec,
@@ -943,6 +954,8 @@ class StatefulSessionRunner:
             is_keyframe=decision.is_keyframe,
         )
         self.ingest_tick(tick, visual_embeds=decision.visual_embeds)
+        self.last_ingest_compacted = False
+        self.last_ingest_compaction_ms = 0.0
         return (decision, tick, False)
 
     def ingest_frame(
@@ -1002,12 +1015,15 @@ class StatefulSessionRunner:
                     dirty_ratio=0.0,
                     needs_confirm_frame=False,
                 )
-                hb_tick = (
-                    self.ingest_wait_heartbeat(timestamp_sec)
-                    if emit_heartbeat_if_clean
-                    else None
-                )
-                return (clean_dec, hb_tick, False)
+                hb_tick: Optional[TickSegment] = None
+                hb_compacted = False
+                if emit_heartbeat_if_clean:
+                    hb_tick = self.ingest_wait_heartbeat(timestamp_sec)
+                    hb_compacted = self.last_ingest_compacted
+                else:
+                    self.last_ingest_compacted = False
+                    self.last_ingest_compaction_ms = 0.0
+                return (clean_dec, hb_tick, hb_compacted)
 
         encode_kwargs: Dict[str, Any] = {
             "preset": eff_preset,
@@ -1045,6 +1061,7 @@ class StatefulSessionRunner:
                     self._last_belief_rgb[y0:y1, x0:x1] = cur_rgb[y0:y1, x0:x1]
         if not decision.has_visual_update and not compacted and emit_heartbeat_if_clean:
             tick = self.ingest_wait_heartbeat(timestamp_sec)
+            compacted = self.last_ingest_compacted
         return (decision, tick, compacted)
 
     def ingest_wait_heartbeat(self, timestamp_sec: float) -> TickSegment:
@@ -1052,8 +1069,15 @@ class StatefulSessionRunner:
         self.last_timestamp_sec = float(timestamp_sec)
         tick = build_wait_heartbeat_tick(timestamp_sec, self.tokenizer)
         self.ingest_tick(tick)
+        compacted_prefix: Optional[CompactedPrefix] = None
         if self.last_seen_frame_embeds is not None and self.is_safe_point:
-            self.maybe_compact(self.last_seen_frame_embeds, timestamp_sec=timestamp_sec)
+            compacted_prefix = self.maybe_compact(
+                self.last_seen_frame_embeds, timestamp_sec=timestamp_sec
+            )
+        self.last_ingest_compacted = compacted_prefix is not None
+        self.last_ingest_compaction_ms = (
+            float(compacted_prefix.compaction_ms) if compacted_prefix is not None else 0.0
+        )
         return tick
 
     def ingest_user_input(
@@ -1065,6 +1089,7 @@ class StatefulSessionRunner:
     ) -> TickSegment:
         """Append a streaming user-input tick, optionally pushing onto verbatim goal stack and compacting on goal switch."""
         self.last_timestamp_sec = float(timestamp_sec)
+        compacted_prefix: Optional[CompactedPrefix] = None
         if push_goal:
             had_prior_goal = len(self.silence.goal_stack) > 0
             if (
@@ -1074,7 +1099,7 @@ class StatefulSessionRunner:
             ):
                 # Compact PRIOR state before recording/appending the incoming live user utterance
                 # so the new utterance ALWAYS lands as the active trailing tick right after Section 5!
-                self.maybe_compact(
+                compacted_prefix = self.maybe_compact(
                     latest_frame_embeds=self.last_seen_frame_embeds,
                     timestamp_sec=timestamp_sec,
                     goal_switched=True,
@@ -1082,6 +1107,10 @@ class StatefulSessionRunner:
             self.silence.push_goal(user_text)
         else:
             self.silence.on_real_event()
+        self.last_ingest_compacted = compacted_prefix is not None
+        self.last_ingest_compaction_ms = (
+            float(compacted_prefix.compaction_ms) if compacted_prefix is not None else 0.0
+        )
         self.dialogue_history.append(f"{format_timestamp(timestamp_sec)} User: {user_text}")
         tick = build_user_input_tick(timestamp_sec, user_text, self.tokenizer)
         self.ingest_tick(tick)
@@ -1439,17 +1468,14 @@ class StatefulSessionRunner:
             and self.is_safe_point
             and self.last_seen_frame_embeds is not None
         ):
-            t_comp = time.perf_counter()
             with torch.inference_mode(False):
-                compacted_now = (
-                    self.maybe_compact(
-                        latest_frame_embeds=self.last_seen_frame_embeds,
-                        timestamp_sec=self.last_timestamp_sec,
-                    )
-                    is not None
+                compacted_prefix = self.maybe_compact(
+                    latest_frame_embeds=self.last_seen_frame_embeds,
+                    timestamp_sec=self.last_timestamp_sec,
                 )
-            if compacted_now:
-                compaction_ms = (time.perf_counter() - t_comp) * 1000.0
+            if compacted_prefix is not None:
+                compacted_now = True
+                compaction_ms = float(compacted_prefix.compaction_ms)
 
         return MicroTurnOutput(
             generated_ids=generated_ids,

@@ -1143,6 +1143,8 @@ class LocalGGUFBackend(MacAgentBackend):
         self._stale_keyframes: int = 0
         self._keyframes_since_compact: int = 0
         self.compaction_count: int = 0
+        self._pending_compacted: bool = False
+        self._pending_compaction_ms: float = 0.0
         self._last_image: Optional[Image.Image] = None
         self._last_timestamp_s: float = 0.0
         self._active_zoom_bbox: Optional[Tuple[float, float, float, float]] = None
@@ -1296,6 +1298,7 @@ class LocalGGUFBackend(MacAgentBackend):
         timestamp_s: float,
     ) -> Tuple[Optional[str], Optional[int]]:
         """Rebuild the 5-section prefix around ``anchor_image`` and sync ``GridPixelGate``."""
+        t0 = time.perf_counter()
         self.compaction_count += 1
         self._stale_keyframes = 0
         self._keyframes_since_compact = 1 if anchor_image is not None else 0
@@ -1326,7 +1329,8 @@ class LocalGGUFBackend(MacAgentBackend):
 
         dense_vis = self.grid_hw[0] * self.grid_hw[1]
         self._estimated_tokens = self._estimate_text_tokens(prefix) + (dense_vis if b64_jpeg else 0)
-        self.compactor.metrics.record_compaction(self._estimated_tokens)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.compactor.metrics.record_compaction(self._estimated_tokens, compaction_ms=elapsed_ms)
         return b64_jpeg, img_id
 
     def connect(
@@ -1362,6 +1366,8 @@ class LocalGGUFBackend(MacAgentBackend):
         self._stale_keyframes = 0
         self._keyframes_since_compact = 0
         self.compaction_count = 0
+        self._pending_compacted = False
+        self._pending_compaction_ms = 0.0
         self._last_image = None
         self._last_timestamp_s = 0.0
         self._active_zoom_bbox = None
@@ -1563,8 +1569,10 @@ class LocalGGUFBackend(MacAgentBackend):
         self._last_timestamp_s = float(timestamp_s)
 
         dense_vis = self.grid_hw[0] * self.grid_hw[1]
-        compacted = False
-        compaction_ms = 0.0
+        compacted = self._pending_compacted
+        compaction_ms = self._pending_compaction_ms
+        self._pending_compacted = False
+        self._pending_compaction_ms = 0.0
         b64_jpeg: Optional[str] = None
         img_id: Optional[int] = None
         vis_tokens_fed = 0
@@ -1586,7 +1594,7 @@ class LocalGGUFBackend(MacAgentBackend):
         if should_compact_now:
             t_comp = time.perf_counter()
             b64_jpeg, img_id = self._perform_compaction(resized, timestamp_s)
-            compaction_ms = (time.perf_counter() - t_comp) * 1000.0
+            compaction_ms += (time.perf_counter() - t_comp) * 1000.0
             compacted = True
             vis_tokens_fed = dense_vis
             self.silence.on_real_event()
@@ -1762,8 +1770,10 @@ class LocalGGUFBackend(MacAgentBackend):
 
         # Check hard-watermark compaction BEFORE appending the zoom observation so compaction
         # never erases the active zoom crop from `_prompt_history` / `_multimodal_data`!
-        compacted = False
-        compaction_ms = 0.0
+        compacted = self._pending_compacted
+        compaction_ms = self._pending_compaction_ms
+        self._pending_compacted = False
+        self._pending_compaction_ms = 0.0
         should_hard, hard_reason = self.compactor.should_compact(
             seq_len=self._estimated_tokens + incoming_zoom_tokens,
             is_safe_point=True,
@@ -1978,7 +1988,10 @@ class LocalGGUFBackend(MacAgentBackend):
                 goal_switched=True,
             )
             if should_comp:
+                t_comp = time.perf_counter()
                 self._perform_compaction(self._last_image, timestamp_s)
+                self._pending_compacted = True
+                self._pending_compaction_ms += (time.perf_counter() - t_comp) * 1000.0
         self.silence.push_goal(cleaned)
         ts_str = format_timestamp(timestamp_s)
         self.dialogue_history.append(f"{ts_str} User: {cleaned}")

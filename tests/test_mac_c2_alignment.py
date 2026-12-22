@@ -1175,6 +1175,218 @@ def test_verifier_audit_101_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert 248079 not in pref.token_ids  # injected <|act|> blocked via split_special_tokens=True!
 
 
+def test_compaction_telemetry_propagation_all_paths() -> None:
+    """#208 regression suite: every compaction call site cleanly propagates compacted=True & compaction_ms > 0
+    (excluding ViT encode time) through StatefulSessionRunner -> StreamSession -> BackendTurn,
+    as well as LocalGGUFBackend and SGLangSessionEngine out-of-band user input compaction."""
+    import time as _time
+    from types import SimpleNamespace
+    from skydive.session import SkyDuplex
+
+    class _ProtoTok:
+        eos_token_id = 999
+        additional_special_tokens: List[str] = []
+
+        def __init__(self) -> None:
+            self._v = {
+                "<|say|>": 248077, "<|/say|>": 248078, "<|act|>": 248079, "<|/act|>": 248080,
+                "<note>": 248081, "</note>": 248082, "<|wait|>": 248083, "<|sleep|>": 248084,
+                "<think>": 248068, "</think>": 248069, "<|im_end|>": 999,
+            }
+            self._inv = {v: k for k, v in self._v.items()}
+
+        def get_vocab(self) -> dict[str, int]:
+            return dict(self._v)
+
+        def __len__(self) -> int:
+            return DEFAULT_QWEN_VOCAB_SIZE
+
+        def encode(self, text: str, add_special_tokens: bool = False, **_: Any) -> List[int]:
+            return [self._v[text]] if text in self._v else [10 + (ord(c) % 40) for c in text] or [10]
+
+        def decode(self, ids: Sequence[int], skip_special_tokens: bool = False) -> str:
+            return "".join(self._inv.get(int(i), "x") for i in ids)
+
+    class _WaitOrActLM(nn.Module):
+        def __init__(self, next_tok_id: int = 248083) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(DEFAULT_QWEN_VOCAB_SIZE, 8)
+            self.next_tok_id = next_tok_id
+            self.config = SimpleNamespace(vocab_size=DEFAULT_QWEN_VOCAB_SIZE, hidden_size=8)
+
+        def get_input_embeddings(self) -> nn.Module:
+            return self.emb
+
+        def forward(self, inputs_embeds: torch.Tensor, past_key_values: Any = None, **_: Any) -> Any:
+            b, l, _ = inputs_embeds.shape
+            logits = torch.full((b, l, DEFAULT_QWEN_VOCAB_SIZE), -10.0)
+            logits[:, -1, self.next_tok_id] = 10.0
+            return SimpleNamespace(logits=logits, past_key_values=(past_key_values or 0) + 1)
+
+    class _SlowStaticViT:
+        def __init__(self, sleep_s: float = 0.0) -> None:
+            self.sleep_s = sleep_s
+            self.calls = 0
+
+        def reset_pregate(self) -> None:
+            pass
+
+        def encode_frame(self, frame: Any, **_: Any) -> torch.Tensor:
+            self.calls += 1
+            if self.sleep_s > 0:
+                _time.sleep(self.sleep_s)
+            arr = np.asarray(frame.convert("RGB"), dtype=np.float32)
+            h_m, w_m = arr.shape[0] // 32, arr.shape[1] // 32
+            cell_mean = arr.reshape(h_m, 32, w_m, 32, 3).mean(axis=(1, 3)) / 255.0
+            out = torch.ones((h_m, w_m, 8), dtype=torch.float32)
+            out[:, :, :3] = torch.from_numpy(cell_mean) * 2.0 - 1.0
+            return out
+
+    tok = _ProtoTok()
+    pt = bind_protocol_tokens(tok)
+    img_a = Image.new("RGB", (256, 128), (40, 40, 40))
+
+    # 1. P1-34 pixel-pregate clean path -> ingest_wait_heartbeat() compacts ->
+    #    BackendTurn reports compacted=True & compaction_ms > 0 (and resets to False next turn!)
+    lm1 = _WaitOrActLM(next_tok_id=tok.eos_token_id)  # immediate EOS so decode_micro_turn does NOT compact!
+    vit1 = _SlowStaticViT(sleep_s=0.0)
+    agent1 = SkyDuplex.from_components(lm1, tok, pt, vit1)  # type: ignore[arg-type]
+    be1 = LocalPyTorchBackend(agent=agent1, target_size=(256, 128), ctx_size=2000, pixel_pregate_max_diff=2)
+    be1.connect(goal="Monitor screen", mode="gui")
+    t0 = be1.step_frame(img_a, 0.0)
+    assert t0.compacted is False and vit1.calls == 1
+    assert be1._session is not None
+    runner1 = be1._session.runner
+    # Force seq_len over 75% soft watermark (1500) BEFORE a clean P1-34 frame!
+    runner1.seq_len = max(runner1.seq_len, runner1.compactor.config.soft_watermark_tokens)
+    t1 = be1.step_frame(img_a, 1.0)
+    assert vit1.calls == 1  # confirmed P1-34 pixel-pregate skipped ViT!
+    assert runner1.last_ingest_compacted is True
+    assert runner1.last_ingest_compaction_ms > 0.0
+    assert t1.compacted is True
+    assert t1.compaction_ms > 0.0
+    assert t1.compaction_ms == pytest.approx(runner1.compactor.metrics.last_compaction_ms)
+    # Next turn below watermark resets cleanly to False / 0.0
+    t2 = be1.step_frame(img_a, 2.0)
+    assert t2.compacted is False and t2.compaction_ms == 0.0
+
+    # 2. Direct StatefulSessionRunner.ingest_frame() returns compacted=True on BOTH clean paths
+    runner_direct = StatefulSessionRunner(
+        _WaitOrActLM(next_tok_id=tok.eos_token_id),
+        tok,
+        pt,
+        vit=_SlowStaticViT(sleep_s=0.0),  # type: ignore[arg-type]
+        config=RunnerConfig(
+            grid_hw=(4, 8),
+            pixel_pregate_max_diff=2,
+            compaction_config=CompactionConfig(context_window=2000),
+        ),
+    )
+    runner_direct.start_session(initial_frame=img_a, timestamp_sec=0.0, user_goal="Goal A")
+    runner_direct.seq_len = runner_direct.compactor.config.soft_watermark_tokens
+    _, _, comp_pregate = runner_direct.ingest_frame(img_a, 1.0, emit_heartbeat_if_clean=True)
+    assert comp_pregate is True
+    assert runner_direct.last_ingest_compacted is True and runner_direct.last_ingest_compaction_ms > 0.0
+
+    # 3. Post-ViT clean path (pixel_pregate_max_diff=0, 40ms simulated ViT encode):
+    #    compaction_ms MUST strictly exclude ViT encode latency!
+    vit_slow = _SlowStaticViT(sleep_s=0.04)
+    agent_slow = SkyDuplex.from_components(_WaitOrActLM(next_tok_id=tok.eos_token_id), tok, pt, vit_slow)  # type: ignore[arg-type]
+    with agent_slow.session(goal="Goal slow", grid_hw=(4, 8), context_window=2000, pixel_pregate_max_diff=0) as sess_slow:
+        sess_slow.step(img_a, timestamp_sec=0.0)
+        assert vit_slow.calls == 1
+        sess_slow.runner.seq_len = sess_slow.runner.compactor.config.soft_watermark_tokens
+        res_slow = sess_slow.step(img_a, timestamp_sec=1.0)
+        assert vit_slow.calls == 2  # ViT ran (40ms), gate returned clean, heartbeat compacted
+        assert res_slow.compacted is True
+        assert 0.0 < res_slow.compaction_ms < 35.0  # strictly excludes 40ms ViT encode!
+
+    # 4. ingest_user_input() goal_switched path: BOTH inline step(user_input=...) AND out-of-band send_user_input()
+    lm_u = _WaitOrActLM(next_tok_id=tok.eos_token_id)
+    agent_u = SkyDuplex.from_components(lm_u, tok, pt, _SlowStaticViT())  # type: ignore[arg-type]
+    be_u = LocalPyTorchBackend(agent=agent_u, target_size=(256, 128), ctx_size=2000, pixel_pregate_max_diff=2)
+    be_u.connect(goal="Goal 1", mode="gui")
+    be_u.step_frame(img_a, 0.0)
+    assert be_u._session is not None
+    # 4a. Out-of-band send_user_input() compacts -> next step_frame() reports compacted=True & compaction_ms > 0
+    be_u._session.runner.seq_len = be_u._session.runner.compactor.config.soft_watermark_tokens
+    be_u.send_user_input("Goal 2", timestamp_s=1.0)
+    assert be_u._session.runner.last_ingest_compacted is True
+    assert be_u._session.runner.last_ingest_compaction_ms > 0.0
+    t_after_u = be_u.step_frame(img_a, 1.5)
+    assert t_after_u.compacted is True and t_after_u.compaction_ms > 0.0
+    t_next = be_u.step_frame(img_a, 2.0)
+    assert t_next.compacted is False and t_next.compaction_ms == 0.0
+    # 4b. Inline step(user_input=...) compacts (with emit_heartbeat_if_clean=False so only ingest_user_input compacts)
+    be_u._session.runner.seq_len = be_u._session.runner.compactor.config.soft_watermark_tokens
+    r_inline = be_u._session.step(img_a, timestamp_sec=3.0, user_input="Goal 3", emit_heartbeat_if_clean=False)
+    assert r_inline.compacted is True and r_inline.compaction_ms > 0.0
+
+    # 5. Post-turn decode_micro_turn() <|wait|> compaction + manual session.compact() delta consumption
+    lm_w = _WaitOrActLM(next_tok_id=pt.wait_id)
+    agent_w = SkyDuplex.from_components(lm_w, tok, pt, _SlowStaticViT())  # type: ignore[arg-type]
+    with agent_w.session(goal="Goal wait", grid_hw=(4, 8), context_window=2000, pixel_pregate_max_diff=2) as sess_w:
+        sess_w.step(img_a, timestamp_sec=0.0)
+        sess_w.runner.seq_len = sess_w.runner.compactor.config.soft_watermark_tokens
+        # emit_heartbeat_if_clean=False -> compaction triggers inside decode_micro_turn() on <|wait|>
+        r_wait = sess_w.step(img_a, timestamp_sec=1.0, emit_heartbeat_if_clean=False)
+        assert r_wait.compacted is True and r_wait.compaction_ms > 0.0
+        assert r_wait.compaction_ms == pytest.approx(sess_w.runner.compactor.metrics.last_compaction_ms)
+        # Explicit manual compact() consumes its own delta so next step() stays compacted=False
+        assert sess_w.compact() is True
+        r_after_manual = sess_w.step(img_a, timestamp_sec=2.0)
+        assert r_after_manual.compacted is False and r_after_manual.compaction_ms == 0.0
+
+    # 6. Hard-watermark sparse dirty frame in ingest_frame_embeds() compacts cleanly
+    runner_hw = StatefulSessionRunner(
+        _WaitOrActLM(next_tok_id=tok.eos_token_id),
+        tok,
+        pt,
+        config=RunnerConfig(
+            grid_hw=(4, 8),
+            compaction_config=CompactionConfig(context_window=2000),
+        ),
+    )
+    base_emb = torch.ones((4, 8, 8), dtype=torch.float32)
+    runner_hw.start_session(initial_frame_embeds=base_emb, timestamp_sec=0.0, user_goal="HW test")
+    sparse_emb = base_emb.clone()
+    sparse_emb[0, 0] = -1.0  # 1 quad dirty -> NOT a keyframe!
+    runner_hw.seq_len = runner_hw.compactor.config.hard_watermark_tokens
+    dec_hw, _, comp_hw = runner_hw.ingest_frame_embeds(sparse_emb, timestamp_sec=1.0)
+    assert dec_hw.is_keyframe is False
+    assert comp_hw is True
+    assert runner_hw.last_ingest_compacted is True and runner_hw.last_ingest_compaction_ms > 0.0
+
+    # 7. LocalGGUFBackend.send_user_input() compaction propagates to next step_frame()
+    gguf = LocalGGUFBackend(llama_url="http://127.0.0.1:1", ctx_size=1000, target_size=(256, 128))
+    gguf._maybe_launch_server = lambda: None  # type: ignore[method-assign]
+    gguf._wait_until_healthy = lambda: None  # type: ignore[method-assign]
+    gguf._discover_media_marker = lambda: "<__img__>"  # type: ignore[method-assign]
+    gguf.connect(goal="G1", mode="gui")
+    gguf._last_image = img_a
+    gguf._estimated_tokens = 800
+    gguf._infer_llama_completion = lambda prompt, **kw: ("<|wait|>", "<|wait|>", 300, 1.0)  # type: ignore[method-assign]
+    gguf.send_user_input("G2", timestamp_s=2.0)
+    t_g1 = gguf.step_frame(img_a, 2.5)
+    assert t_g1.compacted is True and t_g1.compaction_ms > 0.0
+    t_g2 = gguf.step_frame(img_a, 3.0)
+    assert t_g2.compacted is False and t_g2.compaction_ms == 0.0
+
+    # 8. SGLangSessionEngine.push_user_input() compaction propagates to next step()
+    eng = SGLangSessionEngine(SGLangConfig(context_window=1000, grid_hw=(4, 8), prefer_httpx=False))
+    eng.start_session(goal="G1", timestamp_s=0.0)
+    eng._latest_frame_b64 = "ZmFrZQ=="
+    eng.has_active_keyframe = True
+    eng.kv_len = 800
+    eng._call_sglang_generate = lambda **kw: ("<|wait|>", "<|wait|>", 300)  # type: ignore[method-assign]
+    eng.push_user_input("G2", timestamp_s=2.0)
+    s1 = eng.step(img_a, 2.5)
+    assert s1.compacted is True and s1.compaction_ms > 0.0
+    s2 = eng.step(img_a, 3.0)
+    assert s2.compacted is False and s2.compaction_ms == 0.0
+
+
+
 
 
 

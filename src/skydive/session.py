@@ -325,6 +325,22 @@ class StreamSession:
         self.cum_vis_dense: int = 0
         self._last_gate_decision: Optional[GateDecision] = None
         self._pre_act_embeds: Optional[torch.Tensor] = None
+        self._reported_compaction_count: int = 0
+        self._reported_compaction_ms: float = 0.0
+
+    def _consume_compaction_delta(self) -> Tuple[bool, float]:
+        """Return ``(compacted, compaction_ms)`` for all compactions since the last reported turn."""
+        metrics = self._runner.compactor.metrics
+        cur_count = int(metrics.compaction_count)
+        cur_ms = float(getattr(metrics, "total_compaction_ms", 0.0))
+        if cur_count < self._reported_compaction_count:
+            self._reported_compaction_count = 0
+            self._reported_compaction_ms = 0.0
+        compacted = cur_count > self._reported_compaction_count
+        delta_ms = max(0.0, cur_ms - self._reported_compaction_ms) if compacted else 0.0
+        self._reported_compaction_count = cur_count
+        self._reported_compaction_ms = cur_ms
+        return compacted, delta_ms
 
     def __enter__(self) -> "StreamSession":
         return self
@@ -391,8 +407,6 @@ class StreamSession:
         img = _normalize_image_input(frame)
         ts = self._resolve_timestamp(timestamp_sec)
 
-        compacted_ingest = False
-        ingest_compaction_ms = 0.0
         gate_decision: Optional[GateDecision] = None
 
         if not self._started:
@@ -411,9 +425,11 @@ class StreamSession:
                 user_input = None
 
             self._runner.start_session(timestamp_sec=ts, user_goal=initial_goal)
+            self._reported_compaction_count = 0
+            self._reported_compaction_ms = 0.0
             self._started = True
 
-            gate_decision, _, compacted_ingest = self._runner.ingest_frame(
+            gate_decision, _, _ = self._runner.ingest_frame(
                 img,
                 ts,
                 preset=self._preset,
@@ -434,10 +450,8 @@ class StreamSession:
                 # avoid injecting a new frame/heartbeat mid-block, clobbering active_zoom_bbox,
                 # or double-counting visual tokens from the previous tick.
                 gate_decision = None
-                compacted_ingest = False
             else:
-                t_ing = time.perf_counter()
-                gate_decision, _, compacted_ingest = self._runner.ingest_frame(
+                gate_decision, _, _ = self._runner.ingest_frame(
                     img,
                     ts,
                     preset=self._preset,
@@ -446,8 +460,6 @@ class StreamSession:
                     force_keyframe=force_keyframe,
                     emit_heartbeat_if_clean=(emit_heartbeat_if_clean and not resuming_open_block),
                 )
-                if compacted_ingest:
-                    ingest_compaction_ms = (time.perf_counter() - t_ing) * 1000.0
                 if user_input is not None:
                     self._runner.ingest_user_input(ts, user_input)
 
@@ -468,8 +480,13 @@ class StreamSession:
         )
 
         think, text, action_text = _extract_turn_fields(out, self._runner.config.coord_config)
-        compacted = bool(compacted_ingest or out.compacted)
-        compaction_ms = ingest_compaction_ms + float(getattr(out, "compaction_ms", 0.0))
+        delta_compacted, delta_compaction_ms = self._consume_compaction_delta()
+        compacted = bool(delta_compacted or out.compacted)
+        compaction_ms = (
+            delta_compaction_ms
+            if delta_compacted
+            else float(getattr(out, "compaction_ms", 0.0))
+        )
 
         if out.silence_transition is not None:
             if out.silence_transition.next_heartbeat_delay_sec is not None:
@@ -580,6 +597,14 @@ class StreamSession:
         else:
             next_wait_sec = self.next_wait_sec
 
+        delta_compacted, delta_compaction_ms = self._consume_compaction_delta()
+        compacted = bool(delta_compacted or out.compacted)
+        compaction_ms = (
+            delta_compaction_ms
+            if delta_compacted
+            else float(getattr(out, "compaction_ms", 0.0))
+        )
+
         return StepResult(
             timestamp_sec=ts,
             mode=out.mode,
@@ -590,9 +615,9 @@ class StreamSession:
             action=resolved_action,
             action_text=action_text,
             gate_decision=None,
-            compacted=bool(out.compacted),
+            compacted=compacted,
             decode_ms=float(out.decode_ms),
-            compaction_ms=float(getattr(out, "compaction_ms", 0.0)),
+            compaction_ms=compaction_ms,
             kv_len=self.kv_len,
             next_wait_sec=next_wait_sec,
         )
@@ -624,7 +649,9 @@ class StreamSession:
 
     def compact(self, *, reason: str = "manual_compact") -> bool:
         """Force synchronous 5-section compaction immediately on the underlying runner."""
-        return self._runner.compact_now(reason=reason) is not None
+        ok = self._runner.compact_now(reason=reason) is not None
+        self._consume_compaction_delta()
+        return ok
 
     @property
     def next_wait_sec(self) -> float:

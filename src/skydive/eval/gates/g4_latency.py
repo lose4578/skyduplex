@@ -145,6 +145,7 @@ def benchmark_g4_latency(
             runner.ingest_tick(tick, visual_embeds=v_emb)
         else:
             runner.ingest_wait_heartbeat(t_sec)
+            compacted = runner.last_ingest_compacted
 
         # Check safe-point synchronous compaction
         if not compacted:

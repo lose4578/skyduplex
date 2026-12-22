@@ -81,6 +81,8 @@ class CompactionMetrics:
     compaction_count: int = 0
     total_tokens_processed: int = 0
     recomputed_prefix_tokens: int = 0
+    total_compaction_ms: float = 0.0
+    last_compaction_ms: float = 0.0
 
     def reset(self) -> None:
         """Reset all compaction counters to zero for a new session."""
@@ -88,16 +90,21 @@ class CompactionMetrics:
         self.compaction_count = 0
         self.total_tokens_processed = 0
         self.recomputed_prefix_tokens = 0
+        self.total_compaction_ms = 0.0
+        self.last_compaction_ms = 0.0
 
     def record_append_tick(self, num_new_tokens: int) -> None:
         self.total_ticks += 1
         self.total_tokens_processed += int(num_new_tokens)
 
-    def record_compaction(self, new_prefix_tokens: int) -> None:
+    def record_compaction(self, new_prefix_tokens: int, compaction_ms: float = 0.0) -> None:
         self.total_ticks += 1
         self.compaction_count += 1
         self.total_tokens_processed += int(new_prefix_tokens)
         self.recomputed_prefix_tokens += int(new_prefix_tokens)
+        ms = max(0.0, float(compaction_ms))
+        self.total_compaction_ms += ms
+        self.last_compaction_ms = ms
 
     @property
     def zero_recompute_tick_ratio(self) -> float:
@@ -125,6 +132,7 @@ class CompactedPrefix:
     next_seq_pos: int
     reason: str
     section_token_counts: dict[str, int] = field(default_factory=dict)
+    compaction_ms: float = 0.0
 
 
 class SyncCompactor:
