@@ -35,7 +35,14 @@ from skydive.protocol.effort import (
     ReasoningEffort,
     validate_effort_for_model_family,
 )
-from skydive.protocol.ir import ActionStep, ActionType, CoordConfig, map_zoom_to_global, parse_action_text
+from skydive.protocol.ir import (
+    ActionStep,
+    ActionType,
+    CoordConfig,
+    map_zoom_to_global,
+    parse_action_text,
+    parse_streaming_tool_call,
+)
 from skydive.protocol.mrope import MRoPECursor, MRoPEMode, compute_sparse_mrope_positions
 from skydive.protocol.rendering import (
     DEFAULT_GUI_SYSTEM_PROMPT,
@@ -1470,6 +1477,21 @@ class StatefulSessionRunner:
             ):
                 self.clear_goals()
                 self.silence.mode = "sleep"
+        elif "<tool_call>" in gen_text and "</tool_call>" in gen_text and self.open_block is None:
+            # The single-turn Bucket 3 format (`<tool_call>{json}</tool_call>`) occasionally leaks into
+            # the live stream (seen after a long first-tick <think>). Execute it like the `<|act|>` it
+            # stands for, so the turn gets an action_seq / ack instead of silently doing nothing.
+            h_m, w_m = self.gate.grid_hw or self.cursor.grid_hw or (22, 40)
+            tool_action = parse_streaming_tool_call(
+                gen_text,
+                width=w_m * 32,
+                height=h_m * 32,
+                coord_config=self.config.coord_config,
+            )
+            if tool_action is not None:
+                parsed_action = tool_action
+                mode = "act"
+                stop_reason = "tool_call"
 
         if generated_ids:
             self.compactor.metrics.record_append_tick(len(generated_ids))
