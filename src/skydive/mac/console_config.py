@@ -83,11 +83,27 @@ FIELDS: Tuple[Field, ...] = (
           (("off", "Off"), ("pixel", "Only if the target's pixels changed"), ("strict", "Strict (model features)")), hot=True, section="safety"),
     Field("notify", "notify", "bool", True, "Notify when a task ends", hot=True, section="shortcuts"),
     Field("notify_sound", "notify_sound", "bool", True, "Play a sound when a task ends", hot=True, section="shortcuts"),
+    # Voice input (skydive.mac.voice). Keys come from the environment only (never saved here):
+    # DASHSCOPE_API_KEY + DASHSCOPE_WORKSPACE (+ DASHSCOPE_REGION), GEMINI_API_KEY.
+    Field("voice_hotkey", "voice_hotkey", "text", "ctrl+alt+space", "Voice input hotkey", hot=True, help="e.g. ctrl+alt+space; empty = off",
+          section="shortcuts", description="Hold to speak, release to send what you said. The agent pauses while you speak."),
+    Field("voice_mode", "voice_mode", "choice", "hold", "Voice hotkey behaviour",
+          (("hold", "Hold to talk"), ("toggle", "Press to start, press again to send")), hot=True, section="shortcuts"),
+    Field("voice_provider", "voice_provider", "choice", "dashscope", "Speech service",
+          (("dashscope", "Alibaba Cloud Model Studio (DashScope)"), ("gemini", "Google Gemini Live")), hot=True, section="shortcuts",
+          description="Needs DASHSCOPE_API_KEY and DASHSCOPE_WORKSPACE, or GEMINI_API_KEY, in the environment."),
+    Field("voice_fallback", "voice_fallback", "choice", "gemini", "Fallback speech service",
+          (("gemini", "Google Gemini Live"), ("dashscope", "Alibaba Cloud Model Studio (DashScope)"), ("none", "None")), hot=True,
+          section="shortcuts", description="Gets the same recording if the first service fails."),
+    Field("voice_dashscope_model", "voice_dashscope_model", "text", "paraformer-realtime-v2", "DashScope model", hot=True,
+          section="shortcuts", help="paraformer-realtime-v2, fun-asr-realtime, …"),
+    Field("voice_gemini_model", "voice_gemini_model", "text", "gemini-transcribe-live-1", "Gemini model", hot=True, section="shortcuts"),
 )
 
 FIELD_BY_KEY: Dict[str, Field] = {f.key: f for f in FIELDS}
 # keys with no command-line flag: always taken from the file (or the default)
-CONFIG_ONLY = ("action_speed", "target_guard", "start_mode", "allow_execute", "record", "confirm_mode", "confirm_seconds", "hotkey_focus", "hotkey_pause", "notify", "notify_sound", "task_hint")
+CONFIG_ONLY = ("action_speed", "target_guard", "start_mode", "allow_execute", "record", "confirm_mode", "confirm_seconds", "hotkey_focus", "hotkey_pause", "notify", "notify_sound", "task_hint",
+               "voice_hotkey", "voice_mode", "voice_provider", "voice_fallback", "voice_dashscope_model", "voice_gemini_model")
 
 
 def config_path() -> Path:

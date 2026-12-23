@@ -60,7 +60,9 @@ PAGE_GROUPS: Dict[str, Tuple[Tuple[str, Tuple[str, ...]], ...]] = {
     "model": (("Inference backend", ("backend",)), ("Model location", ("llama_url", "gguf", "mmproj", "model"))),
     "safety": (("Confirmation", ("confirm_mode", "confirm_seconds")), ("Before clicking", ("target_guard",)),
                ("Pace & limits", ("action_speed", "max_ticks"))),
-    "shortcuts": (("Keyboard shortcuts", ("hotkey_focus", "hotkey_pause")), ("Notifications", ("notify", "notify_sound")),
+    "shortcuts": (("Keyboard shortcuts", ("hotkey_focus", "hotkey_pause")),
+                  ("Voice input", ("voice_hotkey", "voice_mode", "voice_provider", "voice_fallback", "voice_dashscope_model", "voice_gemini_model")),
+                  ("Notifications", ("notify", "notify_sound")),
                   ("App icon", ("dock_icon",))),
     "recording": (("Task recordings", ("record", "runs_dir")),),
     "permissions": (),
@@ -78,6 +80,12 @@ SEGMENT_LABELS: Dict[Tuple[str, Any], str] = {
     ("action_speed", "slow"): "Slow",
     ("target_guard", "pixel"): "Pixels changed",
     ("target_guard", "strict"): "Strict",
+    ("voice_mode", "hold"): "Hold to talk",
+    ("voice_mode", "toggle"): "Press twice",
+    ("voice_provider", "dashscope"): "Alibaba Cloud",
+    ("voice_provider", "gemini"): "Google Gemini",
+    ("voice_fallback", "dashscope"): "Alibaba Cloud",
+    ("voice_fallback", "gemini"): "Google Gemini",
 }
 # One line under a segmented control explaining the selected choice.
 CHOICE_NOTES: Dict[Tuple[str, Any], str] = {
@@ -92,6 +100,9 @@ CHOICE_NOTES: Dict[Tuple[str, Any], str] = {
     ("target_guard", "off"): "Clicks even if the target changed while the model was deciding. Fastest.",
     ("target_guard", "pixel"): "Holds a click only when the pixels around its target really changed.",
     ("target_guard", "strict"): "The model's own check; can hold clicks over changes elsewhere on the page.",
+    ("voice_mode", "hold"): "Speak while holding the key; releasing it sends the text.",
+    ("voice_mode", "toggle"): "Press once to start speaking, press again to send.",
+    ("voice_fallback", "none"): "If the speech service fails, nothing is sent.",
 }
 # Backend option cards: (value, title, tag, tag colour, description).
 BACKENDS: Tuple[Tuple[str, str, str, str, str], ...] = (

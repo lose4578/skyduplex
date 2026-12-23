@@ -39,6 +39,13 @@ mac = [
     "pyobjc-framework-Cocoa>=10.0; sys_platform == 'darwin'",
     "pyobjc-framework-ScreenCaptureKit>=10.0; sys_platform == 'darwin'",
 ]
+# Push-to-talk voice input for the macOS console (with `mac`): microphone via AVFoundation,
+# streaming speech recognition via Alibaba Cloud Model Studio (DashScope) or Gemini Live.
+voice = [
+    "pyobjc-framework-AVFoundation>=10.0; sys_platform == 'darwin'",
+    "dashscope>=2.1",
+    "google-genai>=3.12",
+]
 # Remote WebSocket inference server & SGLang gateway
 # (combine with `[inference,server]` for native StatefulSessionRunner GPU serving)
 server = [

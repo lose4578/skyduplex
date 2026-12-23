@@ -471,13 +471,45 @@ class ConsoleExtras:
                 core.runs_dir = Path(str(p["runs_dir"])).expanduser()
         if self.hotkeys is not None:
             bindings: Dict[str, Callable[[], None]] = {}
+            holds: Dict[str, Tuple[Callable[[], None], Callable[[], None]]] = {}
             if p.get("hotkey_focus"):
                 bindings[str(p["hotkey_focus"])] = self.focus_input
             if p.get("hotkey_pause"):
                 bindings[str(p["hotkey_pause"])] = ui.on_pause_resume
-            bad = self.hotkeys.set(bindings)
+            voice = self._voice_input(p)
+            if voice is not None:
+                spec = str(p["voice_hotkey"])
+                if (p.get("voice_mode") or "hold") == "toggle":
+                    bindings[spec] = voice.toggle
+                else:
+                    holds[spec] = (voice.press, voice.release)
+            bad = self.hotkeys.set(bindings, holds)
             for spec in bad:
                 self.log(f"[console] ignoring hotkey {spec!r} (use e.g. alt+space, ctrl+alt+p)")
+
+    def _voice_input(self, p: Dict[str, Any]) -> Any:
+        """The UI's :class:`~skydive.mac.voice.VoiceInput` (created on first use), or None when the
+        voice hotkey is off. Speech services and models are read from the settings at each press."""
+        ui = self.ui
+        if not p.get("voice_hotkey"):
+            if getattr(ui, "voice", None) is not None:
+                ui.voice.cancel()
+                ui.voice = None
+            return None
+        if getattr(ui, "voice", None) is None:
+            from PyObjCTools import AppHelper  # type: ignore[import-not-found]
+
+            from skydive.mac.voice import VoiceInput, providers_from_env
+
+            def providers() -> Any:
+                q = self.prefs
+                return providers_from_env(str(q.get("voice_provider") or "dashscope"), str(q.get("voice_fallback") or "gemini"),
+                                          dashscope_model=str(q.get("voice_dashscope_model") or ""),
+                                          gemini_model=str(q.get("voice_gemini_model") or ""))
+
+            ui.voice = VoiceInput(providers=providers, sink=ui, set_hold=self.core.set_dictating,
+                                  post=lambda fn: AppHelper.callAfter(fn), log=self.log)
+        return ui.voice
 
     def focus_input(self) -> None:
         """Global hotkey: bring up the input bar / console and put the caret in it."""
