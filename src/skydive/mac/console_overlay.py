@@ -223,6 +223,43 @@ def bar_prefs(frame: Rect, vf: Rect) -> Dict[str, float]:
     return {"fx": round((frame[0] + frame[2] / 2.0 - vx) / max(1.0, vw), 4), "fy": round((frame[1] - vy) / max(1.0, vh), 4)}
 
 
+def _rect_dist(p: Tuple[float, float], r: Rect) -> float:
+    """Distance from point ``p`` to rect ``r`` (0 inside)."""
+    x, y, w, h = r
+    dx = max(x - p[0], 0.0, p[0] - (x + w))
+    dy = max(y - p[1], 0.0, p[1] - (y + h))
+    return math.hypot(dx, dy)
+
+
+def avoid_frame(vf: Rect, size: Tuple[float, float], home: Rect, points: Sequence[Tuple[float, float]], *,
+                clear: float = 64.0, margin: float = 12.0, bottom: float = 26.0,
+                extra: Optional[Callable[[Rect], Optional[Rect]]] = None) -> Rect:
+    """Where the bar should sit so it does not cover the agent's recent action ``points``
+    (Cocoa coordinates, like ``vf`` / ``home``).
+
+    Candidates, in order: ``home`` (the user's spot), bottom centre, top centre, then the four
+    corners. The first one whose rect (plus ``extra(rect)``, e.g. the expanded panel) keeps
+    ``clear`` points away from every point wins; if none does, the one farthest from the points."""
+    vx, vy, vw, vh = vf
+    w = min(size[0], vw - 2 * margin)
+    h = size[1]
+    left, right, cx = vx + margin, vx + vw - margin - w, vx + (vw - w) / 2.0
+    low, high = vy + bottom, vy + vh - margin - h
+    cands: List[Rect] = [home, (cx, low, w, h), (cx, high, w, h), (left, low, w, h), (right, low, w, h),
+                         (left, high, w, h), (right, high, w, h)]
+    if not points:
+        return home
+    best, best_d = home, -1.0
+    for cand in cands:
+        rects = [cand] + ([e] if extra is not None and (e := extra(cand)) is not None else [])
+        d = min(_rect_dist(p, r) for p in points for r in rects)
+        if d >= clear:
+            return cand
+        if d > best_d:
+            best, best_d = cand, d
+    return best
+
+
 def panel_frame(bar: Rect, vf: Rect, height: float, *, gap: float = 10.0, margin: float = 12.0) -> Rect:
     """Expanded panel above the bar (below it if there is no room above), same width."""
     x, y, w, h = bar
@@ -425,6 +462,16 @@ class OverlayConsoleUI(ConsoleUI):
         self._stats_sig: Any = None
         self._stats_painted = 0.0
         self.show_stats = bool(self.prefs.get("stats", True))
+        # Keeping out of the way while a task runs: the agent's recent action points (Cocoa), whether
+        # the bar has stepped away from the user's spot, and the see-through state of the
+        # click-through windows (cursor over them / the agent acting under them).
+        self._recent_pts: List[Tuple[float, float]] = []
+        self._avoiding = False
+        self._main_h = 0.0
+        self._peek_until: Dict[str, float] = {}
+        self._faded: Dict[str, bool] = {}
+        self._hud_content_h = 0.0
+        self._stats_card_h = 0.0
         self._windows: List[Any] = []
         self._ui_rects_q: List[Rect] = []
         self._rect_windows: List[Any] = []
@@ -703,6 +750,7 @@ class OverlayConsoleUI(ConsoleUI):
         if self._moving or win is not self.window:
             return
         self._place_panel()
+        self._avoiding = False  # the user put it here
         f = self.window.frame()
         self.prefs["bar"] = bar_prefs((f.origin.x, f.origin.y, f.size.width, f.size.height), self._visible_frame())
         save_prefs(self.prefs, self.prefs_file)
@@ -756,6 +804,7 @@ class OverlayConsoleUI(ConsoleUI):
     def _update_rects(self) -> None:
         AppKit = self.AppKit
         main_h = float(AppKit.NSScreen.screens()[0].frame().size.height)
+        self._main_h = main_h
         rects: List[Rect] = []
         wins: List[Any] = []
         for w in (self.window, self.panel):
@@ -772,25 +821,46 @@ class OverlayConsoleUI(ConsoleUI):
     def console_rect(self) -> Optional[Rect]:
         return None  # overlay: the model's clicks are never blocked by the bar; it steps aside (dodge)
 
+    AVOID_CLEAR = 64.0  # pt kept between the bar (and open panel) and the agent's recent targets
+    RECENT_POINTS = 6
+    PEEK_S = 2.5  # click-through windows stay see-through this long after the agent acts under them
+
     def dodge(self, points: List[Tuple[float, float]]) -> Optional[Callable[[], None]]:
-        """Worker thread, right before a real pointer action: make every bar / panel window under
-        ``points`` transparent and click-through; returns the restore callable (or None)."""
+        """Worker thread, right before a real pointer action (``points``: global Quartz points).
+
+        - The bar / panel windows under the points turn transparent and click-through for the click.
+        - If the agent works near the bar (it will likely type there next), the bar moves to a spot
+          clear of its recent targets for the rest of the task (back home when the task ends).
+        - The click-through status panel / HUD turn see-through for a moment when the target is under
+          them, so the user sees what is being clicked.
+        Returns the restore callable (or None)."""
         from skydive.mac.console import points_in_rects
         from skydive.mac.visualizer import OverlayController
 
         rects, wins = list(self._ui_rects_q), list(self._rect_windows)
         hit = [wins[i] for i in points_in_rects(points, rects, margin=10.0) if i < len(wins)]
-        if not hit:
-            return None
+        near = bool(points_in_rects(points, rects, margin=self.AVOID_CLEAR))
 
         def hide() -> int:
             self._dodge_gen += 1
+            main_h = self._main_h or float(self.AppKit.NSScreen.screens()[0].frame().size.height)
+            pts_c = [(float(x), main_h - float(y)) for x, y in points]
+            self._recent_pts = (self._recent_pts + pts_c)[-self.RECENT_POINTS:]
             for w in hit:
                 w.setIgnoresMouseEvents_(True)
                 w.setAlphaValue_(0.0)
+            if near:
+                self._step_aside()
+            now = time.monotonic()
+            for name, w, h in (("stats", self.stats_win, self._stats_card_h), ("hud", self.hud, self._hud_content_h)):
+                r = self._content_rect(w, h)
+                if r is not None and any(_rect_dist(p, r) <= 10.0 for p in pts_c):
+                    self._peek_until[name] = now + self.PEEK_S
             return self._dodge_gen
 
         gen = OverlayController.call_on_main(hide, wait=True, timeout=1.0)
+        if not hit:
+            return None
 
         def restore() -> None:
             def _back() -> None:
@@ -806,6 +876,65 @@ class OverlayConsoleUI(ConsoleUI):
             AppHelper.callLater(0.5, _back)
 
         return restore
+
+    def _step_aside(self) -> None:
+        """Main thread: move the bar (and its panel) clear of the agent's recent targets."""
+        if self.window is None:
+            return
+        vf = self._visible_frame()
+        home = bar_frame(vf, self.BAR, self.prefs.get("bar"), margin=self.MARGIN)
+        extra = (lambda r: panel_frame(r, vf, self.PANEL_H)) if self.expanded else None
+        dest = avoid_frame(vf, self.BAR, home, self._recent_pts, clear=self.AVOID_CLEAR, margin=self.MARGIN, extra=extra)
+        f = self.window.frame()
+        cur = (float(f.origin.x), float(f.origin.y), float(f.size.width), float(f.size.height))
+        if max(abs(a - b) for a, b in zip(dest, cur)) < 1.0:
+            return
+        self._moving = True
+        try:
+            self.window.setFrame_display_(((dest[0], dest[1]), (dest[2], dest[3])), True)
+            self._place_panel(vf)
+        finally:
+            self._moving = False
+        self._avoiding = dest != home
+        self._update_rects()
+
+    def _go_home(self) -> None:
+        """Main thread, task over: forget the targets and put the bar back on the user's spot."""
+        self._recent_pts = []
+        self._peek_until.clear()
+        if self._avoiding:
+            self._avoiding = False
+            self.place()
+
+    def on_session_end(self, history: Sequence[Any], reason: str) -> None:
+        super().on_session_end(history, reason)
+        self._post(self._go_home)
+
+    def _content_rect(self, win: Any, content_h: float) -> Optional[Rect]:
+        """Cocoa rect of what a click-through window actually paints (its top ``content_h`` points)."""
+        if win is None or not win.isVisible() or content_h <= 0:
+            return None
+        f = win.frame()
+        h = min(float(f.size.height), content_h)
+        return (float(f.origin.x), float(f.origin.y + f.size.height) - h, float(f.size.width), h)
+
+    SEE_THROUGH_ALPHA = 0.12
+
+    def _update_see_through(self, now: float) -> None:
+        """Main thread (timer): the status panel / HUD fade out while the cursor is over what they
+        paint, or right after the agent acted under them; they never take clicks either way."""
+        if self._calibrating:
+            return
+        loc = self.AppKit.NSEvent.mouseLocation()
+        cur = (float(loc.x), float(loc.y))
+        for name, w, h in (("stats", self.stats_win, self._stats_card_h), ("hud", self.hud, self._hud_content_h)):
+            r = self._content_rect(w, h)
+            if r is None:
+                continue
+            fade = _rect_dist(cur, r) <= 6.0 or now < self._peek_until.get(name, 0.0)
+            if fade != self._faded.get(name, False):
+                self._faded[name] = fade
+                w.animator().setAlphaValue_(self.SEE_THROUGH_ALPHA if fade else 1.0)
 
     # -- self-test ------------------------------------------------------------------------
 
@@ -838,6 +967,11 @@ class OverlayConsoleUI(ConsoleUI):
             self.panel.orderFrontRegardless()
         elif not self.expanded:
             self.panel.orderOut_(None)
+        if on:  # the self-test probes need every window fully drawn
+            for w in (self.stats_win, self.hud):
+                if w is not None:
+                    w.setAlphaValue_(1.0)
+            self._faded.clear()
         if self.stats_win is not None:
             if on:
                 self.stats_win.orderFrontRegardless()
@@ -1152,6 +1286,7 @@ class OverlayConsoleUI(ConsoleUI):
             c["draw_symbol"](toast.icon, 13.0, c["col"](toast.key, a), (bx + 26.0, ty + bh / 2.0), "semibold")
             c["draw"](ts, (bx + 42.0, ty + (bh - th) / 2.0, bw - 54.0, th))
             ty += bh + 8.0
+        self._hud_content_h = ty
 
     # -- status panel (top left) ------------------------------------------------------------------
 
@@ -1423,6 +1558,7 @@ class OverlayConsoleUI(ConsoleUI):
             y += bh + 6.0
 
         H = min(Hmax - 2.0, y + 6.0)
+        self._stats_card_h = H + 2.0
 
         def card() -> None:
             rrect((1.0, 1.0, W - 2.0, H), 16.0, fill=fill)
@@ -1482,6 +1618,7 @@ class OverlayConsoleUI(ConsoleUI):
             if self.ofocus is not None:
                 self._focus_cache = self.ofocus.console_has_focus()
             self._update_rects()
+            self._update_see_through(now)
             self.refresh()
         except Exception as exc:  # pragma: no cover
             self.core.log(f"[console] timer error: {exc!r}")
