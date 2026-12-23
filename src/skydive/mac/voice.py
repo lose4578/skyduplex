@@ -764,6 +764,8 @@ class VoiceInput:
         if gen != self._gen or self.state == "idle":
             return
         self._stop_mic()
+        if self._tape is not None:
+            self._tape.close()  # failed with the key still down: wake any thread following the recording
         self._tape = None
         self._released_at = None
         try:

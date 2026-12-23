@@ -707,6 +707,26 @@ def test_silent_service_falls_back_before_the_overall_timeout() -> None:
     assert good.audio == [b"a" * 3200] and ("final", "搜索天气") in events
 
 
+def test_failure_while_the_key_is_held_ends_the_audio_stream() -> None:
+    reader_ended = threading.Event()
+
+    class Dropped:
+        """Like DashScope: a sender thread follows the recording while the connection fails."""
+
+        name = "dashscope"
+
+        def transcribe(self, chunks: Any, on_partial: Callable[[str], None]) -> str:
+            threading.Thread(target=lambda: (list(chunks), reader_ended.set()), daemon=True).start()
+            raise RuntimeError("connection lost")
+
+    vi, loop, events, box = _voice([Dropped()])
+    vi.press()
+    box["mic"].cb(b"a" * 3200)
+    loop.pump(lambda: vi.state == "idle")  # the key is still down
+    assert any(k == "error" for k, _ in events)
+    assert reader_ended.wait(1.0)
+
+
 def test_default_deadlines_leave_room_for_the_fallback() -> None:
     vi, _l, _e, _b = _voice([])
     assert 2 * vi.provider_timeout_s < vi.recognize_timeout_s
