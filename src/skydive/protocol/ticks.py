@@ -10,11 +10,12 @@ Blueprint §4.2 exact sequence topology:
 2. Empty wait heartbeat tick:
    <t.t seconds> ONLY (0 visual tokens, 0 alignment padding).
 3. Action ack tick:
-   <t.t seconds> + one of the 4 deterministic single-line acks:
+   <t.t seconds> + one of the 5 deterministic single-line acks:
      [ack #k: dispatched]
      [ack #k: rejected: target_changed]
      [ack #k: rejected: user_input_pending]
      [ack #k: rejected: no_active_zoom]
+     [ack #k: rejected: invalid_action]   (cut off or unparseable, so nothing was executed)
    (+ optional co-occurring visual delta / user input attached cleanly).
 4. User input tick:
    <t.t seconds> + user text + \n.
@@ -41,6 +42,7 @@ class AckStatus(str, Enum):
     REJECTED_TARGET_CHANGED = "rejected: target_changed"
     REJECTED_USER_INPUT_PENDING = "rejected: user_input_pending"
     REJECTED_NO_ACTIVE_ZOOM = "rejected: no_active_zoom"
+    REJECTED_INVALID_ACTION = "rejected: invalid_action"
 
 
 def format_timestamp(timestamp_sec: float) -> str:

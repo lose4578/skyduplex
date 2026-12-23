@@ -39,6 +39,7 @@ from skydive.mac.permissions import (
     format_doctor_report,
 )
 from skydive.protocol.ir import ActionStep, ActionType, map_zoom_to_global
+from skydive.protocol.ticks import AckStatus
 
 
 @dataclass
@@ -654,6 +655,11 @@ class MacDesktopAgent:
                         dispatched=False,
                         error=guard_res.status,
                     )
+
+        elif turn.mode == "act":
+            # Cut off or unparseable: nothing ran. The session already told the model; tell the user.
+            guard_status = AckStatus.REJECTED_INVALID_ACTION.value
+            self._log(f"[GUARD] action not executed ({turn.stop_reason}): {turn.action_text or turn.raw_text}")
 
         tel = TickTelemetry(
             tick=tick_idx,

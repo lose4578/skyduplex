@@ -201,6 +201,7 @@ _GUARD_CHIPS: Dict[str, Tuple[str, str]] = {
     "rejected: target_changed": ("Screen changed", "held"),
     "rejected_target_changed": ("Screen changed", "held"),
     "rejected: user_input_pending": ("User input", "held"),
+    "rejected: invalid_action": ("Not executed", "bad"),
     "declined_risky": ("Declined", "bad"),
     "refuse": ("Refused", "bad"),
     "terminate": ("Done", "ok"),

@@ -136,6 +136,8 @@ ZH: Dict[str, str] = {
     "Declined": "已拒绝",
     "Failed": "失败",
     "Skipped": "已跳过",
+    "Not executed": "未执行",
+    "Not executed · incomplete or invalid action": "未执行 · 动作不完整或无效",
     "screen changed": "屏幕已变化",
     "Blocked": "已拦截",
     "executed": "已执行",

@@ -222,9 +222,15 @@ class FreshFrameGuard:
 
     def reject_no_active_zoom(self, step: ActionStep, timestamp_sec: float) -> GuardDecision:
         """Deterministically reject a `zoom_*click` emitted when no active zoom crop exists."""
-        ack_id = self.allocate_ack_id()
         action_text = step.render_action_text(self.coord_config, wrap_tags=False)
-        status = AckStatus.REJECTED_NO_ACTIVE_ZOOM
+        return self._reject(action_text, AckStatus.REJECTED_NO_ACTIVE_ZOOM, timestamp_sec)
+
+    def reject_invalid_action(self, action_text: str, timestamp_sec: float) -> GuardDecision:
+        """Reject an `<|act|>` block that was cut off or does not parse, so nothing was executed."""
+        return self._reject(ledger_excerpt(action_text), AckStatus.REJECTED_INVALID_ACTION, timestamp_sec)
+
+    def _reject(self, action_text: str, status: AckStatus, timestamp_sec: float) -> GuardDecision:
+        ack_id = self.allocate_ack_id()
         ack_text = format_ack_text(ack_id, status)
         self.ledger.append(
             ActionLedgerEntry(
@@ -249,6 +255,12 @@ class FreshFrameGuard:
     def recent_ledger_text(self, limit: Optional[int] = None) -> str:
         entries = self.ledger if limit is None else self.ledger[-limit:]
         return "\n".join(e.format_line() for e in entries)
+
+
+def ledger_excerpt(action_text: str, limit: int = 80) -> str:
+    """One-line excerpt of a broken action for the ledger (it may be hundreds of tokens of junk)."""
+    s = " ".join(str(action_text or "").split())
+    return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
 def say_expects_user_reply(text: str) -> bool:
