@@ -844,13 +844,19 @@ class OverlayConsoleUI(ConsoleUI):
         near = bool(points_in_rects(points, rects, margin=self.AVOID_CLEAR))
 
         def hide() -> int:
-            self._dodge_gen += 1
+            if hit:  # only a dodge that hides windows owns their restore (see restore below)
+                self._dodge_gen += 1
             main_h = self._main_h or float(self.AppKit.NSScreen.screens()[0].frame().size.height)
             pts_c = [(float(x), main_h - float(y)) for x, y in points]
             self._recent_pts = (self._recent_pts + pts_c)[-self.RECENT_POINTS:]
             for w in hit:
                 w.setIgnoresMouseEvents_(True)
                 w.setAlphaValue_(0.0)
+                if w is self.window:
+                    self.window.makeFirstResponder_(None)  # the input box must not take the agent's keys
+            if hit:
+                self.core.log(f"[console] agent target under the console UI at {[(round(x), round(y)) for x, y in points]}: "
+                              f"made {len(hit)} window(s) click-through")
             if near:
                 self._step_aside()
             now = time.monotonic()

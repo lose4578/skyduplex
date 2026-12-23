@@ -580,6 +580,13 @@ class MacInputController:
         keycode = MACOS_KEYCODES.get(primary_key) if primary_key is not None else None
         return flags, keycode, primary_key
 
+    def after_click_before_keys(self, step: ActionStep) -> None:
+        """Hook between the click and the keystrokes of ``click_and_type`` / ``select``.
+
+        The base controller does nothing; the console checks here that the click really moved
+        keyboard focus to the target (and not onto its own input box). Raising aborts the keys."""
+        return None
+
     def _execute_quartz(
         self,
         step: ActionStep,
@@ -666,6 +673,7 @@ class MacInputController:
             self._quartz_mouse_event(ev_move, pt[0], pt[1], btn_left)
             self._quartz_mouse_event(ev_ldown, pt[0], pt[1], btn_left, click_state=1)
             self._quartz_mouse_event(ev_lup, pt[0], pt[1], btn_left, click_state=1)
+            self.after_click_before_keys(step)
             # macOS select-all is Cmd+A, then Backspace, then Unicode text
             self._quartz_key_event(MACOS_KEYCODES["a"], flags=_FLAG_COMMAND)
             self._quartz_key_event(MACOS_KEYCODES["backspace"])
@@ -677,6 +685,7 @@ class MacInputController:
             self._quartz_mouse_event(ev_move, pt[0], pt[1], btn_left)
             self._quartz_mouse_event(ev_ldown, pt[0], pt[1], btn_left, click_state=1)
             self._quartz_mouse_event(ev_lup, pt[0], pt[1], btn_left, click_state=1)
+            self.after_click_before_keys(step)
             val = str(step.params.get("value", step.params.get("text", "")))
             if val:
                 self._quartz_type_unicode(val)
@@ -750,6 +759,7 @@ class MacInputController:
         elif atype == ActionType.CLICK_AND_TYPE.value:
             assert pt is not None
             pg.click(*_rec(pt))
+            self.after_click_before_keys(step)
             select_all_mod = "command" if self._platform == "darwin" else "ctrl"
             pg.hotkey(select_all_mod, "a")
             pg.press("backspace")
@@ -759,6 +769,7 @@ class MacInputController:
         elif atype == ActionType.SELECT.value:
             assert pt is not None
             pg.click(*_rec(pt))
+            self.after_click_before_keys(step)
             val = str(step.params.get("value", step.params.get("text", "")))
             if val:
                 pg.write(val, interval=0.01)
