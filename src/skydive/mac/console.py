@@ -81,6 +81,7 @@ from skydive.mac.backends import (
     WebSocketBackend,
 )
 from skydive.mac.client import MacClientConfig, MacDesktopAgent, TickEvent, TickTelemetry, _select_display
+from skydive.mac.console_config import DEFAULT_TASK_HINT
 from skydive.mac.input_control import ActionExecutionResult, HumanSafetyMonitor, MacInputController
 from skydive.mac.permissions import DisplayInfo, PermissionStatus, check_macos_permissions
 from skydive.mac.recorder import SessionRecorder, build_replay, open_in_browser
@@ -556,9 +557,11 @@ class TaskScopedBackend(MacAgentBackend):
     In ``"off"`` / ``"pixel"`` mode the decision to click needs no ViT features, so the guard's
     fresh-frame encode (~1-1.5 s on Apple GPUs) is deferred: :meth:`verify_action` returns
     "dispatched" at once, the click goes out, and the real ``verify_action`` (encode + ack into
-    the model's context) runs on the next backend call -- normally ``report_action_result`` right
-    after the dispatch -- so the model's context gets the same ack, fresh frame and order as
-    before, just after the click instead of before it."""
+    the model's context) runs on the next backend call -- in the console that is
+    :meth:`ConsoleAgent.run_tick`, right before the next capture (``report_action_result`` only
+    flushes, as a forced reject, when the action was *not* dispatched) -- so the model's context
+    gets the same ack and fresh frame before the next frame, just after the click (and after the
+    tick event that draws it) instead of before it."""
 
     target_guard: str = "pixel"
 
@@ -658,7 +661,11 @@ class TaskScopedBackend(MacAgentBackend):
         return getattr(self.wrapped_backend, name)
 
     def report_action_result(self, action_seq: int, timestamp_s: float, dispatched: bool, error: Optional[str] = None) -> None:
-        self.flush_guard(force_reject=not dispatched)
+        # A dispatched click keeps its deferred guard pending: it is flushed by the next backend
+        # call or, in the console, right before the next capture (ConsoleAgent.run_tick), so the
+        # ~1 s re-encode no longer delays the tick event that draws the click on screen.
+        if not dispatched:
+            self.flush_guard(force_reject=True)
         self.wrapped_backend.report_action_result(action_seq, timestamp_s, dispatched=dispatched, error=error)
 
     def compact(self) -> None:
@@ -691,6 +698,15 @@ class ConsoleAgent(MacDesktopAgent):
                 pass
 
     def run_tick(self, tick_idx: int, timestamp_s: float, *, interactive_stdin: bool = False, force_keyframe: bool = False) -> TickTelemetry:
+        flush = getattr(self.backend, "flush_guard", None)
+        if callable(flush) and getattr(self.backend, "_pending_guard", None) is not None:
+            # ingest the last click's ack (fresh-frame encode) before this tick's capture, so the
+            # model's context order is unchanged and the new frame is not stale
+            t0 = time.perf_counter()
+            flush()
+            self.last_flush_ms = (time.perf_counter() - t0) * 1000.0
+        else:
+            self.last_flush_ms = 0.0
         while self.inbox:
             kind, text = self.inbox.popleft()
             if kind == "compact":
@@ -701,6 +717,12 @@ class ConsoleAgent(MacDesktopAgent):
             self._notify("on_user_input", text, timestamp_s)
             self.backend.send_user_input(text, timestamp_s)
         return super().run_tick(tick_idx, timestamp_s, interactive_stdin=interactive_stdin, force_keyframe=force_keyframe)
+
+
+def goal_with_hint(goal: str, hint: Optional[str]) -> str:
+    """The goal the model sees: the user's goal plus the (visible, configurable) task hint."""
+    hint = (hint or "").strip()
+    return f"{goal} {hint}" if hint else goal
 
 
 def _slug(text: str, n: int = 32) -> str:
@@ -769,6 +791,7 @@ class ConsoleCore:
             confirm_callback=self._confirm_risky,
         )
         self.record = True  # one SessionRecorder (frames + replay.html) per task
+        self.task_hint = ""  # appended to each new task goal the model sees (settings: "Task hint")
         self.state = "starting"  # starting | loading | idle | running | stopping | error | closed
         self.error: Optional[str] = None
         self.goal: Optional[str] = None
@@ -876,7 +899,7 @@ class ConsoleCore:
         self._set_state("running", goal=goal, run_dir=str(run_dir) if run_dir else "", task=self.task_count)
         reason = "error"
         try:
-            history = self.agent.run(goal=goal, max_ticks=self.max_ticks, interactive_stdin=False)
+            history = self.agent.run(goal=goal_with_hint(goal, self.task_hint), max_ticks=self.max_ticks, interactive_stdin=False)
             if self.agent._terminated:
                 reason = "refuse" if getattr(self.agent, "_refused", None) is not None else "terminate"
             elif self.safety_monitor.is_stopped:
@@ -1271,6 +1294,8 @@ def run_console(
             "action_speed": getattr(args, "action_speed", "normal") or "normal",
             "target_guard": getattr(args, "target_guard", None) or "pixel",
             "notify_sound": getattr(args, "notify_sound", True),
+            # "" (saved as off) arrives as None from merge_into_args; no saved settings -> the default
+            "task_hint": getattr(args, "task_hint", DEFAULT_TASK_HINT) or "",
             "dock_icon": bool(getattr(args, "dock_icon", False)),
             "max_ticks": args.max_ticks,
             "record": core.record,
@@ -1374,11 +1399,13 @@ __all__ = [
     "ConsoleAgent",
     "ConsoleCore",
     "ConsoleSafetyMonitor",
+    "DEFAULT_TASK_HINT",
     "DispatchGate",
     "GatedController",
     "TaskScopedBackend",
     "end_task_session",
     "format_tick_lines",
+    "goal_with_hint",
     "main",
     "pick_ui_mode",
     "points_in_rects",

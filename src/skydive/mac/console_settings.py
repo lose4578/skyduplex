@@ -55,7 +55,8 @@ SECTION_BY_ID: Dict[str, Section] = {s.id: s for s in SECTIONS}
 # Cards on each page: (group title, field keys in display order). Every field is in exactly one
 # group, on the page of its ``Field.section``; the permissions page shows the health check.
 PAGE_GROUPS: Dict[str, Tuple[Tuple[str, Tuple[str, ...]], ...]] = {
-    "general": (("Console", ("ui", "lang", "console_display")), ("When launching", ("start_mode", "allow_execute"))),
+    "general": (("Console", ("ui", "lang", "console_display")), ("When launching", ("start_mode", "allow_execute")),
+                ("Model instructions", ("task_hint",))),
     "model": (("Inference backend", ("backend",)), ("Model location", ("llama_url", "gguf", "mmproj", "model"))),
     "safety": (("Confirmation", ("confirm_mode", "confirm_seconds")), ("Before clicking", ("target_guard",)),
                ("Pace & limits", ("action_speed", "max_ticks"))),
@@ -108,6 +109,7 @@ PATH_NOTES: Dict[Tuple[str, str], str] = {
     ("dir", "new"): "Created on first recording",
 }
 PLACEHOLDERS: Dict[str, str] = {"llama_url": "http://127.0.0.1:8080"}
+WRAPPED_TEXT = ("task_hint",)  # text fields holding a sentence: wider, multi-line box
 INT_RANGES: Dict[str, Tuple[int, int, int]] = {"max_ticks": (0, 10000, 10), "confirm_seconds": (1, 30, 1)}  # min, max, step
 # Health items that are about the model (the rest are permissions).
 MODEL_HEALTH_KEYS = ("gguf", "mmproj", "model")
@@ -818,12 +820,20 @@ class SettingsWindow:
             self.controls[f.key], self._steppers[f.key] = tf, st
             return self._place(card, y, cw, f, box, desc, restart)
         else:  # text
-            ctl = AppKit.NSTextField.alloc().initWithFrame_(((0.0, 0.0), (220.0 if f.key == "llama_url" else 170.0, 22.0)))
+            wide = f.key in WRAPPED_TEXT
+            w = max(220.0, cw * 0.5) if wide else (220.0 if f.key == "llama_url" else 170.0)
+            ctl = AppKit.NSTextField.alloc().initWithFrame_(((0.0, 0.0), (w, 76.0 if wide else 22.0)))
             ctl.setFont_(ui_font(13.0, AppKit=AppKit))
             ctl.setStringValue_("" if val is None else str(val))
             ctl.setPlaceholderString_(PLACEHOLDERS.get(f.key) or tr(f.help))
-            ctl.setBezelStyle_(AppKit.NSTextFieldRoundedBezel)
-            ctl.cell().setLineBreakMode_(AppKit.NSLineBreakByTruncatingHead)
+            ctl.setBezelStyle_(AppKit.NSTextFieldSquareBezel if wide else AppKit.NSTextFieldRoundedBezel)
+            if wide:  # a sentence, not a token: wrap it in a taller box
+                ctl.setUsesSingleLineMode_(False)
+                ctl.cell().setWraps_(True)
+                ctl.cell().setScrollable_(False)
+                ctl.cell().setLineBreakMode_(AppKit.NSLineBreakByWordWrapping)
+            else:
+                ctl.cell().setLineBreakMode_(AppKit.NSLineBreakByTruncatingHead)
             ctl.setDelegate_(self.target)
         ctl.setTag_(idx)
         self.controls[f.key] = ctl

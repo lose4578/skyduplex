@@ -202,6 +202,55 @@ def test_config_roundtrip_and_merge(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert args2.ui == "auto" and args2.gguf == "/m.gguf"
 
 
+def test_task_hint_setting_roundtrip_and_empty_means_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from skydive.mac import console_config as cc
+    from skydive.mac import console_settings as cs
+
+    f = cc.FIELD_BY_KEY["task_hint"]
+    assert f.kind == "text" and f.hot and f.default == cc.DEFAULT_TASK_HINT and f.description
+    assert "task_hint" in cc.CONFIG_ONLY and "task_hint" in cs.visible_keys("general", cc.defaults())
+    assert 'hotkey("cmd+space")' in cc.DEFAULT_TASK_HINT and 'key("enter")' in cc.DEFAULT_TASK_HINT
+    parser = build_mac_parser()
+
+    def hint_after_merge(cfg: Any) -> Any:
+        args = parser.parse_args(["--console"])
+        cc.merge_into_args(args, cfg, cc.explicit_dests(parser, ["--console"]))
+        return getattr(args, "task_hint", cc.DEFAULT_TASK_HINT) or ""  # as run_console reads it
+
+    monkeypatch.setenv(cc.ENV_PATH, str(tmp_path / "console.json"))
+    assert hint_after_merge({}) == cc.DEFAULT_TASK_HINT  # no settings file: default on
+    (tmp_path / "console.json").write_text(json.dumps({"lang": "zh"}))  # older file without the key
+    assert cc.load_config()["task_hint"] == cc.DEFAULT_TASK_HINT
+    assert hint_after_merge(cc.load_config()) == cc.DEFAULT_TASK_HINT
+    cc.save_config({**cc.load_config(), "task_hint": "  Use the Dock.  "})
+    assert cc.load_config()["task_hint"] == "Use the Dock."
+    assert hint_after_merge(cc.load_config()) == "Use the Dock."
+    cc.save_config({**cc.load_config(), "task_hint": ""})
+    assert json.loads((tmp_path / "console.json").read_text())["task_hint"] == ""  # saved as off ...
+    assert cc.load_config()["task_hint"] == ""  # ... not replaced by the default
+    assert hint_after_merge(cc.load_config()) == ""
+    assert cc.restart_needed(cc.defaults(), dict(cc.defaults(), task_hint="")) == []  # hot
+
+
+def test_task_hint_hot_apply_reaches_the_core() -> None:
+    from types import SimpleNamespace
+
+    from skydive.mac.console_menubar import ConsoleExtras
+
+    core = SimpleNamespace(execute_allowed=True, task_hint="", max_ticks=0, record=True, runs_dir=None, agent=None,
+                           controller=SimpleNamespace(dry_run=True))
+    ex = ConsoleExtras.__new__(ConsoleExtras)  # no AppKit: only the live-settings half
+    ex.core, ex.ui, ex.prefs, ex.base_execute_allowed, ex.hotkeys, ex.log = core, SimpleNamespace(), {}, True, None, print
+    ex.apply({"lang": "auto", "task_hint": "HINT"}, initial=True)  # startup
+    assert core.task_hint == "HINT"
+    ex.apply({"task_hint": ""})  # hot: off
+    assert core.task_hint == ""
+    ex.apply({"task_hint": None})
+    assert core.task_hint == ""
+    ex.apply({"task_hint": "NEW"})
+    assert core.task_hint == "NEW"
+
+
 def test_needs_setup_and_restart_keys() -> None:
     from skydive.mac import console_config as cc
 
@@ -339,6 +388,11 @@ def test_menu_model_and_recent_runs(tmp_path: Path) -> None:
                    has_replay=False, recent=runs, lang_pref="zh")
     titles = [e.title for e in m]
     assert titles[1] == "Allow the pending action" and "Resume" in titles and "Show timeline" in titles and titles[-1] == "Quit"
+    assert "Status panel" not in titles  # only offered when the overlay passes its state
+    m2 = menu_model(status="Idle", goal=None, running=False, paused=False, pending=False, overlay=True, expanded=False,
+                    has_replay=False, recent=[], lang_pref="auto", stats=True)
+    sp = next(e for e in m2 if e.title == "Status panel")
+    assert sp.action == "toggleStats:" and sp.checked
     lang = next(e for e in m if e.title == "Language")
     assert [e.checked for e in lang.submenu] == [False, True, False]
     recent = next(e for e in m if e.title == "Recent tasks")

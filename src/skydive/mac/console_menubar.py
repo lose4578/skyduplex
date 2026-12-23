@@ -39,7 +39,8 @@ SEP = MenuEntry("-")
 
 
 def menu_model(*, status: str, goal: Optional[str], running: bool, paused: bool, pending: bool, overlay: bool,
-               expanded: bool, has_replay: bool, recent: Sequence[Tuple[str, str]], lang_pref: str) -> List[MenuEntry]:
+               expanded: bool, has_replay: bool, recent: Sequence[Tuple[str, str]], lang_pref: str,
+               stats: Optional[bool] = None) -> List[MenuEntry]:
     """The status-item menu for the current console state (``recent``: ``[(label, path)]``)."""
     head = status if not goal else f"{status} · {goal[:40]}{'…' if len(goal) > 40 else ''}"
     items: List[MenuEntry] = [MenuEntry(head, "", enabled=False)]
@@ -51,6 +52,10 @@ def menu_model(*, status: str, goal: Optional[str], running: bool, paused: bool,
         MenuEntry("Stop task", "stopTask:", enabled=running),
         MenuEntry("Clear & new task", "clearNew:"),
         MenuEntry(("Hide timeline" if expanded else "Show timeline") if overlay else "Show console", "toggleTimeline:"),
+    ]
+    if stats is not None:  # overlay only: the top-left status panel (KV cache, latency, thinking)
+        items.append(MenuEntry("Status panel", "toggleStats:", checked=stats))
+    items += [
         MenuEntry("Open replay", "openReplay:", enabled=has_replay),
         MenuEntry("Recent tasks", submenu=[MenuEntry(lbl, "openRun:", tag=i) for i, (lbl, _p) in enumerate(recent)]
                   + ([SEP] if recent else [MenuEntry("No recordings yet", "", enabled=False), SEP])
@@ -178,6 +183,11 @@ def _classes() -> Dict[str, Any]:
 
         def toggleTimeline_(self, _s: Any) -> None:
             self.owner.toggle_timeline()
+
+        def toggleStats_(self, _s: Any) -> None:
+            toggle = getattr(self.owner.ui, "toggle_stats", None)
+            if callable(toggle):
+                toggle()
 
         def openReplay_(self, _s: Any) -> None:
             self.owner.ui.on_open_replay()
@@ -328,6 +338,7 @@ class ConsoleExtras:
             pending=getattr(ui, "_approval", None) is not None, overlay=self.overlay_mode,
             expanded=bool(getattr(ui, "expanded", False)), has_replay=bool(core.current_run_dir or core.last_run_dir),
             recent=self._recent, lang_pref=str(self.prefs.get("lang") or "auto"),
+            stats=bool(getattr(ui, "show_stats", False)) if self.overlay_mode and hasattr(ui, "toggle_stats") else None,
         )
         if dock:
             model = [e for e in model if e.action != "quitConsole:"]  # the Dock adds its own Quit
@@ -448,6 +459,8 @@ class ConsoleExtras:
         backend = getattr(getattr(core, "agent", None), "backend", None)
         if backend is not None and hasattr(backend, "target_guard"):
             backend.target_guard = str(p.get("target_guard") or "pixel")
+        if "task_hint" in p:  # used from the next task on; "" / None = off
+            core.task_hint = str(p.get("task_hint") or "")
         slow = p.get("action_speed") == "slow"
         core.controller.pre_action_delay_s = 0.6 if slow else 0.0
         core.controller.event_delay_s = 0.05 if slow else 0.0
