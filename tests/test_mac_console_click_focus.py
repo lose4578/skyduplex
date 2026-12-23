@@ -21,9 +21,12 @@ class AnyQuartz:
     def CGEventPost(self, _tap: int, ev: Any) -> None:
         self.calls.append(("post", ev))
 
+    CONSTS = {"kCGEventLeftMouseDown": 1, "kCGEventLeftMouseUp": 2, "kCGEventRightMouseDown": 3, "kCGEventRightMouseUp": 4,
+              "kCGEventMouseMoved": 5, "kCGEventLeftMouseDragged": 6, "kCGEventOtherMouseDown": 25, "kCGEventOtherMouseUp": 26}
+
     def __getattr__(self, name: str) -> Any:
         if name.startswith("k"):
-            return 0
+            return self.CONSTS.get(name, 0)
 
         def f(*a: Any) -> Any:
             return (name, a)
@@ -93,3 +96,20 @@ def test_click_and_type_types_nothing_when_the_console_keeps_focus() -> None:
     assert not res.dispatched and "console kept keyboard focus" in (res.error or "")
     assert "CGEventCreateKeyboardEvent" not in _kinds(q)  # nothing typed into the console
     assert ctl.last_hold is not None
+
+
+def test_clicks_hover_then_hold_before_release(monkeypatch: Any) -> None:
+    """move -> pause -> down -> pause -> up: Chromium apps (DingTalk) can drop an instant burst."""
+    from skydive.mac import input_control
+
+    q = AnyQuartz()
+    ctl = GatedController(TARGET, dry_run=False, gate=DispatchGate(), quartz_module=q)
+    seq: List[Any] = []
+    monkeypatch.setattr(input_control.time, "sleep", lambda s: seq.append(("sleep", s)))
+    orig_post = q.CGEventPost
+    q.CGEventPost = lambda tap, ev: (seq.append(("post", ev[1][1])), orig_post(tap, ev))  # type: ignore[method-assign]
+    assert ctl.execute(parse_action_text("click(500,500)")).dispatched
+    sleeps = [x for x in seq if x[0] == "sleep"]
+    posts = [i for i, x in enumerate(seq) if x[0] == "post"]
+    assert len(posts) == 3 and [s for _k, s in sleeps] == [ctl.click_hover_s, ctl.click_hold_s]
+    assert seq[posts[0] + 1][0] == "sleep" and seq[posts[1] + 1][0] == "sleep" and posts[2] == len(seq) - 1

@@ -499,6 +499,11 @@ class MacInputController:
         self.safety_monitor = safety_monitor
         self.drag_steps = max(2, int(drag_steps))
         self.event_delay_s = max(0.0, float(event_delay_s))
+        # Human-like click timing: let the target see the pointer arrive (hover / tracking areas)
+        # before the press, and keep the button down briefly. Chromium/Electron apps (e.g. DingTalk)
+        # can drop a move+down+up burst posted in the same instant.
+        self.click_hover_s = 0.04
+        self.click_hold_s = 0.04
         self._log_fn = log_fn
 
         if self._quartz is None and self._platform == "darwin":
@@ -541,6 +546,16 @@ class MacInputController:
         if self.safety_monitor is not None:
             self.safety_monitor.record_synthetic_cursor(x_pt, y_pt)
         self._post_quartz(ev)
+        if ev_type == self._qconst("kCGEventMouseMoved", _K_CG_EVENT_MOUSE_MOVED):
+            if self.click_hover_s > 0.0:
+                time.sleep(self.click_hover_s)
+        elif ev_type in (
+            self._qconst("kCGEventLeftMouseDown", _K_CG_EVENT_LEFT_MOUSE_DOWN),
+            self._qconst("kCGEventRightMouseDown", _K_CG_EVENT_RIGHT_MOUSE_DOWN),
+            self._qconst("kCGEventOtherMouseDown", _K_CG_EVENT_OTHER_MOUSE_DOWN),
+        ):
+            if self.click_hold_s > 0.0:
+                time.sleep(self.click_hold_s)
 
     def _quartz_key_event(self, keycode: int, *, flags: int = 0) -> None:
         assert self._quartz is not None
