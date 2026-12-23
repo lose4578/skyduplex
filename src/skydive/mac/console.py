@@ -346,6 +346,29 @@ class GatedController(MacInputController):
                     self._log_fn(f"[CONSOLE] focus hand-back failed: {exc!r}")
         return self._hold("console has keyboard focus")
 
+    CLICK_SETTLE_S = 0.12  # let the click land (and move keyboard focus) before typing
+
+    def after_click_before_keys(self, step: ActionStep) -> None:
+        """``click_and_type`` / ``select``: after the click, before any keystroke. If the console
+        holds keyboard focus now (the click landed on its input box, or focus never left it), the
+        text would be typed into the console: hand focus back, and type nothing if that fails."""
+        time.sleep(self.CLICK_SETTLE_S)
+        try:
+            active = bool(self.console_active())
+        except Exception:
+            active = False
+        if not active:
+            return
+        if self._log_fn is not None:
+            self._log_fn(f"[CONSOLE] {step.action_type}: the console has keyboard focus after the click; handing it back")
+        try:
+            if self.reclaim_focus() and not self.console_active():
+                return
+        except Exception as exc:  # pragma: no cover
+            if self._log_fn is not None:
+                self._log_fn(f"[CONSOLE] focus hand-back failed: {exc!r}")
+        raise RuntimeError(self._hold("clicked, but the console kept keyboard focus; text not typed"))
+
     def pre_dispatch_block_reason(self, step: ActionStep) -> Optional[str]:
         """Agent hook, called before the fresh-frame guard (see :meth:`MacDesktopAgent.run_tick`)."""
         return self.focus_block_reason(step)

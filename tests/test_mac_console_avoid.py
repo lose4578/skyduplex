@@ -92,7 +92,9 @@ def test_dodge_steps_aside_peeks_and_goes_home(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setenv("SKYDUPLEX_INPUT_HISTORY", str(tmp_path / "history.json"))
     monkeypatch.setattr(AppHelper, "callLater", lambda _d, fn, *a: fn(*a))
     AppKit.NSApplication.sharedApplication()
-    core = SimpleNamespace(controller=SimpleNamespace(dry_run=False), running=True, state="running", goal="", current_run_dir=None)
+    logs: List[str] = []
+    core = SimpleNamespace(controller=SimpleNamespace(dry_run=False), running=True, state="running", goal="", current_run_dir=None,
+                           log=logs.append)
     ui = OverlayConsoleUI(core, target_display=DisplayInfo(1, 0.0, 0.0, 1470.0, 956.0, 2940, 1912, 2.0, True),
                           prefs_file=tmp_path / "prefs.json")
     ui.prefs["bar"] = bar_prefs(HOME, VF)
@@ -114,15 +116,19 @@ def test_dodge_steps_aside_peeks_and_goes_home(tmp_path: Path, monkeypatch: pyte
     assert ui.window.f == HOME and not ui._avoiding
 
     # a click right on the bar (Quartz y 790 = Cocoa 166): see-through for the click, then out of the way
+    ui.window.makeFirstResponder_ = lambda r: logs.append(f"first-responder:{r}")
     restore = ui.dodge([(967.0, 790.0)])
     assert restore is not None and ui.window.ignores and ui.window.alpha == 0.0
+    assert "first-responder:None" in logs and any("click-through" in m for m in logs)  # input box dropped, logged
     assert ui._avoiding and _rect_dist((967.0, 166.0), ui.window.f) >= 64.0
     restore()
     assert not ui.window.ignores and ui.window.alpha == 1.0
 
     # the agent clicks under the status panel (top left): it peeks (see-through) for a moment
     ui._ui_rects_q = []
+    gen = ui._dodge_gen
     ui.dodge([(100.0, 120.0)])
+    assert ui._dodge_gen == gen  # a dodge that hides nothing never cancels an earlier restore
     assert ui._peek_until.get("stats", 0.0) > 0.0 and "hud" not in ui._peek_until
 
     # task over: home again, targets forgotten
