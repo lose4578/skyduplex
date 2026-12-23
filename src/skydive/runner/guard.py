@@ -246,14 +246,15 @@ class FreshFrameGuard:
         )
 
 
+    def recent_ledger_text(self, limit: Optional[int] = None) -> str:
+        entries = self.ledger if limit is None else self.ledger[-limit:]
+        return "\n".join(e.format_line() for e in entries)
+
+
 def say_expects_user_reply(text: str) -> bool:
     """Return True when a closed `<|say|>` utterance asks the user a question (`?` / `？`)."""
     cleaned = (text or "").strip().rstrip("\"'”’）)]】")
     return bool(cleaned) and cleaned[-1] in ("?", "？")
-
-    def recent_ledger_text(self, limit: Optional[int] = None) -> str:
-        entries = self.ledger if limit is None else self.ledger[-limit:]
-        return "\n".join(e.format_line() for e in entries)
 
 
 @dataclass

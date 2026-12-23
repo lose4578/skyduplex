@@ -941,11 +941,13 @@ def test_rejected_no_active_zoom_parity_across_runner_session_gguf_and_sglang(
     assert gdec.status == AckStatus.REJECTED_NO_ACTIVE_ZOOM
     assert gdec.ack_text == "[ack #1: rejected: no_active_zoom]"
 
-    # Direct runner helper also emits exact token parity
+    # Direct runner helper also emits exact token parity and preserves FreshFrameGuard.recent_ledger_text
     rej2 = runner.reject_no_active_zoom(res.action, timestamp_sec=0.1)
     assert rej2.dispatched is False
     assert rej2.status == AckStatus.REJECTED_NO_ACTIVE_ZOOM
     assert rej2.ack_text == "[ack #2: rejected: no_active_zoom]"
+    assert hasattr(runner.guard, "recent_ledger_text")
+    assert "rejected: no_active_zoom" in runner.guard.recent_ledger_text()
 
     # LocalGGUFBackend & SGLangSessionEngine also emit rejected: no_active_zoom
     raw_z = ActionStep(action_type=ActionType.ZOOM_CLICK, width=256, height=128, x=0.5, y=0.5)
