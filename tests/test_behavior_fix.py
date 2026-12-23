@@ -303,7 +303,12 @@ def test_packing_explicit_s3_masking_and_scenario_wait_scale_ordering(tmp_path: 
 
 def test_canonical_training_yamls_have_only_real_buckets() -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    for cfg_name in ("tier_b_pp_4b_v2.yaml", "qwen4_35b_full_fsdp2.yaml"):
+    for cfg_name in (
+        "tier_b_pp_4b_v2.yaml",
+        "qwen4_35b_full_fsdp2.yaml",
+        "tier_b_pp_4b_v2_2_wave3.yaml",
+        "qwen4_35b_wave3_polish.yaml",
+    ):
         cfg = SFTConfig.from_yaml(repo_root / "src/skydive/train/configs" / cfg_name)
         cfg.validate()
         for bname in cfg.bucket_loss_scales:
@@ -332,6 +337,40 @@ def test_canonical_training_yamls_have_only_real_buckets() -> None:
             assert cal_cfg.bucket_loss_scales["real_os_streaming_agentnet"] == pytest.approx(3.5)
             assert cal_cfg.think_drop_prob == pytest.approx(0.0)
             assert not cal_cfg.think_drop_buckets
+
+    # Verify Wave-3 polish continuation configs (4B-v2.2 + Qwen4-35B mirror)
+    w3_4b = SFTConfig.from_yaml(repo_root / "src/skydive/train/configs/tier_b_pp_4b_v2_2_wave3.yaml")
+    assert w3_4b.learning_rate == pytest.approx(3.0e-6)
+    assert w3_4b.init_distinct_protocol_embeddings is False
+    assert w3_4b.force_corner_anchors is True
+    assert w3_4b.gui_wait_weight_scale == pytest.approx(0.03)
+    assert w3_4b.gui_sleep_weight_scale == pytest.approx(4.0)
+    assert w3_4b.mask_gui_t0_preroll_wait is True
+    assert w3_4b.mask_gui_post_say_wait is True
+    assert w3_4b.think_drop_prob == pytest.approx(0.65)
+    assert w3_4b.think_drop_buckets == ["real_os_streaming_agentnet"]
+    assert w3_4b.bucket_loss_scales["ablation_c_s4_c2"] == pytest.approx(11.0)
+    assert w3_4b.bucket_loss_scales["zoom_foveation_pack_v1"] == pytest.approx(20.0)
+    assert w3_4b.bucket_loss_scales["full_duplex_chat_pack_v1"] == pytest.approx(17.5)
+    assert w3_4b.scenario_loss_scales["d1_"] == pytest.approx(34.0)
+
+    w3_q4 = SFTConfig.from_yaml(repo_root / "src/skydive/train/configs/qwen4_35b_wave3_polish.yaml")
+    assert w3_q4.train_mode == "full"
+    assert w3_q4.trainer_backend == "torch_fsdp2"
+    assert w3_q4.learning_rate == pytest.approx(3.0e-6)
+    assert w3_q4.init_distinct_protocol_embeddings is False
+    assert w3_q4.force_corner_anchors is True
+    assert w3_q4.gui_wait_weight_scale == pytest.approx(0.03)
+    assert w3_q4.gui_sleep_weight_scale == pytest.approx(4.0)
+    assert w3_q4.mask_gui_t0_preroll_wait is True
+    assert w3_q4.mask_gui_post_say_wait is True
+    assert w3_q4.think_drop_prob == pytest.approx(0.0)
+    assert not w3_q4.think_drop_buckets
+    assert w3_q4.attn_implementation == "sdpa"
+    assert w3_q4.experts_implementation == "grouped_mm"
+    assert w3_q4.use_liger_kernel is True
+    assert w3_q4.offload_ple_to_cpu_pinned is True
+    assert w3_q4.bucket_loss_scales["real_os_streaming_agentnet"] == pytest.approx(1.3)
 
 
 def test_surgical_gui_t0_and_post_say_wait_masks_and_k_recompute(tmp_path: Path) -> None:

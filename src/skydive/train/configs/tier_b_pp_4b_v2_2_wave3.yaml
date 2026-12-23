@@ -1,0 +1,96 @@
+# Tier B++ 4B v2.2 Wave-3 Polish: Long-Horizon Multi-Task C2 + Composite + Zoom-v2 + Clean Safety/Chat + Honest-Verify
+# Continuation run from tier_b_pp_4b_v2_1/final on 16x 80 GB GPUs RDMA DDP (~0.135B seen tok, ~527 steps).
+# 50.8% effective CE on 4 verified Wave-3 packs (Pack C 22.0%, Pack A 12.5%, Pack B 10.3%, Pack D 6.1%) +
+# 49.2% anti-forgetting streaming anchors, keeping native Qwen3.5 binary thinking + 2-corner anchors.
+# Path placeholders (${SKY_OSS_CKPT}, ${SKY_OSS_DATA}, ${SKY_LOG_DIR}) expand via SFTConfig.from_yaml()
+# with portable defaults (./checkpoints, ./data, ./logs).
+stage: sft_v2
+run_name: skydive_tier_b_pp_4b_v2_2_wave3
+model_path: ${SKY_OSS_CKPT}/sft_v2/tier_b_pp_4b_v2_1/final
+output_dir: ${SKY_OSS_CKPT}/sft_v2/tier_b_pp_4b_v2_2_wave3
+live_log_dir: ${SKY_LOG_DIR}/live_tier_b_pp_4b_v2_2_wave3
+train_mode: full
+allow_research_only: true
+enforce_clean_base_for_v2: false
+force_corner_anchors: true
+
+training_manifest: ${SKY_OSS_DATA}/vit_cache_tier_b_pp_corners/tier_b_pp_4b_v2_2_wave3_manifest.json
+expected_vit_model_id: Qwen/Qwen3.5-4B
+
+# Calibrated 50.8% Wave-3 / 49.2% streaming anchor gradient shares (1:1 with manifest loss_weight_scale)
+bucket_loss_scales:
+  ablation_c_s4_c2: 11.0
+  zoom_foveation_pack_v1: 20.0
+  full_duplex_chat_pack_v1: 17.5
+  real_os_streaming_grounding: 3.0
+  bucket1_farm: 8.5
+  real_os_streaming_agentnet: 3.0
+  tier_b_deep_think_b1: 6.5
+  b1_gui_narration_pack_v1: 2.0
+  bucket2_onestreamer: 20.0
+  b1_composite_ops_v1: 20.0
+
+scenario_loss_scales:
+  d1_: 34.0
+  d2_: 34.0
+  d3_: 34.0
+  recovery_: 9.0
+  s3_fork_neg: 8.5
+  s3_fork_pos: 10.0
+
+b2r_wait_weight_scale: 0.12
+b2r_say_open_weight_scale: 1.5
+gui_wait_weight_scale: 0.03
+gui_say_open_weight_scale: 1.0
+gui_sleep_weight_scale: 4.0
+mask_gui_t0_preroll_wait: true
+mask_gui_post_say_wait: true
+normalize_loss_weights_global_mean: true
+
+max_seq_len: 16384
+forbid_pure_s3_bins: true
+max_s3_fraction_per_bin: 0.50
+min_regular_per_batch: 1
+enforce_mixed_s3_batch: true
+pad_to_multiple_of: 4096
+
+think_drop_prob: 0.65
+think_drop_buckets: ["real_os_streaming_agentnet"]
+empty_think_token_ids: [271]
+
+# 16x 80 GB GPUs RDMA DDP (grad_accum=1 -> 262,144 tok/step)
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 1
+num_train_epochs: 1.0
+max_steps: -1
+learning_rate: 3.0e-6
+weight_decay: 0.01
+warmup_ratio: 0.05
+lr_scheduler_type: cosine
+max_grad_norm: 1.0
+bf16: true
+gradient_checkpointing: true
+gradient_checkpointing_every_n: 1
+attn_implementation: flash_attention_2
+use_triton_kahan: true
+use_liger_kernel: false
+seed: 42
+
+optimizer_mode: kahan_bf16
+promote_sensitive_fp32: true
+init_distinct_protocol_embeddings: false
+enforce_packed_isolation_check: true
+enforce_weight_update_check: true
+weight_check_step: 10
+logging_steps: 20
+save_steps: 250
+save_total_limit: 2
+save_trainer_state: false
+dataloader_num_workers: 4
+
+drop_visual: true
+drop_mtp: true
+strict_4d_position_ids: true
+offload_ple_to_cpu_pinned: false
+monitor_router_entropy: false
+trainer_backend: torch_ddp
