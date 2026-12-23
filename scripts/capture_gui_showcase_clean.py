@@ -347,8 +347,10 @@ def _run_showcase_session(
         last_captured_img: Image.Image = f0
         just_zoomed = False
         just_said = False
+        if hasattr(vit, "reset_pregate"):
+            vit.reset_pregate()
         tv0 = time.perf_counter()
-        emb0 = vit.encode_frame(f0, target_size=(width, height))
+        emb0 = vit.encode_frame(f0, target_size=(width, height), pixel_pregate_max_diff=2)
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         vit_ms0 = (time.perf_counter() - tv0) * 1000.0
@@ -446,20 +448,23 @@ def _run_showcase_session(
             compacted_this_tick = False
 
             if tick_i > 0:
-                if just_zoomed and not perturbed_this_tick:
-                    # Option A Active Foveation (#545): zoom_observation `<|image_pad|>` is ALREADY
-                    # the trailing tick — decode immediately without inserting a wait_heartbeat!
+                if (just_zoomed or just_said) and not perturbed_this_tick:
+                    # Option A Active Foveation (#545) & #74 zero-delay post-<|/say|> cadence:
+                    # skip screenshot/ViT/Gate so blinking-cursor phantom deltas never break
+                    # `<|/say|><think><|act|>` continuation or zoom_observation decoding!
                     just_zoomed = False
+                    just_said = False
                     vit_ms = 0.0
                     extend_ms = 0.0
                     vis_fed = 0
                     mod4_pad = 0
                 else:
                     just_zoomed = False
+                    just_said = False
                     cur_img, frame_png, t_tick_start_s = _snap_and_record(t0_wall, f"t{tick_i:02d}_in")
                     last_captured_img = cur_img
                     tv = time.perf_counter()
-                    cur_emb = vit.encode_frame(cur_img, target_size=(width, height))
+                    cur_emb = vit.encode_frame(cur_img, target_size=(width, height), pixel_pregate_max_diff=2)
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()
                     vit_ms = (time.perf_counter() - tv) * 1000.0
@@ -487,15 +492,10 @@ def _run_showcase_session(
                     elif dec.has_visual_update and tick_built is not None:
                         vis_fed = len(tick_built.visual_coords)
                         mod4_pad = int(tick_built.pad_count)
-                    elif not just_said:
+                    else:
                         runner.ingest_wait_heartbeat(t_tick_start_s)
                         vis_fed = 0
                         mod4_pad = 0
-                    else:
-                        # #74 zero-delay post-<|/say|> boundary: skip redundant wait heartbeat when screen is clean
-                        vis_fed = 0
-                        mod4_pad = 0
-                    just_said = False
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()
                     extend_ms = (time.perf_counter() - te) * 1000.0
@@ -598,17 +598,39 @@ def _run_showcase_session(
                 else:
                     if str(raw_step.action_type).startswith("zoom_") and runner.active_zoom_bbox is not None:
                         zoom_bbox_norm = list(runner.active_zoom_bbox)
+                    resolved_action_type = str(raw_step.action_type)
+                    zoom_missing_err = False
                     try:
                         act = runner.resolve_action_to_global(raw_step)
                     except RuntimeError:
+                        zoom_missing_err = True
                         act = raw_step
-                    resolved_action_type = str(raw_step.action_type)
-                    if act.x is not None and act.y is not None:
-                        click_xy = (float(act.x), float(act.y))
 
-                    if act.action_type in (ActionType.TERMINATE.value, ActionType.REFUSE.value):
+                    if zoom_missing_err:
+                        from skydive.protocol.ticks import AckStatus
+                        from skydive.runner.guard import GuardDecision
+
+                        t_rej_s = round(time.monotonic() - t0_wall, 4)
+                        ack_id_rej = runner.guard.allocate_ack_id()
+                        rej_dec = GuardDecision(
+                            ack_id=ack_id_rej,
+                            status=AckStatus.REJECTED_TARGET_CHANGED,
+                            dispatched=False,
+                            max_target_cos_dist=1.0,
+                            target_cells=[],
+                            ack_text=f"[ack #{ack_id_rej}: rejected: no_active_zoom]",
+                        )
+                        guard_status = "rejected: no_active_zoom"
+                        ack_text = rej_dec.ack_text
+                        num_rej += 1
+                        runner.ingest_action_ack(t_rej_s, rej_dec)
+                    elif act.action_type in (ActionType.TERMINATE.value, ActionType.REFUSE.value):
+                        if act.x is not None and act.y is not None:
+                            click_xy = (float(act.x), float(act.y))
                         guard_status = str(act.action_type)
                     else:
+                        if act.x is not None and act.y is not None:
+                            click_xy = (float(act.x), float(act.y))
                         tg0 = time.perf_counter()
                         t_guard_start_s = round(time.monotonic() - t0_wall, 4)
 
@@ -1016,8 +1038,11 @@ def _run_zoom_foveation_sessions(
             f0, f0_png, _ = _snap_and_record(t0_wall, "init")
             last_captured_img: Image.Image = f0
             just_zoomed = False
+            just_reset_task = False
+            if hasattr(vit, "reset_pregate"):
+                vit.reset_pregate()
             tv0 = time.perf_counter()
-            emb0 = vit.encode_frame(f0, target_size=global_size)
+            emb0 = vit.encode_frame(f0, target_size=global_size, pixel_pregate_max_diff=2)
             if torch.cuda.is_available():
                 torch.cuda.synchronize()
             vit_ms0 = (time.perf_counter() - tv0) * 1000.0
@@ -1067,13 +1092,22 @@ def _run_zoom_foveation_sessions(
                 compacted_this_tick = False
 
                 if tick_i > 0:
-                    if just_zoomed:
+                    if just_zoomed or just_said or just_reset_task:
+                        if just_reset_task:
+                            is_kf = True
+                            vis_fed = 880
+                            dirty_ratio = 1.0
+                            vit_ms = vit_ms0
+                            extend_ms = extend_ms0
+                            frame_png = f0_png
                         just_zoomed = False
+                        just_said = False
+                        just_reset_task = False
                     else:
                         cur_img, frame_png, t_tick_start_s = _snap_and_record(t0_wall, f"t{tick_i:02d}_in")
                         last_captured_img = cur_img
                         tv = time.perf_counter()
-                        cur_emb = vit.encode_frame(cur_img, target_size=global_size)
+                        cur_emb = vit.encode_frame(cur_img, target_size=global_size, pixel_pregate_max_diff=2)
                         if torch.cuda.is_available():
                             torch.cuda.synchronize()
                         vit_ms = (time.perf_counter() - tv) * 1000.0
@@ -1100,9 +1134,8 @@ def _run_zoom_foveation_sessions(
                         elif dec.has_visual_update and tick_built is not None:
                             vis_fed = len(tick_built.visual_coords)
                             mod4_pad = int(tick_built.pad_count)
-                        elif not just_said:
+                        else:
                             runner.ingest_wait_heartbeat(t_tick_start_s)
-                        just_said = False
                         if torch.cuda.is_available():
                             torch.cuda.synchronize()
                         extend_ms = (time.perf_counter() - te) * 1000.0
@@ -1181,43 +1214,93 @@ def _run_zoom_foveation_sessions(
                     else:
                         if str(raw_step.action_type).startswith("zoom_") and runner.active_zoom_bbox is not None:
                             zoom_bbox_norm = list(runner.active_zoom_bbox)
+                        resolved_action_type = str(raw_step.action_type)
+                        zoom_missing_err = False
                         try:
                             act = runner.resolve_action_to_global(raw_step)
                         except RuntimeError:
+                            zoom_missing_err = True
                             act = raw_step
-                        resolved_action_type = str(raw_step.action_type)
-                        if act.x is not None and act.y is not None:
-                            click_xy = (float(act.x), float(act.y))
-                        tg0 = time.perf_counter()
-                        t_guard_start_s = round(time.monotonic() - t0_wall, 4)
-                        if recorder is not None:
-                            execute_playwright_action_smooth(page, act, native_w, native_h, recorder=recorder)
+
+                        if zoom_missing_err:
+                            from skydive.protocol.ticks import AckStatus
+                            from skydive.runner.guard import GuardDecision
+
+                            t_rej_s = round(time.monotonic() - t0_wall, 4)
+                            ack_id_rej = runner.guard.allocate_ack_id()
+                            rej_dec = GuardDecision(
+                                ack_id=ack_id_rej,
+                                status=AckStatus.REJECTED_TARGET_CHANGED,
+                                dispatched=False,
+                                max_target_cos_dist=1.0,
+                                target_cells=[],
+                                ack_text=f"[ack #{ack_id_rej}: rejected: no_active_zoom]",
+                            )
+                            guard_status = "rejected: no_active_zoom"
+                            ack_text = rej_dec.ack_text
+                            num_rej += 1
+                            runner.ingest_action_ack(t_rej_s, rej_dec)
+                        elif act.action_type in (ActionType.TERMINATE.value, ActionType.REFUSE.value):
+                            guard_status = str(act.action_type)
                         else:
-                            _execute_playwright_action(page, act, native_w, native_h)
-                        page.wait_for_timeout(90)
-                        post_img, post_frame_png, t_post_frame_s = _snap_and_record(t0_wall, f"t{tick_i:02d}_post")
-                        last_captured_img = post_img
-                        post_emb = vit.encode_frame(post_img, target_size=global_size)
-                        if torch.cuda.is_available():
-                            torch.cuda.synchronize()
-                        t_guard_s = round(time.monotonic() - t0_wall, 4)
-                        gdec = runner.guard.evaluate(
-                            step=act,
-                            timestamp_sec=t_guard_s,
-                            pre_act_embeds=runner.gate.belief_ref,
-                            fresh_embeds=runner.gate.belief_ref,
-                        )
-                        guard_status = str(gdec.status.value)
-                        guard_delta = float(gdec.max_target_cos_dist)
-                        ack_text = str(gdec.ack_text)
-                        guard_ms = (time.perf_counter() - tg0) * 1000.0
-                        t_guard_end_s = round(time.monotonic() - t0_wall, 4)
-                        num_disp += 1
-                        runner.ingest_action_ack(t_guard_s, gdec, fresh_frame_embeds=post_emb)
-                        prev_click_xy = click_xy
-                        st_now = page.evaluate("() => window.__ZOOM_STATE__")
-                        if st_now and st_now.get("clicked_target"):
-                            subtask_passed = True
+                            if act.x is not None and act.y is not None:
+                                click_xy = (float(act.x), float(act.y))
+                            pre_act_embeds = runner.last_seen_frame_embeds
+                            tg0 = time.perf_counter()
+                            t_guard_start_s = round(time.monotonic() - t0_wall, 4)
+                            page.wait_for_timeout(17)
+                            fresh_img = _grab_clean_rgb()
+                            fresh_emb = vit.encode_frame(
+                                fresh_img, target_size=global_size, pixel_pregate_max_diff=2
+                            )
+                            if torch.cuda.is_available():
+                                torch.cuda.synchronize()
+                            t_guard_s = round(time.monotonic() - t0_wall, 4)
+                            gdec = runner.guard.evaluate(
+                                step=act,
+                                timestamp_sec=t_guard_s,
+                                pre_act_embeds=pre_act_embeds,
+                                fresh_embeds=fresh_emb,
+                                user_input_pending=False,
+                            )
+                            guard_status = str(gdec.status.value)
+                            guard_delta = float(gdec.max_target_cos_dist)
+                            ack_text = str(gdec.ack_text)
+                            guard_ms = (time.perf_counter() - tg0) * 1000.0
+                            t_guard_end_s = round(time.monotonic() - t0_wall, 4)
+
+                            if gdec.dispatched:
+                                num_disp += 1
+                                if recorder is not None:
+                                    execute_playwright_action_smooth(page, act, native_w, native_h, recorder=recorder)
+                                else:
+                                    _execute_playwright_action(page, act, native_w, native_h)
+                                page.wait_for_timeout(90)
+                                post_img, post_frame_png, t_post_frame_s = _snap_and_record(
+                                    t0_wall, f"t{tick_i:02d}_post"
+                                )
+                                last_captured_img = post_img
+                                post_emb = vit.encode_frame(
+                                    post_img, target_size=global_size, pixel_pregate_max_diff=2
+                                )
+                                if torch.cuda.is_available():
+                                    torch.cuda.synchronize()
+                                runner.ingest_action_ack(t_guard_s, gdec, fresh_frame_embeds=post_emb)
+                                prev_click_xy = click_xy
+                                st_now = page.evaluate("() => window.__ZOOM_STATE__")
+                                if st_now and st_now.get("clicked_target"):
+                                    subtask_passed = True
+                            else:
+                                num_rej += 1
+                                last_captured_img = fresh_img
+                                f_gate = runner.gate.step(fresh_emb, timestamp_sec=t_guard_s)
+                                runner.ingest_action_ack(
+                                    t_guard_s,
+                                    gdec,
+                                    quad_coords=f_gate.quad_coords or None,
+                                    visual_embeds=f_gate.visual_embeds,
+                                    fresh_frame_embeds=fresh_emb,
+                                )
                 elif out.stop_reason in ("wait", "sleep") or out.mode in ("wait", "sleep"):
                     rem_wall = max(0.0, max_wall_s - (time.monotonic() - t0_wall))
                     actual_wait_sec = min(0.4, rem_wall)
@@ -1316,7 +1399,30 @@ def _run_zoom_foveation_sessions(
                             recorder.install_demo_enhancements()
                         page.wait_for_timeout(120)
                         t_usr = round(time.monotonic() - t0_wall, 4)
-                        runner.ingest_user_input(timestamp_sec=t_usr, user_text=nxt_spec.goal)
+                        # Cleanly reset session on unrelated 1080p page navigation so prior zoom_click
+                        # trajectories never poison a brand-new task's zoom() decision!
+                        nxt_img, nxt_png, _ = _snap_and_record(t0_wall, f"sub{cur_sub_idx}_init")
+                        last_captured_img = nxt_img
+                        f0_png = nxt_png
+                        if hasattr(vit, "reset_pregate"):
+                            vit.reset_pregate()
+                        tv_n = time.perf_counter()
+                        nxt_emb = vit.encode_frame(nxt_img, target_size=global_size, pixel_pregate_max_diff=2)
+                        if torch.cuda.is_available():
+                            torch.cuda.synchronize()
+                        vit_ms0 = (time.perf_counter() - tv_n) * 1000.0
+                        te_n = time.perf_counter()
+                        runner.start_session(
+                            initial_frame_embeds=nxt_emb,
+                            timestamp_sec=t_usr,
+                            user_goal=nxt_spec.goal,
+                        )
+                        if torch.cuda.is_available():
+                            torch.cuda.synchronize()
+                        extend_ms0 = (time.perf_counter() - te_n) * 1000.0
+                        cum_vis_fed += 880
+                        cum_vis_dense += 880
+                        just_reset_task = True
                         user_events_log.append(
                             {
                                 "t_s": t_usr,

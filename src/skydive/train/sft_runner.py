@@ -792,6 +792,8 @@ class SFTConfig:
     b2r_say_open_weight_scale: float = 1.0
     gui_wait_weight_scale: float = 1.0
     gui_say_open_weight_scale: float = 1.0
+    mask_gui_t0_preroll_wait: bool = False
+    mask_gui_post_say_wait: bool = False
     normalize_loss_weights_global_mean: bool = False
     data_fraction: float = 1.0
 
@@ -985,6 +987,7 @@ def build_sft_dataset_and_dataloader(
     pad_align_id: int = 198,
     wait_token_id: int | None = None,
     say_start_token_id: int | None = None,
+    say_end_token_id: int | None = None,
     act_start_token_id: int | None = None,
 ) -> tuple[PackedCacheDataset, MixedS3BatchSampler, SkydiveOfflineCollator, DataLoader]:
     """Build packed 16K dataset, S3-mixed batch sampler, offline collator, and DataLoader."""
@@ -1016,8 +1019,11 @@ def build_sft_dataset_and_dataloader(
         b2r_say_open_weight_scale=cfg.b2r_say_open_weight_scale,
         gui_wait_weight_scale=cfg.gui_wait_weight_scale,
         gui_say_open_weight_scale=cfg.gui_say_open_weight_scale,
+        mask_gui_t0_preroll_wait=cfg.mask_gui_t0_preroll_wait,
+        mask_gui_post_say_wait=cfg.mask_gui_post_say_wait,
         wait_token_id=wait_token_id,
         say_start_token_id=say_start_token_id,
+        say_end_token_id=say_end_token_id,
         act_start_token_id=act_start_token_id,
         entry_repeat_weights=entry_repeat_weights,
         data_fraction=cfg.data_fraction,
@@ -1641,8 +1647,26 @@ def run_torch_sft_loop(
                 is_pure_s3_flags=dataset.is_pure_s3_flags,
             )
 
+        num_batches = len(sampler)
+        skip_batches = (
+            min(resume_batch_idx + 1, num_batches)
+            if (epoch == start_epoch and resume_batch_idx >= 0)
+            else 0
+        )
+        ep_sampler: Any = sampler
+        if skip_batches > 0:
+            # Zero-I/O fast-forward: slice skipped batch indices BEFORE DataLoader reads bins from storage!
+            ep_sampler = list(sampler)[skip_batches:]
+            if rank == 0:
+                logger.info(
+                    "P0-9 fast-forwarded batch_sampler by %d/%d batches on epoch %d (0 skipped bins read from storage)",
+                    skip_batches,
+                    num_batches,
+                    epoch,
+                )
+
         ep_dl_kwargs: dict[str, Any] = {
-            "batch_sampler": sampler,
+            "batch_sampler": ep_sampler,
             "collate_fn": collator,
             "num_workers": cfg.dataloader_num_workers,
             "pin_memory": (dev.type == "cuda"),
@@ -1651,14 +1675,12 @@ def run_torch_sft_loop(
             ep_dl_kwargs["persistent_workers"] = True
             ep_dl_kwargs["prefetch_factor"] = 2
         loader = DataLoader(dataset, **ep_dl_kwargs)
-        num_batches = len(loader)
         rem_batches = num_batches % cfg.gradient_accumulation_steps
         tail_start_idx = (num_batches - rem_batches) if rem_batches > 0 else num_batches
         accum_in_window = 0
 
-        for b_idx, batch in enumerate(loader):
-            if epoch == start_epoch and b_idx <= resume_batch_idx:
-                continue
+        for raw_idx, batch in enumerate(loader):
+            b_idx = raw_idx + skip_batches
             if global_step >= total_opt_steps:
                 break
 
@@ -2652,6 +2674,7 @@ def run_sft_from_config(cfg: SFTConfig) -> dict[str, Any]:
         pad_align_id=bindings.pad_align_id,
         wait_token_id=bindings.wait_id,
         say_start_token_id=bindings.say_start_id,
+        say_end_token_id=bindings.say_end_id,
         act_start_token_id=bindings.act_start_id,
     )
 

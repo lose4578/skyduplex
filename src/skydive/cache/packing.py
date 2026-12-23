@@ -998,8 +998,11 @@ class PackedCacheDataset(Dataset[PackedSequence]):
         b2r_say_open_weight_scale: float = 1.0,
         gui_wait_weight_scale: float = 1.0,
         gui_say_open_weight_scale: float = 1.0,
+        mask_gui_t0_preroll_wait: bool = False,
+        mask_gui_post_say_wait: bool = False,
         wait_token_id: int | None = None,
         say_start_token_id: int | None = None,
+        say_end_token_id: int | None = None,
         act_start_token_id: int | None = None,
         forbid_b2r_positive_say_truncation: bool = True,
         forbid_supervised_action_truncation: bool = False,
@@ -1034,6 +1037,8 @@ class PackedCacheDataset(Dataset[PackedSequence]):
         self.b2r_say_open_weight_scale = float(b2r_say_open_weight_scale)
         self.gui_wait_weight_scale = float(gui_wait_weight_scale)
         self.gui_say_open_weight_scale = float(gui_say_open_weight_scale)
+        self.mask_gui_t0_preroll_wait = bool(mask_gui_t0_preroll_wait)
+        self.mask_gui_post_say_wait = bool(mask_gui_post_say_wait)
         if self.b2r_wait_weight_scale <= 0.0:
             raise ValueError(f"b2r_wait_weight_scale must be > 0, got {self.b2r_wait_weight_scale}")
         if self.b2r_say_open_weight_scale <= 0.0:
@@ -1048,13 +1053,25 @@ class PackedCacheDataset(Dataset[PackedSequence]):
             )
         self.wait_token_id = int(wait_token_id) if wait_token_id is not None else None
         self.say_start_token_id = int(say_start_token_id) if say_start_token_id is not None else None
+        self.say_end_token_id = int(say_end_token_id) if say_end_token_id is not None else None
         self.act_start_token_id = int(act_start_token_id) if act_start_token_id is not None else None
         self.forbid_b2r_positive_say_truncation = bool(forbid_b2r_positive_say_truncation)
         self.forbid_supervised_action_truncation = bool(forbid_supervised_action_truncation)
-        if (self.b2r_wait_weight_scale != 1.0 or self.gui_wait_weight_scale != 1.0) and self.wait_token_id is None:
+        if (
+            self.b2r_wait_weight_scale != 1.0
+            or self.gui_wait_weight_scale != 1.0
+            or self.mask_gui_t0_preroll_wait
+            or self.mask_gui_post_say_wait
+        ) and self.wait_token_id is None:
             raise ValueError(
                 "wait_token_id (from ProtocolTokens.wait_id) is required when "
-                "b2r_wait_weight_scale != 1.0 or gui_wait_weight_scale != 1.0"
+                "b2r_wait_weight_scale != 1.0, gui_wait_weight_scale != 1.0, "
+                "mask_gui_t0_preroll_wait=True, or mask_gui_post_say_wait=True"
+            )
+        if self.mask_gui_post_say_wait and self.say_end_token_id is None:
+            raise ValueError(
+                "say_end_token_id (from ProtocolTokens.say_end_id) is required when "
+                "mask_gui_post_say_wait=True"
             )
         if (
             self.b2r_say_open_weight_scale != 1.0 or self.gui_say_open_weight_scale != 1.0
@@ -1245,15 +1262,18 @@ class PackedCacheDataset(Dataset[PackedSequence]):
         loss_weights: torch.Tensor,
         meta: CacheSampleMeta,
     ) -> torch.Tensor:
-        """Apply sample-level bucket/scenario & per-token wait/say-open scales to non-S3 supervised tokens."""
+        """Apply sample-level bucket/scenario, surgical GUI wait masks, & per-token scales to non-S3 supervised tokens."""
         scale, is_scen = self._resolve_loss_scale(meta)
         need_b2r_tok_scale = meta.bucket == "bucket2_onestreamer" and (
             self.b2r_wait_weight_scale != 1.0 or self.b2r_say_open_weight_scale != 1.0
         )
+        need_gui_wait_mask = meta.bucket != "bucket2_onestreamer" and (
+            self.mask_gui_t0_preroll_wait or self.mask_gui_post_say_wait
+        )
         need_gui_tok_scale = meta.bucket != "bucket2_onestreamer" and (
             self.gui_wait_weight_scale != 1.0 or self.gui_say_open_weight_scale != 1.0
         )
-        if not (scale != 1.0 or need_b2r_tok_scale or need_gui_tok_scale):
+        if not (scale != 1.0 or need_b2r_tok_scale or need_gui_wait_mask or need_gui_tok_scale):
             return loss_weights
         lw = loss_weights.clone()
         # Build explicit S3 fork mask from metadata (NEVER rely on a fragile `lw > 0.5` heuristic!)
@@ -1262,6 +1282,46 @@ class PackedCacheDataset(Dataset[PackedSequence]):
             if 0 <= int(fi) < lw.shape[0]:
                 s3_mask[int(fi)] = True
         non_s3_sup = (lw > 0.0) & (~s3_mask)
+
+        # 0. Surgical GUI wait masks (non-B2R GUI buckets ONLY; preserves B2R 0.12 & post-action S2 loading waits!)
+        if need_gui_wait_mask and self.wait_token_id is not None:
+            is_wait = (input_ids == self.wait_token_id) & non_s3_sup
+            if bool(is_wait.any()):
+                if self.mask_gui_t0_preroll_wait:
+                    # Mask all leading `<|wait|>` tokens strictly before the first non-`<|wait|>`
+                    # supervised decision (settled Playwright T0 pre-rolls -> 0%, while post-action
+                    # S2 loading-spinner waits stay supervised and hypothetical wait-only samples are preserved).
+                    non_wait_sup = non_s3_sup & (input_ids != self.wait_token_id)
+                    nz_real = non_wait_sup.nonzero(as_tuple=False)
+                    if nz_real.numel() > 0:
+                        first_real = int(nz_real[0].item())
+                        if first_real > 0 and bool(is_wait[:first_real].any()):
+                            lw[:first_real] = torch.where(
+                                is_wait[:first_real],
+                                torch.zeros_like(lw[:first_real]),
+                                lw[:first_real],
+                            )
+                if self.mask_gui_post_say_wait and self.say_end_token_id is not None:
+                    # Mask any contiguous `<|wait|>` decision(s) immediately following `<|/say|>`
+                    # (eliminating `b1_gui_narration`'s post-`<|/say|>` Playwright backoff wait branch).
+                    say_ends = (input_ids == self.say_end_token_id).nonzero(as_tuple=False)
+                    if say_ends.numel() > 0:
+                        sup_positions = non_s3_sup.nonzero(as_tuple=False).view(-1).tolist()
+                        ids_list = input_ids.tolist()
+                        wait_id = self.wait_token_id
+                        # Walk sorted supervised positions once per `<|/say|>` using bisect
+                        import bisect
+
+                        for p_end_t in say_ends.view(-1).tolist():
+                            k = bisect.bisect_right(sup_positions, p_end_t)
+                            while k < len(sup_positions):
+                                pos = sup_positions[k]
+                                if ids_list[pos] == wait_id:
+                                    lw[pos] = 0.0
+                                    k += 1
+                                else:
+                                    break
+                non_s3_sup = (lw > 0.0) & (~s3_mask)
 
         # 1. Apply sample-level scenario or bucket scale to supervised non-S3 tokens
         if scale != 1.0 and (is_scen or not meta.is_s3_fork):

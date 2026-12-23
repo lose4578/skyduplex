@@ -312,6 +312,158 @@ def test_canonical_training_yamls_have_only_real_buckets() -> None:
         for dead_key in ("chat_greeting_", "safety_refusal_", "anti_wait_recovery_"):
             assert dead_key not in cfg.scenario_loss_scales
 
+    # Verify calibrated Wave-2 Qwen4 anti-wait & T0 rebalance parameters
+    q4_cfg = SFTConfig.from_yaml(repo_root / "src/skydive/train/configs/qwen4_35b_full_fsdp2.yaml")
+    assert q4_cfg.gui_wait_weight_scale == pytest.approx(0.03)
+    assert q4_cfg.gui_say_open_weight_scale == pytest.approx(1.0)
+    assert q4_cfg.b2r_wait_weight_scale == pytest.approx(0.12)
+    assert q4_cfg.bucket_loss_scales["b1_gui_narration_pack_v1"] == pytest.approx(3.5)
+    assert q4_cfg.scenario_loss_scales["a2_"] == pytest.approx(1.0)
+    assert q4_cfg.scenario_loss_scales["a3_"] == pytest.approx(1.0)
+    assert q4_cfg.mask_gui_t0_preroll_wait is True
+    assert q4_cfg.mask_gui_post_say_wait is True
+
+
+def test_surgical_gui_t0_and_post_say_wait_masks_and_k_recompute(tmp_path: Path) -> None:
+    """Verify #234 surgical wait masks in PackedCacheDataset:
+    (i) settled Farm T0 pre-roll <|wait|> masked to 0.0,
+    (ii) genuine post-action S2 loading-spinner <|wait|> preserved at gui_wait_weight_scale=0.03,
+    (iii) post-<|/say|> <|wait|> chain masked to 0.0 (even across visual/timestamp gap),
+    (iv) B2R (bucket2_onestreamer) 0.12 untouched,
+    (v) compute_post_transform_weight_stats() recomputes exact global K cleanly.
+    """
+    tok = _ToyTokenizer()
+    pt = bind_protocol_tokens(tok, model_vocab_size=248320)
+    ck = CacheKeySpec(
+        vit_model_id="Qwen/Qwen3.5-4B",
+        grid_hw=(2, 4),
+        bitrate_tier="streaming_v2",
+        gate_params_hash="masktest12345678",
+    )
+
+    def _mk(sid: str, bucket: str, scenario: str, ids_list: list[int], lw_list: list[float]) -> CachedSample:
+        n = len(ids_list)
+        ids = torch.tensor(ids_list, dtype=torch.int64)
+        lw = torch.tensor(lw_list, dtype=torch.float32)
+        mrope = compute_sparse_mrope_positions(ids_list, None, grid_hw=(2, 4), mode="full_canvas")
+        return CachedSample(
+            visual_embeds=torch.empty((0, 16), dtype=torch.bfloat16),
+            quad_coords=torch.empty((0, 2), dtype=torch.int32),
+            input_ids=ids,
+            position_ids=mrope.position_ids,
+            loss_weights=lw,
+            ple_input_ids=mrope.ple_input_ids,
+            meta=CacheSampleMeta(
+                sample_id=sid,
+                bucket=bucket,
+                scenario_type=scenario,
+                is_s3_fork=False,
+            ),
+        )
+
+    # 1. Farm regular_s2: T0 pre-roll waits (idx 1,3) -> tick sep (idx 4) -> act (idx 5,6) -> genuine post-action S2 loading wait (idx 8)
+    farm_ids = [100, pt.wait_id, 101, pt.wait_id, 104, pt.act_start_id, pt.act_end_id, 102, pt.wait_id, 103, pt.act_start_id]
+    farm_lw = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0]
+
+    # 2. b1_gui_narration: say (idx 1..3) -> gap (idx 4) -> post-say waits (idx 5,7) -> act (idx 9)
+    nar_ids = [100, pt.say_start_id, 105, pt.say_end_id, 106, pt.wait_id, 107, pt.wait_id, 108, pt.act_start_id]
+    nar_lw = [0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]
+
+    # 3. Wait-only GUI edge case: must NOT be zeroed out entirely
+    wait_only_ids = [100, pt.wait_id, 101, pt.wait_id]
+    wait_only_lw = [0.0, 1.0, 0.0, 1.0]
+
+    # 4. B2R proactive video: leading <|wait|> AND post-<|/say|> <|wait|> must stay untouched at 0.12!
+    b2r_ids = [100, pt.wait_id, 101, pt.say_start_id, pt.say_end_id, 102, pt.wait_id]
+    b2r_lw = [0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]
+
+    w1 = CacheShardWriter(tmp_path / "b1", bucket="bucket1_farm", cache_key=ck)
+    w1.add(_mk("farm_s2", "bucket1_farm", "regular_s2", farm_ids, farm_lw))
+    w1.add(_mk("farm_wait_only", "bucket1_farm", "s5", wait_only_ids, wait_only_lw))
+    w1.close()
+
+    w2 = CacheShardWriter(tmp_path / "nar", bucket="b1_gui_narration_pack_v1", cache_key=ck)
+    w2.add(_mk("nar_01", "b1_gui_narration_pack_v1", "gui_narration_batch0", nar_ids, nar_lw))
+    w2.close()
+
+    w3 = CacheShardWriter(tmp_path / "b2r", bucket="bucket2_onestreamer", cache_key=ck)
+    w3.add(_mk("b2r_01", "bucket2_onestreamer", "proactive_pos", b2r_ids, b2r_lw))
+    w3.close()
+
+    dirs = [
+        resolve_bucket_cache_dir(tmp_path / "b1", "bucket1_farm", ck.cache_key_hash()),
+        resolve_bucket_cache_dir(tmp_path / "nar", "b1_gui_narration_pack_v1", ck.cache_key_hash()),
+        resolve_bucket_cache_dir(tmp_path / "b2r", "bucket2_onestreamer", ck.cache_key_hash()),
+    ]
+    reader = CacheShardReader(dirs, allow_research_only=True)
+    ds = PackedCacheDataset(
+        reader,
+        max_seq_len=128,
+        bucket_loss_scales={
+            "bucket1_farm": 8.5,
+            "b1_gui_narration_pack_v1": 3.5,
+            "bucket2_onestreamer": 25.0,
+        },
+        b2r_wait_weight_scale=0.12,
+        b2r_say_open_weight_scale=1.5,
+        gui_wait_weight_scale=0.03,
+        gui_say_open_weight_scale=1.0,
+        mask_gui_t0_preroll_wait=True,
+        mask_gui_post_say_wait=True,
+        wait_token_id=pt.wait_id,
+        say_start_token_id=pt.say_start_id,
+        say_end_token_id=pt.say_end_id,
+        shuffle=False,
+    )
+    packed = ds[0]
+    cu = packed.cu_seqlens.tolist()
+    by_sid = {
+        sid: packed.loss_weights[cu[i] : cu[i + 1]].tolist()
+        for i, sid in enumerate(packed.sample_ids)
+    }
+
+    # (i) Settled Farm T0 pre-roll waits (idx 1,3) == 0.0; (ii) post-action S2 loading wait (idx 8) == 8.5 * 0.03!
+    assert by_sid["farm_s2"][1] == 0.0
+    assert by_sid["farm_s2"][3] == 0.0
+    assert by_sid["farm_s2"][5] == pytest.approx(8.5)
+    assert by_sid["farm_s2"][8] == pytest.approx(8.5 * 0.03, rel=1e-5)
+    assert by_sid["farm_s2"][10] == pytest.approx(8.5)
+
+    # Wait-only edge case preserved safely at 8.5 * 0.03
+    assert by_sid["farm_wait_only"][1] == pytest.approx(8.5 * 0.03, rel=1e-5)
+    assert by_sid["farm_wait_only"][3] == pytest.approx(8.5 * 0.03, rel=1e-5)
+
+    # (iii) Post-<|/say|> waits (idx 5,7) == 0.0; say (idx 1..3) and act (idx 9) == 3.5!
+    assert by_sid["nar_01"][1] == pytest.approx(3.5)
+    assert by_sid["nar_01"][3] == pytest.approx(3.5)
+    assert by_sid["nar_01"][5] == 0.0
+    assert by_sid["nar_01"][7] == 0.0
+    assert by_sid["nar_01"][9] == pytest.approx(3.5)
+
+    # (iv) B2R untouched: leading wait (idx 1) and post-say wait (idx 6) stay 25.0 * 0.12 = 3.0!
+    assert by_sid["b2r_01"][1] == pytest.approx(25.0 * 0.12, rel=1e-5)
+    assert by_sid["b2r_01"][3] == pytest.approx(25.0 * 1.5, rel=1e-5)
+    assert by_sid["b2r_01"][6] == pytest.approx(25.0 * 0.12, rel=1e-5)
+
+    # (v) compute_post_transform_weight_stats() exact match with packed tensors (for global K recomputation on DCP resume!)
+    w_sum, n_valid, by_bw, by_bn = ds.compute_post_transform_weight_stats()
+    expected_pos = packed.loss_weights[packed.loss_weights > 0.0]
+    assert n_valid == int(expected_pos.numel())
+    assert w_sum == pytest.approx(float(expected_pos.sum().item()), rel=1e-5)
+    assert by_bn["bucket1_farm"] == 6  # 3 non-wait + 1 S2 post-act wait + 2 wait-only
+    assert by_bn["b1_gui_narration_pack_v1"] == 4  # 3 say + 1 act (2 post-say waits masked!)
+    assert by_bn["bucket2_onestreamer"] == 4  # 2 waits + 2 say tokens untouched!
+
+    # Validation guard: missing say_end_token_id raises clearly when mask_gui_post_say_wait=True
+    with pytest.raises(ValueError, match="say_end_token_id"):
+        PackedCacheDataset(
+            reader,
+            max_seq_len=128,
+            mask_gui_post_say_wait=True,
+            wait_token_id=pt.wait_id,
+        )
+
+
 
 def test_stateful_runner_resets_mode_after_think_close() -> None:
     tok = _ToyTokenizer()

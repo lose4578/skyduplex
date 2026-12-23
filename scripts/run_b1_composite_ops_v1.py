@@ -500,16 +500,17 @@ def _worker_run(args_tuple: tuple[int, list[dict[str, Any]], str]) -> tuple[int,
 
                 def _do_step(action_type: str, selector: str | None, fn, *, text: str = "", key: str = "", keys: list[str] | None = None, scroll_dy: int = 0) -> None:
                     nonlocal prev_settled, seq
-                    # Capture pre-action causal edges strictly BEFORE dispatch!
+                    # Capture pre-action causal edges strictly BEFORE dispatch.
+                    # On `simulate_latency=False` settled UIs, the target is ALREADY feasible at `prev_settled`,
+                    # so never fabricate artificial pre-roll `<|wait|>` chains before clicking!
                     bb, pt, cx, cy = (None, None, 0.0, 0.0)
                     if selector:
                         bb, pt, cx, cy = _bbox_and_center(selector)
-                    _pump_wait_ms(260.0)
-                    en_ms = _now_ms()
-                    info_ms = en_ms
-                    _pump_wait_ms(120.0)
+                    en_ms = prev_settled
+                    info_ms = prev_settled
+                    _pump_wait_ms(60.0)
                     t_close = _now_ms()
-                    if t_close <= en_ms + TICK_MS:
+                    if t_close <= prev_settled + TICK_MS:
                         _pump_wait_ms(TICK_MS + 10.0)
                         t_close = _now_ms()
                     fn(cx, cy)
@@ -518,10 +519,8 @@ def _worker_run(args_tuple: tuple[int, list[dict[str, Any]], str]) -> tuple[int,
                     t_fresh = _now_ms()
                     seq += 1
                     sidx = len(steps_out)
-                    t_feas = round(min(t_close - 0.5, max(prev_settled, max(en_ms, info_ms) + TICK_MS)), 3)
-                    waits = [round(float(w), 2) for w in compute_backoff_waits(prev_settled, t_feas) if prev_settled <= float(w) < (t_feas - TICK_MS)]
-                    if not waits and (t_feas - prev_settled) >= 80.0:
-                        waits = [round(prev_settled + (t_feas - prev_settled) * 0.45, 2)]
+                    t_feas = round(min(t_close - 0.5, prev_settled), 3)
+                    waits: list[float] = []
                     receipts.append({
                         "seq": seq,
                         "step_idx": sidx,
@@ -555,8 +554,8 @@ def _worker_run(args_tuple: tuple[int, list[dict[str, Any]], str]) -> tuple[int,
                     })
                     prev_settled = t_fresh
 
-                # Initial pre-roll frames
-                _pump_wait_ms(400.0)
+                # Single settled initial frame at t=0.0s (no fabricated 400ms idle pre-roll!)
+                _pump_frame()
 
                 cat = sp["category"]
                 app = sp["app_id"]
