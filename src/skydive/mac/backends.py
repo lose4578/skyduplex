@@ -1139,6 +1139,7 @@ class LocalGGUFBackend(MacAgentBackend):
         self._prompt_history: str = ""
         self._multimodal_data: List[str] = []
         self._media_marker: str = "<__media__>"
+        self._sleep_token_id: Optional[int] = None
         self._openai_messages: List[Dict[str, Any]] = []
         self._next_img_id: int = 1
         self._next_action_seq: int = 1
@@ -1394,6 +1395,7 @@ class LocalGGUFBackend(MacAgentBackend):
         self._maybe_launch_server()
         self._wait_until_healthy()
         self._media_marker = self._discover_media_marker()
+        self._sleep_token_id = self._discover_sleep_token_id()
 
         return {
             "provider": self.provider,
@@ -1419,6 +1421,25 @@ class LocalGGUFBackend(MacAgentBackend):
             pass
         return "<__media__>"
 
+    def _discover_sleep_token_id(self) -> Optional[int]:
+        """Resolve exact `<|sleep|>` token ID via llama-server `POST /tokenize` for turn-0 logit masking."""
+        if self.provider != "llama_cpp":
+            return None
+        try:
+            status_code, body = _http_request_json(
+                "POST",
+                f"{self.base_url}/tokenize",
+                {"content": SLEEP_TOKEN, "add_special": False, "parse_special": True},
+                timeout_s=5.0,
+            )
+            if status_code == 200 and isinstance(body, dict):
+                tokens = body.get("tokens")
+                if isinstance(tokens, list) and len(tokens) == 1:
+                    return int(tokens[0])
+        except Exception:
+            pass
+        return None
+
     def _infer_llama_completion(
         self,
         prompt: str,
@@ -1443,6 +1464,12 @@ class LocalGGUFBackend(MacAgentBackend):
             "temperature": self.temperature,
             "stop": list(SKYDUPLEX_STOP_SEQUENCES),
         }
+        if (
+            self.silence.forbids_initial_sleep
+            and not self._awaiting_user_reply_after_say
+            and self._sleep_token_id is not None
+        ):
+            payload["logit_bias"] = [[int(self._sleep_token_id), False]]
 
         t0 = time.perf_counter()
         status_code, body = _http_request_json(
@@ -1498,6 +1525,12 @@ class LocalGGUFBackend(MacAgentBackend):
             "cache_prompt": True,
             "id_slot": 0,
         }
+        if (
+            self.silence.forbids_initial_sleep
+            and not self._awaiting_user_reply_after_say
+            and self._sleep_token_id is not None
+        ):
+            payload["logit_bias"] = {str(self._sleep_token_id): -100}
         t0 = time.perf_counter()
         status_code, body = _http_request_json(
             "POST",

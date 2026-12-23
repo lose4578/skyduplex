@@ -293,6 +293,7 @@ class SGLangConfig:
     sparse_mrope_extension: bool = False
     prefer_httpx: bool = True
     allow_autonomous_sleep: bool = True
+    sleep_token_id: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.mode not in ("gui", "video"):
@@ -890,16 +891,23 @@ class SGLangSessionEngine:
         is_keyframe: bool,
     ) -> Tuple[str, Optional[str], Optional[int]]:
         url = f"{self.config.base_url}/generate"
+        sampling_params: Dict[str, Any] = {
+            "temperature": float(temperature),
+            "max_new_tokens": int(self.config.max_new_tokens),
+            "stop": list(SKYDIV_STOP_STRINGS),
+            "no_stop_trim": False,
+            "skip_special_tokens": False,
+            "spaces_between_special_tokens": False,
+        }
+        if (
+            self.silence.forbids_initial_sleep
+            and not self._awaiting_user_reply_after_say
+            and self.config.sleep_token_id is not None
+        ):
+            sampling_params["logit_bias"] = {str(self.config.sleep_token_id): -100}
         payload: Dict[str, Any] = {
             "text": self._prompt_text,
-            "sampling_params": {
-                "temperature": float(temperature),
-                "max_new_tokens": int(self.config.max_new_tokens),
-                "stop": list(SKYDIV_STOP_STRINGS),
-                "no_stop_trim": False,
-                "skip_special_tokens": False,
-                "spaces_between_special_tokens": False,
-            },
+            "sampling_params": sampling_params,
             "session_id": self.session_id,
         }
         if self._images_b64:
@@ -952,6 +960,12 @@ class SGLangSessionEngine:
             "stop": list(SKYDIV_STOP_STRINGS),
             "session_id": self.session_id,
         }
+        if (
+            self.silence.forbids_initial_sleep
+            and not self._awaiting_user_reply_after_say
+            and self.config.sleep_token_id is not None
+        ):
+            payload["logit_bias"] = {str(self.config.sleep_token_id): -100}
         extra_headers = {
             "X-Session-Id": self.session_id,
             "X-SMG-Routing-Key": self.session_id,

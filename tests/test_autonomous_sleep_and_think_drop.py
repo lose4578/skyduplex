@@ -137,12 +137,22 @@ class _ToyTokenizer:
 
 
 class _ScriptedLM(nn.Module):
-    """Deterministic toy causal LM emitting scripted token IDs across turns."""
+    """Deterministic toy causal LM emitting scripted token IDs across turns.
 
-    def __init__(self, script: Sequence[int], vocab_size: int = 248320, dim: int = 16) -> None:
+    Each script entry may be either an ``int`` (single top logit ``+10.0``) or a
+    ``(primary_id, secondary_id)`` tuple (``+10.0`` on ``primary_id``, ``+5.0`` on
+    ``secondary_id``) to test pre-sampling logit masking deterministically.
+    """
+
+    def __init__(
+        self,
+        script: Sequence[int | Tuple[int, int]],
+        vocab_size: int = 248320,
+        dim: int = 16,
+    ) -> None:
         super().__init__()
         self.embed = nn.Embedding(vocab_size, dim)
-        self._script = [int(t) for t in script]
+        self._script: list[int | Tuple[int, int]] = list(script)
         self._idx = 0
         self.vocab_size = vocab_size
         self.prefill_chunks: list[int] = []
@@ -167,8 +177,13 @@ class _ScriptedLM(nn.Module):
             # A 1-token forward consumes the token just sampled from previous last_logits.
             self._idx += 1
         logits = torch.full((1, seq, self.vocab_size), -10.0, dtype=torch.float32)
-        nxt = self._script[min(self._idx, len(self._script) - 1)]
-        logits[0, -1, nxt] = 10.0
+        entry = self._script[min(self._idx, len(self._script) - 1)]
+        if isinstance(entry, tuple):
+            primary, secondary = entry
+            logits[0, -1, int(primary)] = 10.0
+            logits[0, -1, int(secondary)] = 5.0
+        else:
+            logits[0, -1, int(entry)] = 10.0
         cache = (past_key_values or 0) + seq if use_cache else None
         return SimpleNamespace(logits=logits, past_key_values=cache)
 
@@ -195,11 +210,18 @@ class _StubViT:
 def test_autonomous_sleep_moves_goals_and_preserves_clean_task2_stack() -> None:
     tok = _ToyTokenizer()
     pt = bind_protocol_tokens(tok, model_vocab_size=248320)
-    # Turn 0: bare <|sleep|> before any <|act|>/<|say|> -> intercepted by first-turn guard!
-    # Turn 1: <|act|>click(500,500)<|/act|>, Turn 2: <|sleep|> -> completes Task 1 cleanly!
-    # Turn 3 (after Task 2 wakes): bare <|sleep|> -> intercepted again so Task 2 is NOT swallowed!
+    # Turn 0: LM prefers <|sleep|> (+10) over <|act|> (+5) -> sleep_id masked BEFORE sampling,
+    #         so zero <|sleep|> enters KV and model immediately emits <|act|>click(500,500)<|/act|>!
+    # Turn 1: <|sleep|> is now unmasked -> completes Task 1 cleanly!
+    # Turn 2 (after Task 2 wakes): LM prefers <|sleep|> (+10) over <|wait|> (+5) -> sleep_id masked again!
     click_ids = tok.encode(f"{ACT_START}click(500,500){ACT_END}")
-    script = [pt.sleep_id, *click_ids, pt.sleep_id, pt.sleep_id, pt.wait_id]
+    script: list[int | Tuple[int, int]] = [
+        (pt.sleep_id, click_ids[0]),
+        *click_ids[1:],
+        pt.sleep_id,
+        (pt.sleep_id, pt.wait_id),
+        pt.wait_id,
+    ]
     lm = _ScriptedLM(script)
     runner = StatefulSessionRunner(
         lm, tok, pt, vit=_StubViT(), config=RunnerConfig(grid_hw=(2, 4))
@@ -210,24 +232,16 @@ def test_autonomous_sleep_moves_goals_and_preserves_clean_task2_stack() -> None:
     runner.ingest_frame(img1, timestamp_sec=0.0, force_keyframe=True)
     assert runner.silence.goal_stack == ["Task 1: Open Notes"]
     assert runner.silence.acted_or_said_since_user_input is False
+    assert runner.silence.forbids_initial_sleep is True
 
-    # Turn 0 bare <|sleep|> MUST NOT complete Task 1 or hibernate!
-    out0 = runner.decode_micro_turn()
-    assert out0.stop_reason == "sleep"
-    assert out0.mode == "wait"
-    assert out0.silence_transition is not None
-    assert out0.silence_transition.overridden_sleep_to_wait is True
-    assert out0.silence_transition.next_heartbeat_delay_sec == pytest.approx(0.25)
-    assert out0.silence_transition.completed_goals == ()
-    assert runner.silence.goal_stack == ["Task 1: Open Notes"]
-    assert runner.completed_goals == []
-
-    # Turn 1 acts -> arms autonomous completion
+    # Turn 0 masks <|sleep|> before sampling -> takes next-best <|act|> immediately with ZERO <|sleep|> in KV!
     out_act = runner.decode_micro_turn()
     assert out_act.mode == "act"
+    assert pt.sleep_id not in out_act.generated_ids
     assert runner.silence.acted_or_said_since_user_input is True
+    assert runner.silence.forbids_initial_sleep is False
 
-    # Turn 2 <|sleep|> -> cleanly completes Task 1 & hibernates!
+    # Turn 1 <|sleep|> -> cleanly completes Task 1 & hibernates!
     out1 = runner.decode_micro_turn()
     assert out1.mode == "sleep"
     assert out1.stop_reason == "sleep"
@@ -238,17 +252,17 @@ def test_autonomous_sleep_moves_goals_and_preserves_clean_task2_stack() -> None:
     assert runner.silence.goal_stack == []
     assert runner.completed_goals == ["Task 1: Open Notes"]
 
-    # Task 2 wakes cleanly -> active goal_stack has ONLY Task 2 and re-arms first-turn sleep guard!
+    # Task 2 wakes cleanly -> active goal_stack has ONLY Task 2 and re-arms forbids_initial_sleep!
     runner.ingest_user_input(5.0, "Task 2: Close window")
     assert runner.silence.goal_stack == ["Task 2: Close window"]
     assert runner.completed_goals == ["Task 1: Open Notes"]
     assert runner.silence.acted_or_said_since_user_input is False
+    assert runner.silence.forbids_initial_sleep is True
 
-    # Bare <|sleep|> on Turn 0 of Task 2 MUST NOT swallow Task 2!
+    # Turn 0 of Task 2 again masks <|sleep|> -> emits <|wait|> without polluting KV or swallowing Task 2!
     out_t2_guard = runner.decode_micro_turn()
     assert out_t2_guard.mode == "wait"
-    assert out_t2_guard.silence_transition is not None
-    assert out_t2_guard.silence_transition.overridden_sleep_to_wait is True
+    assert out_t2_guard.generated_ids == [pt.wait_id]
     assert runner.silence.goal_stack == ["Task 2: Close window"]
     assert runner.completed_goals == ["Task 1: Open Notes"]
 
@@ -260,7 +274,7 @@ def test_autonomous_sleep_moves_goals_and_preserves_clean_task2_stack() -> None:
     assert "Task 1: Open Notes" not in decoded_pref.split("[/GOAL_STACK]")[0]
     assert "Completed goals: Task 1: Open Notes." in decoded_pref
 
-    # External-verifier harness mode (allow_autonomous_sleep=False) keeps 30s anti-deadlock override
+    # External-verifier harness mode (allow_autonomous_sleep=False) keeps raw sampling + 30s anti-deadlock override
     lm_ext = _ScriptedLM([pt.sleep_id, pt.wait_id])
     runner_ext = StatefulSessionRunner(
         lm_ext,
@@ -271,6 +285,7 @@ def test_autonomous_sleep_moves_goals_and_preserves_clean_task2_stack() -> None:
     )
     runner_ext.start_session(timestamp_sec=0.0, user_goal="External oracle task")
     runner_ext.ingest_frame(img1, timestamp_sec=0.0, force_keyframe=True)
+    assert runner_ext.silence.forbids_initial_sleep is False
     out_ext = runner_ext.decode_micro_turn()
     assert out_ext.stop_reason == "sleep"
     assert out_ext.mode == "wait"
@@ -1141,97 +1156,151 @@ def test_user_input_tick_trailing_newline_parity_and_mod4_alignment() -> None:
 def test_first_turn_sleep_guard_across_runner_gguf_and_sglang(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#328 Part B: Bare `<|sleep|>` (or `<think>...</think><|sleep|>` / `<|wait|>` -> `<|sleep|>`)
-    on Turn 0 right after a new user goal MUST NOT swallow the goal or hibernate across ALL 3 engines!
-    Once any `<|act|>` or `<|say|>` is emitted, `<|sleep|>` completes & hibernates cleanly.
+    """#328 Part B + #337 Hardening:
+    1. StatefulSessionRunner masks `sleep_id` to `-inf` BEFORE sampling while `forbids_initial_sleep`
+       is True, so `<|sleep|>` NEVER pollutes KV and the model immediately selects its next-best
+       `<think>`/`<|act|>`/`<|say|>`/`<|wait|>` token; once `<|act|>`/`<|say|>` fires, `<|sleep|>`
+       is immediately unmasked so completion `<|sleep|>` hibernates cleanly.
+    2. LocalGGUFBackend & SGLangSessionEngine pass `logit_bias` while `forbids_initial_sleep` is True
+       (and omit it once acted/said), AND defense-in-depth fallback overrides advance exponential
+       backoff (`0.25s -> 0.5s`, never spinning at `0.25s` forever) while keeping `goal_stack` intact!
     """
+    import skydive.mac.backends as backends_mod
+
     tok = _ToyTokenizer()
     pt = bind_protocol_tokens(tok, model_vocab_size=248320)
 
     # 1. StatefulSessionRunner + StreamSession:
-    #    Turn 0: <think>hmm</think><|sleep|> (no act/say!) -> MUST override to wait, keep goal!
-    #    Turn 1: <|wait|> -> still no act/say!
-    #    Turn 2: <|sleep|> -> STILL overridden to wait, keep goal!
-    #    Turn 3: <|say|>Done.<|/say|> -> sets acted_or_said_since_user_input=True
-    #    Turn 4: <|sleep|> -> completes goal & hibernates cleanly!
-    think_sleep = [THINK_START_ID, *tok.encode("\nhmm\n"), THINK_END_ID, pt.sleep_id]
+    #    Turn 0: LM prefers <|sleep|> (+10) over <|wait|> (+5) -> masked to <|wait|> (0 <|sleep|> in KV!)
+    #    Turn 1: LM prefers <|sleep|> (+10) over <think> (+5), then after </think> prefers <|sleep|> (+10)
+    #            over <|say|>Done.<|/say|> (+5) -> masked BOTH times, emits <think>\nhmm\n</think><|say|>Done.<|/say|>!
+    #    Turn 2: zero-delay `just_said` -> <|sleep|> is now unmasked -> completes goal & hibernates!
     say_done = tok.encode(f"{SAY_START}Done.{SAY_END}")
-    lm = _ScriptedLM([*think_sleep, pt.wait_id, pt.sleep_id, *say_done, pt.sleep_id])
+    script: list[int | Tuple[int, int]] = [
+        (pt.sleep_id, pt.wait_id),
+        (pt.sleep_id, THINK_START_ID),
+        *tok.encode("\nhmm\n"),
+        THINK_END_ID,
+        (pt.sleep_id, say_done[0]),
+        *say_done[1:],
+        pt.sleep_id,
+    ]
+    lm = _ScriptedLM(script)
     runner = StatefulSessionRunner(lm, tok, pt, vit=_StubViT(), config=RunnerConfig(grid_hw=(2, 4)))
     sess = StreamSession(runner, goal="点击计算器上的 7")
     img = Image.fromarray(np.full((64, 128, 3), 50, np.uint8))
 
     r0 = sess.step(img, timestamp_sec=0.0)
-    assert r0.mode == "wait" and r0.stop_reason == "sleep"
-    assert r0.next_wait_sec == pytest.approx(0.25)
+    assert r0.mode == "wait" and r0.stop_reason == "wait"
+    assert r0.raw_text == WAIT_TOKEN
+    assert runner.silence.forbids_initial_sleep is True
     assert runner.silence.goal_stack == ["点击计算器上的 7"]
     assert runner.completed_goals == []
 
     r1 = sess.step(img, timestamp_sec=0.3)
-    assert r1.mode == "wait"
-    assert runner.silence.acted_or_said_since_user_input is False
-
-    r2 = sess.step(img, timestamp_sec=0.6)
-    assert r2.mode == "wait" and r2.stop_reason == "sleep"
-    assert runner.silence.goal_stack == ["点击计算器上的 7"]
-    assert runner.completed_goals == []
-
-    r3 = sess.step(img, timestamp_sec=0.9)
-    assert r3.mode == "say"
+    assert r1.mode == "say" and r1.text == "Done."
+    assert SLEEP_TOKEN not in r1.raw_text
     assert runner.silence.acted_or_said_since_user_input is True
+    assert runner.silence.forbids_initial_sleep is False
 
-    r4 = sess.step(img, timestamp_sec=1.0)
-    assert r4.mode == "sleep" and r4.next_wait_sec == 0.0
+    r2 = sess.step(img, timestamp_sec=0.4)
+    assert r2.mode == "sleep" and r2.stop_reason == "sleep" and r2.next_wait_sec == 0.0
     assert runner.silence.goal_stack == []
     assert runner.completed_goals == ["点击计算器上的 7"]
 
-    # 2. LocalGGUFBackend: Turn 0 bare <|sleep|> overridden; after <|act|>, <|sleep|> completes;
-    #    then send_user_input("Task 2") re-arms guard so bare <|sleep|> does NOT swallow Task 2!
+    # 2. LocalGGUFBackend: verify llama-server `logit_bias` on turn 0 + advancing backoff fallback!
     img_lg = Image.fromarray(np.full((128, 256, 3), 60, np.uint8))
     be = LocalGGUFBackend(llama_url="http://127.0.0.1:18080", target_size=(256, 128))
     monkeypatch.setattr(be, "_wait_until_healthy", lambda: None)
     monkeypatch.setattr(be, "_discover_media_marker", lambda: "<__media__>")
-    gguf_resps = iter([
-        ("", SLEEP_TOKEN, 100, 1.0),
-        (f"{ACT_START}click(500,500)", ACT_END, 110, 2.0),
-        ("", SLEEP_TOKEN, 111, 1.0),
-        ("", SLEEP_TOKEN, 120, 1.0),
+    monkeypatch.setattr(be, "_discover_sleep_token_id", lambda: pt.sleep_id)
+    seen_gguf_payloads: list[dict[str, Any]] = []
+    gguf_http_resps = iter([
+        {"content": "", "stopping_word": SLEEP_TOKEN, "tokens_evaluated": 90, "tokens_predicted": 1},
+        {"content": "", "stopping_word": SLEEP_TOKEN, "tokens_evaluated": 95, "tokens_predicted": 1},
+        {"content": f"{ACT_START}click(500,500)", "stopping_word": ACT_END, "tokens_evaluated": 100, "tokens_predicted": 6},
+        {"content": "", "stopping_word": SLEEP_TOKEN, "tokens_evaluated": 106, "tokens_predicted": 1},
+        {"content": "", "stopping_word": SLEEP_TOKEN, "tokens_evaluated": 115, "tokens_predicted": 1},
     ])
-    monkeypatch.setattr(be, "_infer_llama_completion", lambda *a, **kw: next(gguf_resps))
+
+    def _fake_http(method: str, url: str, payload: Any = None, timeout_s: float = 10.0) -> Tuple[int, dict[str, Any]]:
+        del method, url, timeout_s
+        seen_gguf_payloads.append(dict(payload or {}))
+        return 200, next(gguf_http_resps)
+
+    monkeypatch.setattr(backends_mod, "_http_request_json", _fake_http)
     be.connect(goal="Task 1")
+    # Two consecutive fallback Turn-0 sleeps -> logit_bias sent AND backoff advances 0.25s -> 0.5s!
     g0 = be.step_frame(img_lg, 0.0)
     assert g0.mode == "wait" and g0.next_wait_sec == pytest.approx(0.25)
+    assert seen_gguf_payloads[0].get("logit_bias") == [[pt.sleep_id, False]]
     assert be.goal_stack == ["Task 1"] and be.completed_goals == []
+
     g1 = be.step_frame(img_lg, 0.3)
-    assert g1.mode == "act"
-    g2 = be.step_frame(img_lg, 0.6)
-    assert g2.mode == "sleep" and g2.next_wait_sec == 0.0
+    assert g1.mode == "wait" and g1.next_wait_sec == pytest.approx(0.5)
+    assert seen_gguf_payloads[1].get("logit_bias") == [[pt.sleep_id, False]]
+    assert be.goal_stack == ["Task 1"] and be.completed_goals == []
+
+    # Action clears forbids_initial_sleep -> next turn omits logit_bias and completes cleanly!
+    g2 = be.step_frame(img_lg, 0.8)
+    assert g2.mode == "act"
+    assert be.silence.forbids_initial_sleep is False
+
+    g3 = be.step_frame(img_lg, 1.1)
+    assert "logit_bias" not in seen_gguf_payloads[3]
+    assert g3.mode == "sleep" and g3.next_wait_sec == 0.0
     assert be.goal_stack == [] and be.completed_goals == ["Task 1"]
+
+    # send_user_input("Task 2") re-arms forbids_initial_sleep + logit_bias!
     be.send_user_input("Task 2", 2.0)
-    g3 = be.step_frame(img_lg, 2.1, force_keyframe=True)
-    assert g3.mode == "wait" and g3.next_wait_sec == pytest.approx(0.25)
+    assert be.silence.forbids_initial_sleep is True
+    g4 = be.step_frame(img_lg, 2.1, force_keyframe=True)
+    assert seen_gguf_payloads[4].get("logit_bias") == [[pt.sleep_id, False]]
+    assert g4.mode == "wait" and g4.next_wait_sec == pytest.approx(0.25)
     assert be.goal_stack == ["Task 2"] and be.completed_goals == ["Task 1"]
 
-    # 3. SGLangSessionEngine: identical first-turn guard & post-wake re-arm!
-    eng = SGLangSessionEngine(SGLangConfig(base_url="http://127.0.0.1:30000", grid_hw=(4, 8)))
+    # 3. SGLangSessionEngine: verify sampling_params.logit_bias + advancing backoff fallback!
+    eng = SGLangSessionEngine(
+        SGLangConfig(base_url="http://127.0.0.1:30000", grid_hw=(4, 8), sleep_token_id=pt.sleep_id)
+    )
     eng.start_session(goal="Task 1", timestamp_s=0.0)
-    sgl_resps = iter([
-        ("", SLEEP_TOKEN, 100),
-        (f"{SAY_START}On it.", SAY_END, 110),
-        ("", SLEEP_TOKEN, 111),
-        ("", SLEEP_TOKEN, 120),
+    seen_sgl_payloads: list[dict[str, Any]] = []
+    sgl_http_resps = iter([
+        {"text": "", "meta_info": {"finish_reason": {"matched": SLEEP_TOKEN}, "prompt_tokens": 90, "completion_tokens": 1}},
+        {"text": "", "meta_info": {"finish_reason": {"matched": SLEEP_TOKEN}, "prompt_tokens": 95, "completion_tokens": 1}},
+        {"text": f"{SAY_START}On it.", "meta_info": {"finish_reason": {"matched": SAY_END}, "prompt_tokens": 100, "completion_tokens": 4}},
+        {"text": "", "meta_info": {"finish_reason": {"matched": SLEEP_TOKEN}, "prompt_tokens": 104, "completion_tokens": 1}},
+        {"text": "", "meta_info": {"finish_reason": {"matched": SLEEP_TOKEN}, "prompt_tokens": 115, "completion_tokens": 1}},
     ])
-    monkeypatch.setattr(eng, "_call_sglang_generate", lambda **kw: next(sgl_resps))
+
+    def _fake_sgl_post(url: str, payload: dict[str, Any], extra_headers: Any = None) -> Tuple[int, bytes]:
+        del url, extra_headers
+        seen_sgl_payloads.append(dict(payload))
+        return 200, json.dumps(next(sgl_http_resps)).encode("utf-8")
+
+    monkeypatch.setattr(eng._http, "post_json", _fake_sgl_post)
     s0 = eng.step(img_lg, 0.0)
     assert s0.mode == "wait" and s0.next_wait_sec == pytest.approx(0.25)
+    assert seen_sgl_payloads[0]["sampling_params"].get("logit_bias") == {str(pt.sleep_id): -100}
     assert eng.goal_stack == ["Task 1"] and eng.completed_goals == []
+
     s1 = eng.step(img_lg, 0.3)
-    assert s1.mode == "say"
-    s2 = eng.step(img_lg, 0.4)
-    assert s2.mode == "sleep" and s2.next_wait_sec == 0.0
+    assert s1.mode == "wait" and s1.next_wait_sec == pytest.approx(0.5)
+    assert seen_sgl_payloads[1]["sampling_params"].get("logit_bias") == {str(pt.sleep_id): -100}
+
+    s2 = eng.step(img_lg, 0.8)
+    assert s2.mode == "say"
+    assert eng.silence.forbids_initial_sleep is False
+
+    s3 = eng.step(img_lg, 0.9)
+    assert "logit_bias" not in seen_sgl_payloads[3]["sampling_params"]
+    assert s3.mode == "sleep" and s3.next_wait_sec == 0.0
     assert eng.goal_stack == [] and eng.completed_goals == ["Task 1"]
+
     eng.push_user_input("Task 2", timestamp_s=2.0)
-    s3 = eng.step(img_lg, 2.1, force_keyframe=True)
-    assert s3.mode == "wait" and s3.next_wait_sec == pytest.approx(0.25)
+    assert eng.silence.forbids_initial_sleep is True
+    s4 = eng.step(img_lg, 2.1, force_keyframe=True)
+    assert seen_sgl_payloads[4]["sampling_params"].get("logit_bias") == {str(pt.sleep_id): -100}
+    assert s4.mode == "wait" and s4.next_wait_sec == pytest.approx(0.25)
     assert eng.goal_stack == ["Task 2"] and eng.completed_goals == ["Task 1"]
 

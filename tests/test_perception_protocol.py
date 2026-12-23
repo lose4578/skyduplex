@@ -822,19 +822,28 @@ def test_fresh_frame_guard_and_dual_silence_controller() -> None:
     assert tr_sleep.completed_goals == ()
 
     # Default live autonomous mode (`allow_autonomous_sleep=True`):
-    # Turn-0 bare <|sleep|> right after push_goal (before any <|act|>/<|say|>) MUST NOT swallow the goal!
+    # Turn-0 bare <|sleep|> right after push_goal (before any <|act|>/<|say|>) MUST NOT swallow the goal,
+    # and repeated fallback overrides MUST advance exponential backoff (0.25s -> 0.5s, never spinning at 0.25s)!
     sil.push_goal("Open Safari and check docs.")
     assert sil.acted_or_said_since_user_input is False
-    tr_guard = sil.on_sleep_emitted()
-    assert tr_guard.effective_mode == "wait"
-    assert tr_guard.next_heartbeat_delay_sec == BACKOFF_SCHEDULE_SEC[0]
-    assert tr_guard.overridden_sleep_to_wait is True
-    assert tr_guard.completed_goals == ()
+    assert sil.forbids_initial_sleep is True
+    tr_guard_1 = sil.on_sleep_emitted()
+    assert tr_guard_1.effective_mode == "wait"
+    assert tr_guard_1.next_heartbeat_delay_sec == BACKOFF_SCHEDULE_SEC[0]
+    assert tr_guard_1.overridden_sleep_to_wait is True
+    assert tr_guard_1.completed_goals == ()
+    assert sil.has_active_goals is True
+
+    tr_guard_2 = sil.on_sleep_emitted()
+    assert tr_guard_2.effective_mode == "wait"
+    assert tr_guard_2.next_heartbeat_delay_sec == BACKOFF_SCHEDULE_SEC[1]
+    assert tr_guard_2.overridden_sleep_to_wait is True
     assert sil.has_active_goals is True
 
     # Once the model emits any <|act|> or <|say|>, <|sleep|> completes active goals and hibernates cleanly!
     sil.on_model_action_or_say()
     assert sil.acted_or_said_since_user_input is True
+    assert sil.forbids_initial_sleep is False
     tr_auto = sil.on_sleep_emitted()
     assert tr_auto.effective_mode == "sleep"
     assert tr_auto.next_heartbeat_delay_sec is None

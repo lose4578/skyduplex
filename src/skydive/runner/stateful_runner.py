@@ -1317,7 +1317,19 @@ class StatefulSessionRunner:
                 stop_reason = "act_hard_cap"
                 break
 
-            next_id = _sample_next_token(self.last_logits[0], temperature=temp)
+            eff_awaiting = bool(awaiting_user_reply or self._awaiting_user_reply_after_say)
+            next_logits = self.last_logits[0]
+            if (
+                self.open_block not in ("act", "note")
+                and self.silence.forbids_initial_sleep
+                and not eff_awaiting
+                and 0 <= self.pt.sleep_id < int(next_logits.shape[-1])
+            ):
+                # Mask `<|sleep|>` BEFORE sampling while a brand-new user goal has zero `<|act|>`/`<|say|>`
+                # emitted yet, so a spurious `<|sleep|>` never enters persistent KV or triggers a spin loop.
+                next_logits = next_logits.clone()
+                next_logits[self.pt.sleep_id] = float("-inf")
+            next_id = _sample_next_token(next_logits, temperature=temp)
 
             # Check EOS BEFORE advancing persistent KV / DeltaNet cache so EOS never pollutes live state!
             if next_id in eos_ids:

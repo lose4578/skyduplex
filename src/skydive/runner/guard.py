@@ -302,6 +302,15 @@ class DualSilenceController:
         """True once the model has emitted at least one `<|act|>` or `<|say|>` since the latest user goal."""
         return self._acted_or_said_since_user_input
 
+    @property
+    def forbids_initial_sleep(self) -> bool:
+        """True while live autonomous mode has an active user goal with zero `<|act|>`/`<|say|>` emitted yet."""
+        return (
+            self.allow_autonomous_sleep
+            and self.has_active_goals
+            and not self._acted_or_said_since_user_input
+        )
+
     def push_goal(self, user_goal: str) -> None:
         """Record a verbatim user goal on the external goal stack, arm first-turn sleep guard, and wake."""
         self.goal_stack.append(user_goal)
@@ -364,17 +373,14 @@ class DualSilenceController:
                 next_heartbeat_delay_sec=self.schedule_sec[-1],
                 overridden_sleep_to_wait=True,
             )
-        if (
-            self.allow_autonomous_sleep
-            and self.has_active_goals
-            and not awaiting_user_reply
-            and not self._acted_or_said_since_user_input
-        ):
+        if self.forbids_initial_sleep and not awaiting_user_reply:
+            delay = self.schedule_sec[self._backoff_idx]
+            if self._backoff_idx < len(self.schedule_sec) - 1:
+                self._backoff_idx += 1
             self.mode = "wait"
-            self._backoff_idx = 0
             return SilenceTransition(
                 effective_mode="wait",
-                next_heartbeat_delay_sec=self.schedule_sec[0],
+                next_heartbeat_delay_sec=delay,
                 overridden_sleep_to_wait=True,
                 completed_goals=(),
             )
