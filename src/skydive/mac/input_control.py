@@ -260,13 +260,28 @@ def chunk_utf16_text(
     return chunks
 
 
+def key_combo(step: ActionStep) -> Optional[List[str]]:
+    """The chord a ``key`` action really asks for: ``key("cmd+space")`` -> ``["cmd", "space"]``.
+
+    Training data renders hotkeys as ``key("a+b")`` too, so a ``key`` value with ``+`` between
+    names is a chord, not a key name (``key("+")`` stays a single key). ``None`` otherwise."""
+    if step.action_type != ActionType.KEY.value:
+        return None
+    raw = str(step.params.get("key", "")).strip()
+    if len(raw) < 2 or "+" not in raw:
+        return None
+    keys = [k.strip() for k in raw.split("+") if k.strip()]
+    return keys if len(keys) > 1 else None
+
+
 def is_high_risk_action(step: ActionStep) -> bool:
     """Return True if ``step`` is a high-risk hotkey, destructive text input, or flagged non-idempotent."""
     if step.is_non_idempotent:
         return True
 
-    if step.action_type == ActionType.HOTKEY.value:
-        raw_keys = step.params.get("keys", [])
+    combo = key_combo(step)
+    if step.action_type == ActionType.HOTKEY.value or combo is not None:
+        raw_keys = combo if combo is not None else step.params.get("keys", [])
         if isinstance(raw_keys, str):
             raw_keys = raw_keys.split("+")
         norm = frozenset(
@@ -673,11 +688,21 @@ class MacInputController:
             self._quartz_type_unicode(str(step.params.get("text", "")))
         elif atype == ActionType.KEY.value:
             raw_key = str(step.params.get("key", ""))
-            code = MACOS_KEYCODES.get(raw_key.strip().lower())
-            if code is not None:
-                self._quartz_key_event(code)
-            elif raw_key:
-                self._quartz_type_unicode(raw_key)
+            combo = key_combo(step)
+            if combo is not None:
+                flags, code, primary = self._parse_hotkey(combo)
+                if code is None:
+                    raise ValueError(f"Unsupported macOS hotkey key: {primary!r}")
+                self._quartz_key_event(code, flags=flags)
+            else:
+                code = MACOS_KEYCODES.get(raw_key.strip().lower())
+                if code is not None:
+                    self._quartz_key_event(code)
+                elif len(raw_key) == 1:
+                    self._quartz_type_unicode(raw_key)
+                elif raw_key:
+                    # Never type an unknown key *name* into whatever field has focus.
+                    raise ValueError(f"Unsupported macOS key: {raw_key!r}")
         elif atype == ActionType.HOTKEY.value:
             flags, code, primary = self._parse_hotkey(step.params.get("keys", []))
             if code is None:
@@ -764,7 +789,11 @@ class MacInputController:
         elif atype == ActionType.TYPE.value:
             pg.write(str(step.params.get("text", "")), interval=0.01)
         elif atype == ActionType.KEY.value:
-            pg.press(str(step.params.get("key", "enter")).lower())
+            combo = key_combo(step)
+            if combo is not None:
+                pg.hotkey(*[k.lower() for k in combo])
+            else:
+                pg.press(str(step.params.get("key", "enter")).lower())
         elif atype == ActionType.HOTKEY.value:
             keys = step.params.get("keys", [])
             if isinstance(keys, str):
@@ -861,4 +890,5 @@ __all__ = [
     "MacInputController",
     "chunk_utf16_text",
     "is_high_risk_action",
+    "key_combo",
 ]
