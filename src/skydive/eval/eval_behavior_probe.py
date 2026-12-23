@@ -352,11 +352,13 @@ def main() -> None:
     parser.add_argument("--device-map", default="cuda:0", help="cuda:0 (4B) or auto (multi-GPU Qwen4-35B-A3B)")
     parser.add_argument("--max-memory-gib", type=int, default=None)
     parser.add_argument("--reasoning-effort", default=None, choices=["off", "low", "high", "xhigh"])
+    parser.add_argument("--max-uninterrupted-tokens", type=int, default=None)
     parser.add_argument("--force-corner-anchors", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--output-json", type=Path, required=True)
     args = parser.parse_args()
 
     from skydive.eval.batch0_eval import (
+        default_eval_max_tokens,
         detect_checkpoint_corner_anchors,
         load_eval_model_and_vit,
         make_g3_gate_config,
@@ -373,7 +375,12 @@ def main() -> None:
     use_corners = (
         bool(args.force_corner_anchors)
         if args.force_corner_anchors is not None
-        else detect_checkpoint_corner_anchors(args.model)
+        else detect_checkpoint_corner_anchors(args.model, model=model)
+    )
+    max_toks = (
+        int(args.max_uninterrupted_tokens)
+        if args.max_uninterrupted_tokens is not None
+        else default_eval_max_tokens(fam, eff)
     )
     runner = StatefulSessionRunner(
         model=model,
@@ -385,7 +392,7 @@ def main() -> None:
             coord_config=CoordConfig(),
             gate_config=make_g3_gate_config(force_corner_anchors=use_corners),
             compaction_config=CompactionConfig(compaction_mode="c2_watermark_rich_dialogue"),
-            max_uninterrupted_tokens=160,
+            max_uninterrupted_tokens=max_toks,
             model_family=fam,
             reasoning_effort=eff,
             temperature=0.0,

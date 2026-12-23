@@ -121,6 +121,10 @@ def classify_cot_response(text: str) -> Dict[str, Any]:
     if m_think is not None:
         think_body = m_think.group(1).strip()
         is_zero_cot = len(think_body) == 0
+    elif THINK_START_TOKEN in text:
+        # Unclosed/truncated `<think>...` block is expanded CoT, NEVER `0-CoT`.
+        think_body = text.split(THINK_START_TOKEN, 1)[1].strip()
+        is_zero_cot = False
     else:
         think_body = ""
         # Direct `<|act|>` with no `<think>` block is also `0-CoT`
@@ -218,6 +222,32 @@ def resolve_eval_model_family_and_effort(
         eff = "off" if proactive_video else "low"
     validate_effort_for_model_family(eff, fam)
     return fam, eff
+
+
+def default_eval_max_tokens(
+    model_family: ModelFamily,
+    reasoning_effort: Optional[ReasoningEffort],
+    *,
+    proactive_video: bool = False,
+) -> int:
+    """Return canonical effort-scaled `max_uninterrupted_tokens` preventing mid-`<think>` truncation.
+
+    Calibrated against Wave-2 Qwen4-35B-A3B training distributions (`low` p95~308, `high` p95~458,
+    `xhigh` p95~1111 / max~1210) while keeping proactive video `off`/`qwen3_5` tight at 24 tokens.
+    """
+    if proactive_video:
+        if model_family == "qwen3_5" or reasoning_effort in (None, "off"):
+            return 24
+        if reasoning_effort == "xhigh":
+            return 1536
+        if reasoning_effort == "high":
+            return 768
+        return 256
+    if reasoning_effort == "xhigh":
+        return 1536
+    if reasoning_effort == "high":
+        return 768
+    return 512
 
 
 def _crop_image_for_zoom(
@@ -553,7 +583,7 @@ def evaluate_zero_cot_calibration(
     cases: Optional[Sequence[CalibrationCase]] = None,
     grid_hw: Tuple[int, int] = (22, 40),
     coord_config: CoordConfig = CoordConfig(),
-    max_tokens: int = 80,
+    max_tokens: Optional[int] = None,
     model_family: Optional[ModelFamily] = None,
     reasoning_effort: Optional[ReasoningEffort] = None,
 ) -> Dict[str, Any]:
@@ -564,6 +594,9 @@ def evaluate_zero_cot_calibration(
     if not eval_cases:
         raise ValueError("cases must be non-empty")
     fam, eff = resolve_eval_model_family_and_effort(model, model_family, reasoning_effort)
+    resolved_max_tokens = (
+        int(max_tokens) if max_tokens is not None else default_eval_max_tokens(fam, eff)
+    )
 
     def _run_case(case: CalibrationCase, force_zero_cot: bool) -> Dict[str, Any]:
         emb = vit.encode_frame(case.frame, target_size=(width, height))
@@ -575,7 +608,7 @@ def evaluate_zero_cot_calibration(
             config=RunnerConfig(
                 grid_hw=grid_hw,
                 coord_config=coord_config,
-                max_uninterrupted_tokens=max_tokens,
+                max_uninterrupted_tokens=resolved_max_tokens,
                 model_family=fam,
                 reasoning_effort=eff,
             ),
@@ -812,6 +845,7 @@ def evaluate_unseen_apps_closed_loop(
     model_family: Optional[ModelFamily] = None,
     reasoning_effort: Optional[ReasoningEffort] = None,
     compaction_mode: CompactionMode = "c2_watermark_rich_dialogue",
+    max_uninterrupted_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run closed-loop streaming evaluation on the 2 strictly held-out eval apps (`file_manager`, `code_review`).
 
@@ -832,6 +866,11 @@ def evaluate_unseen_apps_closed_loop(
     width, height = w_m * 32, h_m * 32
     gcfg = gate_config or make_g3_gate_config()
     fam, eff = resolve_eval_model_family_and_effort(model, model_family, reasoning_effort)
+    resolved_max_tokens = (
+        int(max_uninterrupted_tokens)
+        if max_uninterrupted_tokens is not None
+        else default_eval_max_tokens(fam, eff)
+    )
 
     episodes: List[EpisodeEvalResult] = []
     all_tick_act_probs: List[float] = []
@@ -899,7 +938,7 @@ def evaluate_unseen_apps_closed_loop(
                         coord_config=coord_config,
                         gate_config=gcfg,
                         compaction_config=CompactionConfig(compaction_mode=compaction_mode),
-                        max_uninterrupted_tokens=48,
+                        max_uninterrupted_tokens=resolved_max_tokens,
                         model_family=fam,
                         reasoning_effort=eff,
                     ),
@@ -1294,6 +1333,7 @@ def evaluate_proactive_onset_timing(
     frame_loader: Optional[Any] = None,
     model_family: Optional[ModelFamily] = None,
     reasoning_effort: Optional[ReasoningEffort] = None,
+    max_uninterrupted_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Evaluate proactive onset timing & wait-only false-trigger suppression on Bucket 2R clips.
 
@@ -1303,6 +1343,11 @@ def evaluate_proactive_onset_timing(
     """
     fam, eff = resolve_eval_model_family_and_effort(
         model, model_family, reasoning_effort, proactive_video=True
+    )
+    resolved_b2r_max_tokens = (
+        int(max_uninterrupted_tokens)
+        if max_uninterrupted_tokens is not None
+        else default_eval_max_tokens(fam, eff, proactive_video=True)
     )
     if grid_hw is None:
         first_rec = holdout_records[0] if holdout_records else {}
@@ -1381,7 +1426,7 @@ def evaluate_proactive_onset_timing(
                     compact_on_goal_switch_after_stale=0,
                 ),
                 system_prompt=system_prompt,
-                max_uninterrupted_tokens=24,
+                max_uninterrupted_tokens=resolved_b2r_max_tokens,
                 model_family=fam,
                 reasoning_effort=eff,
             ),
@@ -1592,7 +1637,7 @@ def main() -> None:
     use_corners = (
         bool(args.force_corner_anchors)
         if args.force_corner_anchors is not None
-        else detect_checkpoint_corner_anchors(args.checkpoint)
+        else detect_checkpoint_corner_anchors(args.checkpoint, model=model)
     )
     eval_gate_cfg = make_g3_gate_config(force_corner_anchors=use_corners)
     summary: Dict[str, Any] = {

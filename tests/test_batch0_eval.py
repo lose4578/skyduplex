@@ -673,5 +673,27 @@ def test_qwen4_eval_auto_detection_and_zoom_crop() -> None:
     assert tiny.size[0] >= 4 and tiny.size[1] >= 4
 
 
+def test_default_eval_max_tokens_and_unclosed_think_classification() -> None:
+    from skydive.eval.batch0_eval import default_eval_max_tokens
+
+    assert default_eval_max_tokens("qwen3_5", None) == 512
+    assert default_eval_max_tokens("qwen4", "off") == 512
+    assert default_eval_max_tokens("qwen4", "low") == 512
+    assert default_eval_max_tokens("qwen4", "high") == 768
+    assert default_eval_max_tokens("qwen4", "xhigh") == 1536
+    assert default_eval_max_tokens("qwen3_5", None, proactive_video=True) == 24
+    assert default_eval_max_tokens("qwen4", "off", proactive_video=True) == 24
+    assert default_eval_max_tokens("qwen4", "low", proactive_video=True) == 256
+    assert default_eval_max_tokens("qwen4", "high", proactive_video=True) == 768
+    assert default_eval_max_tokens("qwen4", "xhigh", proactive_video=True) == 1536
+
+    # Truncated/unclosed `<think>...` must NEVER be misclassified as `0-CoT`
+    trunc = classify_cot_response("<think>Checking whether button F-8 is destructive before")
+    assert trunc["is_zero_cot"] is False
+    assert trunc["think_word_count"] == 7
+    assert trunc["act_text"] is None
+
+
+
 
 

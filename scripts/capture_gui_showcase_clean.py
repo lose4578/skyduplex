@@ -1515,7 +1515,7 @@ def main() -> None:
     parser.add_argument(
         "--continuous-30fps",
         action="store_true",
-        help="Capture true continuous 30fps out-of-process recording with visible smooth SVG cursor, click ripples, realistic typing, and 150-200ms demo transitions (ViT/Guard frames remain 100% clean).",
+        help="Capture true continuous 30fps out-of-process recording with visible smooth SVG cursor, click ripples, realistic typing, and 150-200ms demo transitions (ViT/Guard frames remain 100%% clean).",
     )
     parser.add_argument(
         "--compaction-mode",

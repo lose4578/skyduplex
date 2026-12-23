@@ -417,7 +417,7 @@ def test_runner_config_for_mode_metadata_and_qwen4_reconciliation() -> None:
     gui_hi = RunnerConfig.for_mode("gui", model_family="qwen4", reasoning_effort="high")
     gui_xhi = RunnerConfig.for_mode("gui", model_family="qwen4", reasoning_effort="xhigh")
     assert gui_hi.max_uninterrupted_tokens == 768
-    assert gui_xhi.max_uninterrupted_tokens == 768
+    assert gui_xhi.max_uninterrupted_tokens == 1536
 
     # Video mode presets (grid_hw=None -> dynamic low_res aspect ratio)
     vid = RunnerConfig.for_mode("video")

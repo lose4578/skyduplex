@@ -941,3 +941,35 @@ def test_batch0_eval_proactive_onset_uses_smart_resize_low_res() -> None:
     )
     assert res["num_negative_clips"] == 1
     assert observed_sizes and all(sz == (640, 352) for sz in observed_sizes)
+
+
+def test_load_skyduplex_model_forces_sdpa_for_qwen4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import transformers
+
+    q4_dir = tmp_path / "custom_ckpt_dir"
+    q4_dir.mkdir()
+    (q4_dir / "config.json").write_text(
+        json.dumps({"model_type": "qwen4_moe", "text_config": {"model_type": "qwen4_moe_text"}}),
+        encoding="utf-8",
+    )
+    seen: List[Dict[str, Any]] = []
+
+    def _fake_fp(path: str, **kwargs: Any) -> Any:
+        seen.append(dict(kwargs))
+        return (_DummyVLM(hidden_size=16, model_type="qwen4_moe"), {"missing_keys": []})
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: _DummyTokenizer())
+    monkeypatch.setattr(transformers.AutoModelForImageTextToText, "from_pretrained", _fake_fp)
+
+    loaded_q4 = load_skyduplex_model(q4_dir, device="cpu", dtype="fp32")
+    assert loaded_q4.metadata.model_family == "qwen4"
+    assert seen[-1].get("attn_implementation") == "sdpa"
+
+    q35_dir = tmp_path / "custom_q35_dir"
+    q35_dir.mkdir()
+    (q35_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_5"}), encoding="utf-8")
+    load_skyduplex_model(q35_dir, device="cpu", dtype="fp32")
+    assert "attn_implementation" not in seen[-1]
+

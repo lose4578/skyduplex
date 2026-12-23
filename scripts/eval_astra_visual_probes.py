@@ -32,9 +32,11 @@ import torch
 import torch.nn.functional as F
 
 from skydive.eval.batch0_eval import (
+    default_eval_max_tokens,
     evaluate_unseen_apps_closed_loop,
     load_eval_model_and_vit,
     make_g3_gate_config,
+    resolve_eval_model_family_and_effort,
 )
 from skydive.perception.gate import DualKeyBeliefGate, DualKeyGateConfig
 from skydive.perception.resize import smart_resize_128x32
@@ -514,6 +516,8 @@ def run_probe_corners(
     num_targets: int = 12,
     force_sparse_delta: bool = True,
     device: str = "cuda:0",
+    max_memory_gib: Optional[int] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run controlled 2-corner anchor A/B across resolutions, distractor context lengths, and models.
 
@@ -536,7 +540,13 @@ def run_probe_corners(
             ckpt_path,
             base_model_path=base_path,
             device=device,
+            max_memory_gib=max_memory_gib,
         )
+        fam, eff = resolve_eval_model_family_and_effort(
+            model,
+            reasoning_effort=reasoning_effort,  # type: ignore[arg-type]
+        )
+        max_toks = 40 if is_base else default_eval_max_tokens(fam, eff)
         coord_cfg = CoordConfig()
         model_cells: List[Dict[str, Any]] = []
 
@@ -584,7 +594,9 @@ def run_probe_corners(
                                 compaction_mode="c2_watermark_rich_dialogue",
                                 context_window=16384,
                             ),
-                            max_uninterrupted_tokens=40,
+                            max_uninterrupted_tokens=max_toks,
+                            model_family=fam,
+                            reasoning_effort=eff,
                         )
                         runner = StatefulSessionRunner(
                             model=model,
@@ -756,6 +768,8 @@ def run_probe_unseen_corners(
     model_specs: Sequence[Tuple[str, str, Optional[str]]],
     *,
     device: str = "cuda:0",
+    max_memory_gib: Optional[int] = None,
+    reasoning_effort: Optional[str] = None,
     seed: int = 42,
 ) -> Dict[str, Any]:
     """Run closed-loop Unseen Apps (`16` tasks) A/B (`force_corner_anchors=False` vs `True`)."""
@@ -764,7 +778,16 @@ def run_probe_unseen_corners(
         if not Path(ckpt_path).exists():
             out[label] = {"skipped": True, "reason": f"checkpoint not found: {ckpt_path}"}
             continue
-        model, tok, pt, vit = load_eval_model_and_vit(ckpt_path, base_model_path=base_path, device=device)
+        model, tok, pt, vit = load_eval_model_and_vit(
+            ckpt_path,
+            base_model_path=base_path,
+            device=device,
+            max_memory_gib=max_memory_gib,
+        )
+        fam, eff = resolve_eval_model_family_and_effort(
+            model,
+            reasoning_effort=reasoning_effort,  # type: ignore[arg-type]
+        )
         res_pair: Dict[str, Any] = {}
         for force_corners in (False, True):
             gcfg = DualKeyGateConfig(
@@ -781,6 +804,8 @@ def run_probe_unseen_corners(
                 gate_config=gcfg,
                 seed=seed,
                 use_playwright=True,
+                model_family=fam,
+                reasoning_effort=eff,
                 compaction_mode="c2_watermark_rich_dialogue",
             )
             key = "corners_on" if force_corners else "corners_off"
@@ -829,16 +854,22 @@ def main() -> None:
         default=os.path.join(os.environ.get("SKY_OSS_CKPT", "./checkpoints"), "sft_v2/tier_b_pp_4b_cal/final"),
     )
     parser.add_argument(
+        "--qwen4-ckpt",
+        default=os.path.join(os.environ.get("SKY_OSS_CKPT", "./checkpoints"), "sft_v2/qwen4_35b_full_fsdp2/final"),
+    )
+    parser.add_argument(
         "--corner-models",
         default="base,ablation_a,tier_b_pp,tier_b_pp_cal",
-        help="Comma-separated subset of models for --probe-corners (e.g. 'base,tier_b_pp_cal')",
+        help="Comma-separated subset of models for --probe-corners (e.g. 'base,tier_b_pp_cal,qwen4')",
     )
     parser.add_argument(
         "--no-force-sparse-delta",
         action="store_true",
         help="Disable forced sparse-quad injection in --probe-corners (use raw DualKeyBeliefGate)",
     )
-    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--device", default="cuda:0", help="cuda:0 (4B) or auto (multi-GPU Qwen4-35B-A3B)")
+    parser.add_argument("--max-memory-gib", type=int, default=None)
+    parser.add_argument("--reasoning-effort", default=None, choices=["off", "low", "high", "xhigh"])
     parser.add_argument("--num-targets", type=int, default=12)
     parser.add_argument("--output-json", type=Path, required=True)
     args = parser.parse_args()
@@ -866,6 +897,8 @@ def main() -> None:
             ("ablation_a", "sft_ablation_a_4b", args.ablation_a_ckpt, args.qwen35_base, False),
             ("tier_b_pp", "sft_tier_b_pp_4b", args.tier_b_pp_ckpt, args.qwen35_base, False),
             ("tier_b_pp_cal", "sft_tier_b_pp_cal_4b", args.tier_b_pp_cal_ckpt, args.qwen35_base, False),
+            ("qwen4_base", "base_qwen4_35b", args.qwen4_base, None, True),
+            ("qwen4", "sft_qwen4_35b", args.qwen4_ckpt, args.qwen4_base, False),
         ]
         corner_models: List[Tuple[str, str, Optional[str], bool]] = [
             (label, path, base, is_base)
@@ -877,18 +910,28 @@ def main() -> None:
             num_targets=args.num_targets,
             force_sparse_delta=not args.no_force_sparse_delta,
             device=args.device,
+            max_memory_gib=args.max_memory_gib,
+            reasoning_effort=args.reasoning_effort,
         )
         for mname, mres in report["corner_grounding"]["models"].items():
             if "paired_summary" in mres:
                 print(f"[probe-corners:{mname}]", json.dumps(mres["paired_summary"], indent=2), flush=True)
 
     if run_unseen:
-        unseen_models: List[Tuple[str, str, Optional[str]]] = [
-            ("sft_ablation_a_4b", args.ablation_a_ckpt, args.qwen35_base),
-        ]
-        if Path(args.tier_b_pp_ckpt).exists():
-            unseen_models.append(("sft_tier_b_pp_4b", args.tier_b_pp_ckpt, args.qwen35_base))
-        report["unseen_apps_corners"] = run_probe_unseen_corners(unseen_models, device=args.device)
+        wanted = {s.strip() for s in args.corner_models.split(",") if s.strip()}
+        unseen_models: List[Tuple[str, str, Optional[str]]] = []
+        if "qwen4" in wanted and Path(args.qwen4_ckpt).exists():
+            unseen_models.append(("sft_qwen4_35b", args.qwen4_ckpt, args.qwen4_base))
+        else:
+            unseen_models.append(("sft_ablation_a_4b", args.ablation_a_ckpt, args.qwen35_base))
+            if Path(args.tier_b_pp_ckpt).exists():
+                unseen_models.append(("sft_tier_b_pp_4b", args.tier_b_pp_ckpt, args.qwen35_base))
+        report["unseen_apps_corners"] = run_probe_unseen_corners(
+            unseen_models,
+            device=args.device,
+            max_memory_gib=args.max_memory_gib,
+            reasoning_effort=args.reasoning_effort,
+        )
         print("[probe-unseen-corners]", json.dumps(report["unseen_apps_corners"], indent=2), flush=True)
 
     args.output_json.parent.mkdir(parents=True, exist_ok=True)

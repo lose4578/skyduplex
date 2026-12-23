@@ -197,7 +197,12 @@ class RunnerConfig:
         gate_kwargs["fps"] = resolved_fps
 
         if mode_max_tokens is None:
-            mode_max_tokens = 768 if resolved_effort in ("high", "xhigh") else 512
+            if resolved_effort == "xhigh":
+                mode_max_tokens = 1536
+            elif resolved_effort == "high":
+                mode_max_tokens = 768
+            else:
+                mode_max_tokens = 512
 
         cfg_kwargs: Dict[str, Any] = {
             "mode": mode,

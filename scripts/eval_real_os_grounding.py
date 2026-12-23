@@ -1562,6 +1562,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--max-memory-gib", type=int, default=None)
     parser.add_argument("--reasoning-effort", default=None, choices=["off", "low", "high", "xhigh"])
     parser.add_argument(
+        "--static-reasoning-effort",
+        default=None,
+        choices=["off", "low", "high", "xhigh"],
+        help="Optional override for static_tool_call reasoning effort on Qwen4 (defaults to 'off' matching static B0 training).",
+    )
+    parser.add_argument(
         "--force-corner-anchors",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -1571,8 +1577,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-stream-ticks", type=int, default=3)
     parser.add_argument("--max-zoom-rounds", type=int, default=2)
-    parser.add_argument("--max-static-tokens", type=int, default=96)
-    parser.add_argument("--max-stream-tokens", type=int, default=96)
+    parser.add_argument("--max-static-tokens", type=int, default=None)
+    parser.add_argument("--max-stream-tokens", type=int, default=None)
     parser.add_argument("--no-share-non-zoom", action="store_true")
     parser.add_argument("--shard-index", type=int, default=0)
     parser.add_argument("--num-shards", type=int, default=1)
@@ -1614,20 +1620,35 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         device=args.device_map,
         max_memory_gib=args.max_memory_gib,
     )
+    from skydive.eval.batch0_eval import default_eval_max_tokens
+
     fam, stream_eff = resolve_eval_model_family_and_effort(model, reasoning_effort=args.reasoning_effort)
     static_eff: Optional[ReasoningEffort] = None
     if fam == "qwen4":
-        static_eff = args.reasoning_effort or "off"
+        static_eff = args.static_reasoning_effort or "off"
         validate_effort_for_model_family(static_eff, fam)
+    elif args.static_reasoning_effort is not None:
+        validate_effort_for_model_family(args.static_reasoning_effort, fam)
     use_corners = (
         bool(args.force_corner_anchors)
         if args.force_corner_anchors is not None
-        else detect_checkpoint_corner_anchors(args.checkpoint)
+        else detect_checkpoint_corner_anchors(args.checkpoint, model=model)
+    )
+    max_static_tokens = (
+        int(args.max_static_tokens)
+        if args.max_static_tokens is not None
+        else default_eval_max_tokens(fam, static_eff)
+    )
+    max_stream_tokens = (
+        int(args.max_stream_tokens)
+        if args.max_stream_tokens is not None
+        else default_eval_max_tokens(fam, stream_eff)
     )
     prompt_style = detect_static_prompt_style(args.checkpoint, args.static_prompt_style)
     print(
         f"[eval_real_os_grounding] checkpoint={args.checkpoint} family={fam} "
         f"stream_effort={stream_eff} static_effort={static_eff} "
+        f"max_static_tokens={max_static_tokens} max_stream_tokens={max_stream_tokens} "
         f"static_prompt_style={prompt_style} force_corner_anchors={use_corners}",
         flush=True,
     )
@@ -1646,8 +1667,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         force_corner_anchors=use_corners,
         max_stream_ticks=args.max_stream_ticks,
         max_zoom_rounds=args.max_zoom_rounds,
-        max_static_tokens=args.max_static_tokens,
-        max_stream_tokens=args.max_stream_tokens,
+        max_static_tokens=max_static_tokens,
+        max_stream_tokens=max_stream_tokens,
         share_non_zoom_greedy=not args.no_share_non_zoom,
     )
 

@@ -606,6 +606,30 @@ def _from_pretrained_supports_use_kernels(from_pretrained_fn: Any) -> bool:
         return False
 
 
+def _is_qwen4_source(
+    source: str | Path,
+    base_model: Optional[str | Path] = None,
+) -> bool:
+    """Return True iff `source` (or `base_model`) is a Qwen4 model checkpoint/repo."""
+    for cand in (source, base_model):
+        if cand is None:
+            continue
+        if infer_model_family(str(cand)) == "qwen4":
+            return True
+        cfg_path = Path(str(cand)) / "config.json"
+        if cfg_path.is_file():
+            try:
+                cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                mtype = str(cfg_data.get("model_type", "") or "").lower()
+                text_mtype = str((cfg_data.get("text_config") or {}).get("model_type", "") or "").lower()
+                archs = " ".join(str(a) for a in (cfg_data.get("architectures") or [])).lower()
+                if "qwen4" in mtype or "qwen4" in text_mtype or "qwen4" in archs:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
 def _build_from_pretrained_kwargs(
     from_pretrained_fn: Any,
     *,
@@ -617,6 +641,7 @@ def _build_from_pretrained_kwargs(
     trust_remote_code: bool,
     output_loading_info: bool = False,
     max_memory: Optional[Dict[Any, str]] = None,
+    attn_implementation: Optional[str] = None,
 ) -> Dict[str, Any]:
     kwargs: Dict[str, Any] = {
         "trust_remote_code": trust_remote_code,
@@ -641,6 +666,9 @@ def _build_from_pretrained_kwargs(
     try:
         sig = inspect.signature(from_pretrained_fn)
         params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if attn_implementation is not None and ("attn_implementation" in params or has_var_kw):
+            kwargs["attn_implementation"] = attn_implementation
         if "dtype" in params or use_kernels_ok:
             kwargs["dtype"] = dtype
         elif "torch_dtype" in params:
@@ -648,6 +676,8 @@ def _build_from_pretrained_kwargs(
         else:
             kwargs["dtype"] = dtype
     except (TypeError, ValueError):
+        if attn_implementation is not None:
+            kwargs["attn_implementation"] = attn_implementation
         kwargs["dtype"] = dtype
 
     return kwargs
@@ -765,7 +795,15 @@ def _attach_visual_weights_from_base(
     target_device = device
     if visual_mod is not None:
         first_p = next(visual_mod.parameters(), None)
-        if first_p is not None and first_p.device.type != "meta":
+        if first_p is not None and first_p.device.type == "meta":
+            # Detach stale accelerate offload hooks if dropped visual.* was left on meta under device_map="auto"
+            try:
+                from accelerate.hooks import remove_hook_from_module
+
+                remove_hook_from_module(visual_mod, recurse=True)
+            except Exception:
+                pass
+        elif first_p is not None and first_p.device.type != "meta":
             target_device = first_p.device
 
     if visual_mod is not None:
@@ -954,6 +992,7 @@ def load_skyduplex_model(
     trust_remote_code: bool = True,
     merge_lora: bool = False,
     max_memory_gib: Optional[int] = None,
+    attn_implementation: Optional[str] = None,
 ) -> LoadedSkyDuplex:
     """Load any SkyDuplex checkpoint (HF repo ID, ModelScope URI, or local directory).
 
@@ -1029,6 +1068,11 @@ def load_skyduplex_model(
             )
 
         base_source = _maybe_resolve_modelscope_source(effective_base, revision=revision)
+        effective_attn = (
+            attn_implementation
+            if attn_implementation is not None
+            else ("sdpa" if _is_qwen4_source(base_source, resolved_source) else None)
+        )
         base_kwargs = _build_from_pretrained_kwargs(
             AutoModelForImageTextToText.from_pretrained,
             dtype=resolved_dtype,
@@ -1038,6 +1082,7 @@ def load_skyduplex_model(
             local_files_only=local_files_only,
             trust_remote_code=trust_remote_code,
             max_memory=max_memory,
+            attn_implementation=effective_attn,
         )
         base_loaded = AutoModelForImageTextToText.from_pretrained(base_source, **base_kwargs)
         if device_map is None:
@@ -1084,6 +1129,11 @@ def load_skyduplex_model(
         local_files_only=local_files_only,
         trust_remote_code=trust_remote_code,
     )
+    effective_attn = (
+        attn_implementation
+        if attn_implementation is not None
+        else ("sdpa" if _is_qwen4_source(resolved_source, base_model) else None)
+    )
     load_kwargs = _build_from_pretrained_kwargs(
         AutoModelForImageTextToText.from_pretrained,
         dtype=resolved_dtype,
@@ -1094,6 +1144,7 @@ def load_skyduplex_model(
         trust_remote_code=trust_remote_code,
         output_loading_info=True,
         max_memory=max_memory,
+        attn_implementation=effective_attn,
     )
     loaded_res = AutoModelForImageTextToText.from_pretrained(resolved_source, **load_kwargs)
     if isinstance(loaded_res, tuple) and len(loaded_res) == 2 and isinstance(loaded_res[1], dict):
