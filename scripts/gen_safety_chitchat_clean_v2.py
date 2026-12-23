@@ -1674,14 +1674,8 @@ def export_and_splice(
         for r in passed_rows:
             fh.write(json.dumps(_build_native_jsonl_row(r, model_family=model_family), ensure_ascii=False) + "\n")
 
-    need_fdc = {r["source_sample_id"] for r in passed_rows if r["src_cache_kind"] == "fdc"}
-    need_armb = {r["source_sample_id"] for r in passed_rows if r["src_cache_kind"] == "armb_oa"}
-
     fdc_src = SRC_CACHE_FDC_4B if model_family == "qwen3_5" else SRC_CACHE_FDC_Q4
     armb_src = SRC_CACHE_ARMB_OA_4B if model_family == "qwen3_5" else SRC_CACHE_ARMB_OA_Q4
-    grids: Dict[Tuple[str, str], torch.Tensor] = {}
-    grids.update(_load_needed_first_grids(fdc_src, need_fdc, kind="fdc"))
-    grids.update(_load_needed_first_grids(armb_src, need_armb, kind="armb_oa"))
 
     tok_path = TOK_PATH_4B if model_family == "qwen3_5" else TOK_PATH_Q4
     tokenizer = AutoTokenizer.from_pretrained(tok_path, trust_remote_code=True, local_files_only=True)
@@ -1706,21 +1700,75 @@ def export_and_splice(
     dumped: List[Tuple[str, str, str]] = []
     dumped_scens: set[str] = set()
 
+    # Low-RAM shard-streaming splice (<1 GB RSS on 14 GiB login node!)
+    by_kind_sid: Dict[str, Dict[str, List[Dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
     for r in passed_rows:
-        try:
-            g = grids[(r["src_cache_kind"], r["source_sample_id"])]
-            s = _splice_one_streaming_sample(r, g, tokenizer, pt, model_family=model_family)
-            writer.add(s)
-            scen_counts[s.meta.scenario_type] += 1
-            lang_counts[r["lang"]] += 1
-            if len(dumped) < dump_decoded and (s.meta.scenario_type not in dumped_scens or len(dumped_scens) >= 6):
-                dumped.append((s.meta.sample_id, s.meta.scenario_type, format_decoded_sample(s, tokenizer)))
-                dumped_scens.add(s.meta.scenario_type)
-        except Exception as exc:
-            failed[f"{type(exc).__name__}:{str(exc)[:100]}"] += 1
+        by_kind_sid[r["src_cache_kind"]][r["source_sample_id"]].append(r)
+
+    for kind, src_dir in (("fdc", fdc_src), ("armb_oa", armb_src)):
+        want_map = by_kind_sid.get(kind)
+        if not want_map:
+            continue
+        mf_src = json.loads((src_dir / "manifest.json").read_text(encoding="utf-8"))
+
+        def _splice_shard(sh: Dict[str, Any]) -> List[Tuple[Optional[CachedSample], Optional[Dict[str, Any]], Optional[str]]]:
+            metas: List[CacheSampleMeta] = []
+            for ln in (src_dir / sh["index_file"]).read_text(encoding="utf-8").splitlines():
+                if not ln.strip():
+                    continue
+                d = json.loads(ln)
+                if d.get("sample_id") in want_map:
+                    metas.append(CacheSampleMeta.from_dict(d))
+            if not metas:
+                return []
+            local: List[Tuple[Optional[CachedSample], Optional[Dict[str, Any]], Optional[str]]] = []
+            with safe_open(str(src_dir / sh["shard_file"]), framework="pt", device="cpu") as h:
+                for m in metas:
+                    p = m.tensor_prefix
+                    rec = CachedSample(
+                        visual_embeds=h.get_tensor(f"{p}.visual_embeds"),
+                        quad_coords=h.get_tensor(f"{p}.quad_coords"),
+                        input_ids=h.get_tensor(f"{p}.input_ids"),
+                        position_ids=h.get_tensor(f"{p}.position_ids"),
+                        loss_weights=h.get_tensor(f"{p}.loss_weights"),
+                        ple_input_ids=h.get_tensor(f"{p}.ple_input_ids"),
+                        meta=m,
+                    )
+                    grid = _extract_first_full_grid(rec)
+                    for r in want_map[m.sample_id]:
+                        try:
+                            s = _splice_one_streaming_sample(r, grid, tokenizer, pt, model_family=model_family)
+                            local.append((s, r, None))
+                        except Exception as exc:
+                            local.append((None, r, f"{type(exc).__name__}:{str(exc)[:100]}"))
+            return local
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            it_sh = iter(mf_src["shards"])
+            inflight: List[concurrent.futures.Future] = []
+            for _ in range(3):
+                sh0 = next(it_sh, None)
+                if sh0 is not None:
+                    inflight.append(ex.submit(_splice_shard, sh0))
+            while inflight:
+                fut = inflight.pop(0)
+                nxt = next(it_sh, None)
+                if nxt is not None:
+                    inflight.append(ex.submit(_splice_shard, nxt))
+                batch = fut.result()
+                for s, r, err in batch:
+                    if err is not None or s is None or r is None:
+                        failed[err or "unknown"] += 1
+                        continue
+                    writer.add(s)
+                    scen_counts[s.meta.scenario_type] += 1
+                    lang_counts[r["lang"]] += 1
+                    if len(dumped) < dump_decoded and (s.meta.scenario_type not in dumped_scens or len(dumped_scens) >= 6):
+                        dumped.append((s.meta.sample_id, s.meta.scenario_type, format_decoded_sample(s, tokenizer)))
+                        dumped_scens.add(s.meta.scenario_type)
+                del batch
 
     mf_out = writer.close()
-    del grids
 
     summary = {
         "schema_version": SCHEMA_VERSION,

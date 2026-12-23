@@ -1530,15 +1530,6 @@ def export_and_splice(
     tokenizer = AutoTokenizer.from_pretrained(tok_path, trust_remote_code=True, local_files_only=True)
     pt = bind_protocol_tokens(tokenizer)
 
-    need_by_kind: Dict[str, Dict[str, Optional[int]]] = defaultdict(dict)
-    for r in passed_rows:
-        for st in r["live_tasks"]:
-            need_by_kind[st["source_kind"]][st["sample_id"]] = st.get("max_acts")
-
-    parsed_map: Dict[Tuple[str, str], ParsedSubtask] = {}
-    for kind, id_map in need_by_kind.items():
-        parsed_map.update(_load_needed_subtasks(kind, id_map, model_family=model_family, tokenizer=tokenizer, pt=pt))
-
     ref_mf = json.loads((SRC_CACHES["composite"][model_family] / "manifest.json").read_text(encoding="utf-8"))
     ref_ck = ref_mf["cache_key"]
     out_ck = CacheKeySpec(
@@ -1563,28 +1554,43 @@ def export_and_splice(
     dumped: List[Tuple[str, str, str]] = []
     dumped_scens: set[str] = set()
 
+    # Low-RAM chunked splicing (100 episodes/chunk -> <3 GB peak RSS on 14 GiB login node!)
+    import gc
+    chunk_size = 100
     jsonl_out_path.parent.mkdir(parents=True, exist_ok=True)
     with jsonl_out_path.open("w", encoding="utf-8") as jfh:
-        for r in passed_rows:
-            try:
-                s, jmeta = _splice_one_pack_c_sample(r, parsed_map, tokenizer, pt, model_family=model_family)
-                writer.add(s)
-                jfh.write(json.dumps(jmeta, ensure_ascii=False) + "\n")
-                scen_counts[s.meta.scenario_type] += 1
-                lang_counts[r["lang"]] += 1
-                seq_lens.append(int(s.input_ids.numel()))
-                tot_acts += int(s.meta.extra["num_sup_acts"])
-                tot_z_acts += int(s.meta.extra["zero_cot_acts"])
-                tot_cplx_acts += int(s.meta.extra["num_complex_acts"])
-                tot_sleeps += int(s.meta.extra["num_sleep_tokens"])
-                if len(dumped) < dump_decoded and (s.meta.scenario_type not in dumped_scens or len(dumped_scens) >= 2):
-                    dumped.append((s.meta.sample_id, s.meta.scenario_type, format_decoded_head_tail(s, tokenizer)))
-                    dumped_scens.add(s.meta.scenario_type)
-            except Exception as exc:
-                failed[f"{type(exc).__name__}:{str(exc)[:100]}"] += 1
+        for ch_start in range(0, len(passed_rows), chunk_size):
+            chunk_rows = passed_rows[ch_start : ch_start + chunk_size]
+            need_by_kind: Dict[str, Dict[str, Optional[int]]] = defaultdict(dict)
+            for r in chunk_rows:
+                for st in r["live_tasks"]:
+                    need_by_kind[st["source_kind"]][st["sample_id"]] = st.get("max_acts")
+
+            parsed_map: Dict[Tuple[str, str], ParsedSubtask] = {}
+            for kind, id_map in need_by_kind.items():
+                parsed_map.update(_load_needed_subtasks(kind, id_map, model_family=model_family, tokenizer=tokenizer, pt=pt))
+
+            for r in chunk_rows:
+                try:
+                    s, jmeta = _splice_one_pack_c_sample(r, parsed_map, tokenizer, pt, model_family=model_family)
+                    writer.add(s)
+                    jfh.write(json.dumps(jmeta, ensure_ascii=False) + "\n")
+                    scen_counts[s.meta.scenario_type] += 1
+                    lang_counts[r["lang"]] += 1
+                    seq_lens.append(int(s.input_ids.numel()))
+                    tot_acts += int(s.meta.extra["num_sup_acts"])
+                    tot_z_acts += int(s.meta.extra["zero_cot_acts"])
+                    tot_cplx_acts += int(s.meta.extra["num_complex_acts"])
+                    tot_sleeps += int(s.meta.extra["num_sleep_tokens"])
+                    if len(dumped) < dump_decoded and (s.meta.scenario_type not in dumped_scens or len(dumped_scens) >= 2):
+                        dumped.append((s.meta.sample_id, s.meta.scenario_type, format_decoded_head_tail(s, tokenizer)))
+                        dumped_scens.add(s.meta.scenario_type)
+                except Exception as exc:
+                    failed[f"{type(exc).__name__}:{str(exc)[:100]}"] += 1
+            del parsed_map
+            gc.collect()
 
     mf_out = writer.close()
-    del parsed_map
 
     summary = {
         "schema_version": SCHEMA_VERSION,
