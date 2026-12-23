@@ -13,6 +13,7 @@ import pytest
 
 from skydive.mac import i18n
 from skydive.mac import console_settings as cs
+from skydive.mac import console_config as cc
 from skydive.mac.console_config import FIELDS, defaults, normalise
 from skydive.mac.console_health import HealthItem, health_report
 
@@ -152,6 +153,11 @@ def test_window_builds_offscreen_and_keeps_values(tmp_path: Path, monkeypatch: p
             assert w.section == s.id
             assert set(w.controls) == {k for k in cs.visible_keys(s.id, w.values)
                                        if next(f for f in FIELDS if f.key == k).kind not in ("path", "dir") and k != "backend"}
+        w.select("general")
+        hint = w.controls["task_hint"]
+        assert hint.stringValue() == cc.DEFAULT_TASK_HINT and hint.cell().wraps()
+        hint.setStringValue_("")  # cleared in the form = off
+        w._on_text(hint, final=True)
         w.select("model")
         w._on_radio(type("S", (), {"tag": lambda self: 2 * 10 + 1})())  # llama-server
         assert w.values["backend"] == "gguf" and "llama_url" in w.controls
@@ -159,6 +165,7 @@ def test_window_builds_offscreen_and_keeps_values(tmp_path: Path, monkeypatch: p
         assert "ui" in cs.restart_needed(w.running, w.read())
         w._on_save()
         assert saved and saved[-1]["ui"] == "overlay" and saved[-1]["gguf"] == str(g)  # hidden fields keep their values
+        assert saved[-1]["task_hint"] == ""
         assert w._status_text == "Saved. Some changes apply after a restart."
         assert not w.window.isVisible()
     finally:

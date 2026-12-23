@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 import io
 import select
 import sys
+import inspect
 import time
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
@@ -203,6 +204,23 @@ class MacDesktopAgent:
         self._pending_user_input: bool = False
         self._active_zoom_bbox: Optional[Tuple[float, float, float, float]] = None
         self._max_zoom_depth: int = 2
+
+    def _token_kwargs(self, fn: Callable[..., Any]) -> Dict[str, Any]:
+        """``{"on_token": cb}`` when an observer streams tokens (``on_token(piece, kind)``) and the
+        backend method accepts it; else ``{}``."""
+        if not any(hasattr(o, "on_token") for o in self.observers):
+            return {}
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return {}
+        if "on_token" not in params and not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return {}
+
+        def _cb(piece: str, kind: str = "text") -> None:
+            self._notify("on_token", piece, kind)
+
+        return {"on_token": _cb}
 
     def _notify(self, hook: str, *args: Any) -> None:
         for obs in list(self.observers):
@@ -684,6 +702,7 @@ class MacDesktopAgent:
                     crop_img,
                     zoom_ts,
                     ack_id=followup_ack_id,
+                    **self._token_kwargs(self.backend.step_zoom),
                 )
                 t_zstep = time.perf_counter()
                 return self._process_turn(
@@ -736,6 +755,7 @@ class MacDesktopAgent:
             pre_image,
             timestamp_s,
             force_keyframe=force_keyframe,
+            **self._token_kwargs(self.backend.step_frame),
         )
         t_stepped = time.perf_counter()
         return self._process_turn(

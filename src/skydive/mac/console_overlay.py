@@ -44,6 +44,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from skydive.mac.console_stats import fmt_elapsed, fmt_ms, fmt_tokens, guard_chip, latency_parts, vision_label
 from skydive.mac.console_ui import Card, ConsoleUI, FocusKeeper, _classes, ink_theme, set_ink_theme
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -177,7 +178,7 @@ def toast_for_card(card: Card) -> Optional[Tuple[str, str, str, float]]:
     """``(text, key, icon, ttl)`` for a new timeline card worth surfacing on the page, else None."""
     k = card.kind
     if k == "say" and card.text:
-        return card.text, "accent", "text.bubble.fill", min(12.0, 4.0 + len(card.text) / 18.0)
+        return card.text, "accent", "text.bubble.fill", min(30.0, 5.0 + len(card.text) / 10.0)
     if k == "action" and card.badge == "Refused":
         return f"{card.badge} — {card.text}", "bad", "hand.raised.fill", 10.0
     if k == "action" and card.badge_key in ("held", "bad"):
@@ -403,7 +404,8 @@ class OverlayConsoleUI(ConsoleUI):
 
     BAR = (620.0, 56.0)
     PANEL_H = 400.0
-    HUD = (440.0, 330.0)
+    HUD = (460.0, 330.0)
+    STATS = (340.0, 600.0)  # top-left status panel (click-through, never captured)
     PAD = 14.0
     MARGIN = 12.0
 
@@ -418,6 +420,11 @@ class OverlayConsoleUI(ConsoleUI):
         self.oc: Dict[str, Any] = {}
         self.panel: Any = None
         self.hud: Any = None
+        self.stats_win: Any = None
+        self.stats_view: Any = None
+        self._stats_sig: Any = None
+        self._stats_painted = 0.0
+        self.show_stats = bool(self.prefs.get("stats", True))
         self._windows: List[Any] = []
         self._ui_rects_q: List[Rect] = []
         self._rect_windows: List[Any] = []
@@ -556,6 +563,9 @@ class OverlayConsoleUI(ConsoleUI):
         # HUD (status capsule + toasts): click-through, no glass, top right.
         self.hud, _fx, self.hud_view = self._make_panel(self._hud_frame(vf), interactive=False, radius=0.0)
         self.hud_view.painter = self._paint_hud
+        # Status panel (KV cache / vision / latency / live thinking): click-through, top left.
+        self.stats_win, _sfx, self.stats_view = self._make_panel(self._stats_frame(vf), interactive=False, radius=0.0)
+        self.stats_view.painter = self._paint_stats
 
         self.ofocus = OverlayFocus(
             app_active=lambda: bool(AppKit.NSApplication.sharedApplication().isActive()),
@@ -571,6 +581,8 @@ class OverlayConsoleUI(ConsoleUI):
         if self.expanded:
             self.panel.orderFrontRegardless()
         self.hud.orderFrontRegardless()
+        if self.show_stats:
+            self.stats_win.orderFrontRegardless()
         self._timer = AppKit.NSTimer.scheduledTimerWithTimeInterval_repeats_block_(1.0 / 30.0, True, self._on_timer)
         self.timeline.system("Type a goal and press Enter to start · Dry-run by default")
         self.refresh(force=True)
@@ -582,8 +594,26 @@ class OverlayConsoleUI(ConsoleUI):
 
     def _hud_frame(self, vf: Rect) -> Rect:
         vx, vy, vw, vh = vf
-        w, h = min(self.HUD[0], vw - 2 * self.MARGIN), self.HUD[1]
+        # tall enough that a long reply toast is shown in full (the window is click-through)
+        w, h = min(self.HUD[0], vw - 2 * self.MARGIN), max(self.HUD[1], min(vh * 0.72, vh - 140.0))
         return (vx + vw - w - self.MARGIN, vy + vh - h - 8.0, w, h)
+
+    def _stats_frame(self, vf: Rect) -> Rect:
+        vx, vy, vw, vh = vf
+        w, h = min(self.STATS[0], vw * 0.4), min(self.STATS[1], vh - 140.0)
+        return (vx + self.MARGIN, vy + vh - h - 8.0, w, h)
+
+    def toggle_stats(self) -> None:
+        self.show_stats = not self.show_stats
+        self.prefs["stats"] = self.show_stats
+        save_prefs(self.prefs, self.prefs_file)
+        self._stats_sig = None
+        if self.stats_win is not None:
+            if self.show_stats:
+                self.stats_view.setNeedsDisplay_(True)
+                self.stats_win.orderFrontRegardless()
+            else:
+                self.stats_win.orderOut_(None)
 
     def _drop_panel_key(self) -> None:
         for w in (self.window, self.panel):
@@ -622,8 +652,8 @@ class OverlayConsoleUI(ConsoleUI):
         self._placeholder_key = ""
         self.__dict__.pop("_icon_state", None)
         self._layout_cache.clear()
-        self._hud_sig = self._bar_sig = None
-        for v in ("bar", "panel_root", "doc", "hud_view"):
+        self._hud_sig = self._bar_sig = self._stats_sig = None
+        for v in ("bar", "panel_root", "doc", "hud_view", "stats_view"):
             view = getattr(self, v, None)
             if view is not None:
                 view.setNeedsDisplay_(True)
@@ -650,10 +680,14 @@ class OverlayConsoleUI(ConsoleUI):
             self._place_panel(vf)
             hf = self._hud_frame(vf)
             self.hud.setFrame_display_(((hf[0], hf[1]), (hf[2], hf[3])), True)
+            sf_ = self._stats_frame(vf)
+            self.stats_win.setFrame_display_(((sf_[0], sf_[1]), (sf_[2], sf_[3])), True)
         finally:
             self._moving = False
         self.window.orderFrontRegardless()
         self.hud.orderFrontRegardless()
+        if self.show_stats:
+            self.stats_win.orderFrontRegardless()
         if self.expanded:
             self.panel.orderFrontRegardless()
         self.layout()
@@ -775,7 +809,7 @@ class OverlayConsoleUI(ConsoleUI):
 
     # -- self-test ------------------------------------------------------------------------
 
-    REGION_NAMES = ("console-bar", "console-panel", "console-hud")
+    REGION_NAMES = ("console-bar", "console-panel", "console-hud", "console-stats")
 
     def required_probe_names(self) -> Tuple[str, ...]:
         return self.REGION_NAMES
@@ -786,7 +820,9 @@ class OverlayConsoleUI(ConsoleUI):
 
         out: Dict[str, Tuple[float, float, float, float]] = {}
         self._place_panel()
-        for name, w in zip(self.REGION_NAMES, (self.window, self.panel, self.hud)):
+        for name, w in zip(self.REGION_NAMES, (self.window, self.panel, self.hud, self.stats_win)):
+            if w is None:
+                continue
             r = window_norm_rect(self.AppKit, w.frame(), self.target_display)
             if r is not None:
                 out[name] = r
@@ -802,6 +838,12 @@ class OverlayConsoleUI(ConsoleUI):
             self.panel.orderFrontRegardless()
         elif not self.expanded:
             self.panel.orderOut_(None)
+        if self.stats_win is not None:
+            if on:
+                self.stats_win.orderFrontRegardless()
+            elif not self.show_stats:
+                self.stats_win.orderOut_(None)
+            self._stats_sig = None
 
     def set_shareable(self, shareable: bool) -> None:
         AppKit = self.AppKit
@@ -821,7 +863,7 @@ class OverlayConsoleUI(ConsoleUI):
             except Exception:
                 pass
         self._windows = []
-        self.panel = self.hud = None
+        self.panel = self.hud = self.stats_win = self.stats_view = None
 
     # -- focus ----------------------------------------------------------------------------
 
@@ -892,19 +934,21 @@ class OverlayConsoleUI(ConsoleUI):
 
     def relocalize(self) -> None:
         self._placeholder_key = ""
-        self._bar_sig = self._hud_sig = None
+        self._bar_sig = self._hud_sig = self._stats_sig = None
         super().relocalize()
-        for v in (getattr(self, n, None) for n in ("bar", "panel_root", "hud_view")):
+        for v in (getattr(self, n, None) for n in ("bar", "panel_root", "hud_view", "stats_view")):
             if v is not None:
                 v.setNeedsDisplay_(True)
 
     def on_send(self) -> None:
         text = str(self.input.stringValue() or "").strip()
-        if text.lower() in ("/replay", "/timeline", "/expand"):
+        if text.lower() in ("/replay", "/timeline", "/expand", "/stats"):
             self.history.add(text)
             self.input.setStringValue_("")
             if text.lower() == "/replay":
                 self.on_open_replay()
+            elif text.lower() == "/stats":
+                self.toggle_stats()
             else:
                 self.toggle_expanded()
             self._release_input()
@@ -1087,11 +1131,10 @@ class OverlayConsoleUI(ConsoleUI):
         c["draw"](mode_s, (cx, y + (h - 12.0) / 2.0, chip_w, 12.0))
         # -- toasts --
         ty = y + h + 10.0
-        maxw = min(380.0, W - 4.0)
+        maxw = min(440.0, W - 4.0)
         for toast, a in self.toasts.live(now):
             ts = c["attr"](toast.text, c["sf"](13.0), c["white"](0.94, a), line=1.5)
-            tw, th = c["measure"](ts, maxw - 52.0)
-            th = min(th, 56.0)
+            tw, th = c["measure"](ts, maxw - 52.0)  # full text: replies are never cut off
             bw = min(maxw, tw + 52.0)
             bh = max(40.0, th + 20.0)
             if ty + bh > float(b.size.height) - 4.0:
@@ -1109,6 +1152,318 @@ class OverlayConsoleUI(ConsoleUI):
             c["draw_symbol"](toast.icon, 13.0, c["col"](toast.key, a), (bx + 26.0, ty + bh / 2.0), "semibold")
             c["draw"](ts, (bx + 42.0, ty + (bh - th) / 2.0, bw - 54.0, th))
             ty += bh + 8.0
+
+    # -- status panel (top left) ------------------------------------------------------------------
+
+    _STATS_MODE_KEY = {"act": "exec", "say": "accent", "wait": "muted", "zoom": "ok", "refuse": "bad", "done": "ok"}
+    _STATS_MODES = (("act", "Act"), ("say", "Say"), ("zoom", "Zoom"), ("wait", "Wait"))
+    _STATS_SPARK_N = 36
+    # latency split colours (dark ink, light ink): distinct hues in both themes
+    _LAT_RGB: Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = {
+        "Capture": ((0.64, 0.66, 0.72), (0.52, 0.54, 0.60)),
+        "Vision + prefill": ((0.30, 0.80, 0.84), (0.02, 0.58, 0.64)),
+        "Decode": ((0.32, 0.58, 1.00), (0.10, 0.42, 0.95)),
+        "Guard": ((1.00, 0.76, 0.30), (0.86, 0.56, 0.02)),
+        "Dispatch": ((0.98, 0.46, 0.30), (0.90, 0.33, 0.12)),
+        "Ack encode": ((0.72, 0.58, 1.00), (0.52, 0.36, 0.92)),
+    }
+
+    def _lat_color(self, name: str, a: float = 1.0) -> Any:
+        dark, light = self._LAT_RGB.get(name, ((0.62, 0.64, 0.68), (0.42, 0.44, 0.48)))
+        return _rgb(light if ink_theme() == "light" else dark, a)
+
+    def _paint_stats(self, view: Any, _rect: Any) -> None:
+        """Top-left telemetry card: state, KV cache vs. compaction watermarks, vision feed, latency
+        split of the last tick, recent ticks, last action + guard and the live / last thought."""
+        AppKit = self.AppKit
+        c = self.c
+        b = view.bounds()
+        W, Hmax = float(b.size.width), float(b.size.height)
+        AppKit.NSColor.clearColor().set()
+        AppKit.NSRectFill(b)
+        if self._calibrating:
+            return
+        attr, sf, white, col, draw, rrect, measure = c["attr"], c["sf"], c["white"], c["col"], c["draw"], c["rrect"], c["measure"]
+        st = self.stats.snapshot()
+        now = time.monotonic()
+        P = 14.0
+        IW = W - 2 * P
+        fill, hair = self._glass_tint()
+        ops: List[Callable[[], None]] = []  # deferred draws, so the glass card can be sized first
+        started = st.get("tick") is not None
+
+        def width(s: Any) -> float:
+            return float(measure(s, 2000.0)[0])
+
+        def put(s: Any, rect: Rect) -> None:
+            ops.append(lambda: draw(s, rect))
+
+        def label(text: str, yy: float, x: float = P) -> float:
+            s = attr(text, sf(9.5, "semibold"), white(0.46), wrap=False)
+            w = width(s)
+            put(s, (x, yy, w + 1.0, 12.0))
+            return w
+
+        def mono(text: str, size: float = 11.0, alpha: float = 0.86, weight: str = "regular") -> Any:
+            return attr(text, sf(size, weight, mono=True), white(alpha), wrap=False)
+
+        def right(s: Any, yy: float, xr: float = P + IW, h: float = 14.0) -> float:
+            """Draw ``s`` right-aligned at ``xr``; returns its left edge."""
+            w = width(s)
+            put(s, (xr - w, yy, w + 1.0, h))
+            return xr - w
+
+        def pill(text: str, key: str, x: float, yy: float, *, align_right: bool = False) -> float:
+            s = attr(text, sf(9.5, "semibold"), col(key, 1.0), wrap=False)
+            w = width(s) + 12.0
+            px = x - w if align_right else x
+            ops.append(lambda: rrect((px, yy - 2.0, w, 15.0), 7.5, fill=col(key, 0.16)))
+            put(s, (px + 6.0, yy, w - 11.0, 12.0))
+            return w
+
+        def divider(yy: float) -> None:
+            ops.append(lambda: rrect((P, yy, IW, 1.0), 0.5, fill=white(1.0, 0.08)))
+
+        # -- header: orb · state · tick · elapsed · DRY/EXEC
+        y = 12.0
+        hy = y
+        dry = self.core.controller.dry_run
+        chip_w = 40.0
+        chip_x = P + IW - chip_w
+
+        def chip() -> None:
+            rrect((chip_x, hy + 1.0, chip_w, 17.0), 8.5, fill=white(1.0, 0.10) if dry else col("exec", 0.95))
+            draw(attr("DRY" if dry else "EXEC", sf(9.5, "bold"), white(0.72) if dry else c["on_accent"](1.0), wrap=False, align=1),
+                 (chip_x, hy + 3.5, chip_w, 12.0))
+
+        ops.append(lambda: self._paint_orb((P + 7.0, hy + 9.5), 6.5, self._orb, now))
+        ops.append(chip)
+        meta_x = chip_x - 8.0
+        if started:
+            meta = f"#{st['tick']}" + (f" · {fmt_elapsed(st['elapsed_s'])}" if self.core.running else "")
+            meta_x = right(mono(meta, 11.0, 0.52), hy + 2.5, xr=chip_x - 8.0) - 8.0
+        state_s = attr(ORB.get(self._orb, ORB["idle"])[3], sf(13.0, "semibold"), white(0.94), wrap=False)
+        put(state_s, (P + 22.0, hy + 1.0, max(40.0, meta_x - P - 22.0), 17.0))
+        y += 29.0
+        divider(y)
+        y += 11.0
+
+        # -- KV cache against the compaction watermarks
+        kv, ctx, soft, hard = int(st["kv"]), int(st["ctx"]), int(st["soft"]), int(st["hard"])
+        frac = min(1.0, kv / ctx) if ctx else 0.0
+        kkey = "bad" if hard and kv >= hard else ("held" if soft and kv >= soft else "accent")
+        label("KV cache", y)
+        if ctx:
+            pct = attr(f"{kv / ctx * 100:.0f}%", sf(11.0, "semibold", mono=True), white(0.92) if kkey == "accent" else col(kkey, 1.0), wrap=False)
+            xr = right(pct, y - 1.5)
+            right(mono(f"{fmt_tokens(kv)} / {fmt_tokens(ctx)}", alpha=0.62), y - 1.5, xr=xr - 8.0)
+        else:
+            right(mono(fmt_tokens(kv) if started else "—", alpha=0.62), y - 1.5)
+        y += 17.0
+        bar_y = y
+
+        def kv_bar() -> None:
+            rrect((P, bar_y, IW, 6.0), 3.0, fill=white(1.0, 0.10))
+            if frac > 0:
+                rrect((P, bar_y, max(6.0, IW * frac), 6.0), 3.0, fill=col(kkey, 0.95))
+            for mark, mk in ((soft, "held"), (hard, "bad")):
+                if ctx and mark:
+                    mx = P + IW * min(1.0, mark / ctx)
+                    rrect((mx - 0.75, bar_y - 3.0, 1.5, 12.0), 0.75, fill=col(mk, 0.95))
+
+        ops.append(kv_bar)
+        y += 14.0
+        # watermark legend (left) · compactions (right); nothing to show before the first session
+        show_wm = bool(ctx or started)
+        x = P
+        for name, mark, mk in (("Soft", soft, "held"), ("Hard", hard, "bad")):
+            if not (ctx and mark):
+                continue
+            ops.append(lambda x=x, yy=y, mk=mk: rrect((x, yy + 2.0, 1.5, 9.0), 0.75, fill=col(mk, 0.95)))
+            x += 5.0 + label(name, y, x + 5.0) + 4.0
+            vs = mono(fmt_tokens(mark), 9.5, 0.55)
+            put(vs, (x, y, width(vs) + 1.0, 12.0))
+            x += width(vs) + 12.0
+        comp = int(st["compactions"])
+        if show_wm:
+            cv = mono(f"{comp}" + (f" · {fmt_ms(st['last_compaction_ms'])}" if comp and st["last_compaction_ms"] else ""), 9.5, 0.70)
+            cl = attr("Compactions", sf(9.5, "semibold"), white(0.46), wrap=False)
+            right(cl, y, xr=right(cv, y, h=12.0) - 5.0, h=12.0)
+            y += 24.0
+        else:
+            y += 6.0
+
+        # -- vision feed of the last tick
+        fed, dense = int(st["vis_fed"]), int(st["vis_dense"])
+        vlw = label("Vision", y)
+        vl = vision_label(fed, dense) if started else ""
+        gh, gw = st["grid"]
+        if vl:
+            pill(vl.capitalize(), {"keyframe": "accent", "sparse": "ok"}.get(vl, "muted"), P + vlw + 8.0, y)
+            vtxt = (f"{fed}/{dense}" if dense else f"{fed}") + (f" · {gh}×{gw}" if gh and gw else "")
+        else:
+            vtxt = "—"
+        right(mono(vtxt, alpha=0.62), y - 1.5)
+        y += 24.0
+
+        # -- latency split of the last tick
+        parts = [(n, ms) for n, ms in latency_parts(st["timings"]) if ms > 0.5]
+        total = sum(ms for _n, ms in parts)
+        label("Last tick", y)
+        right(mono(fmt_ms(total), weight="semibold", alpha=0.92) if parts else mono("—", alpha=0.62), y - 1.5)
+        y += 17.0
+        if parts:
+            lat_y = y
+
+            def lat_bar() -> None:
+                AppKit.NSGraphicsContext.saveGraphicsState()
+                AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(((P, lat_y), (IW, 6.0)), 3.0, 3.0).addClip()
+                xx = P
+                for i, (n, ms) in enumerate(parts):
+                    w = IW * ms / total if total else 0.0
+                    gap = 1.0 if i < len(parts) - 1 else 0.0
+                    self._lat_color(n, 0.95).setFill()
+                    AppKit.NSRectFill(((xx, lat_y), (max(0.5, w - gap), 6.0)))
+                    xx += w
+                AppKit.NSGraphicsContext.restoreGraphicsState()
+
+            ops.append(lat_bar)
+            y += 13.0
+            rows = (len(parts) + 1) // 2
+            colw = (IW - 14.0) / 2.0
+            for i, (n, ms) in enumerate(parts):
+                cx = P + (i // rows) * (colw + 14.0)
+                yy = y + (i % rows) * 16.0
+                ops.append(lambda cx=cx, yy=yy, n=n: (self._lat_color(n, 0.95).setFill(),
+                                                      AppKit.NSBezierPath.bezierPathWithOvalInRect_(((cx + 1.0, yy + 4.0), (6.0, 6.0))).fill()))
+                vx = right(mono(fmt_ms(ms), 10.5, 0.80), yy - 0.5, xr=cx + colw)
+                put(attr(n, sf(10.5), white(0.68), wrap=False), (cx + 12.0, yy - 0.5, max(20.0, vx - cx - 16.0), 14.0))
+            y += rows * 16.0 + 8.0
+
+        # -- recent ticks: bar height = wall time, colour = mode (newest on the right)
+        samples = st["samples"][-self._STATS_SPARK_N:]
+        if samples:
+            label("Recent ticks", y)
+            peak = max(1.0, max(smp.total_ms for smp in samples))
+            right(attr("Peak", sf(9.5, "semibold"), white(0.46), wrap=False), y, xr=right(mono(fmt_ms(peak), 9.5, 0.62), y, h=12.0) - 5.0, h=12.0)
+            y += 17.0
+            sy, sh = y, 28.0
+            bw = IW / float(self._STATS_SPARK_N)
+
+            def spark() -> None:
+                rrect((P, sy + sh, IW, 1.0), 0.5, fill=white(1.0, 0.08))
+                x0 = P + IW - len(samples) * bw
+                for i, smp in enumerate(samples):
+                    h = max(2.0, sh * smp.total_ms / peak)
+                    rrect((x0 + i * bw + 0.75, sy + sh - h, max(1.0, bw - 1.5), h), 1.0,
+                          fill=col(self._STATS_MODE_KEY.get(smp.mode, "muted"), 0.88 if smp.mode != "wait" else 0.45))
+
+            ops.append(spark)
+            y += sh + 7.0
+            counts = st["counts"]
+            x = P
+            for mode, name in self._STATS_MODES:
+                n = int(counts.get(mode, 0))
+                if not n:
+                    continue
+                key = self._STATS_MODE_KEY[mode]
+                ops.append(lambda x=x, yy=y, key=key, mode=mode: rrect((x, yy + 3.0, 6.0, 6.0), 1.5,
+                                                                       fill=col(key, 0.88 if mode != "wait" else 0.45)))
+                ns = attr(name, sf(9.5, "medium"), white(0.55), wrap=False)
+                put(ns, (x + 10.0, y, width(ns) + 1.0, 12.0))
+                x += 10.0 + width(ns) + 4.0
+                vs = mono(str(n), 9.5, 0.80)
+                put(vs, (x, y, width(vs) + 1.0, 12.0))
+                x += width(vs) + 12.0
+            y += 19.0
+
+        # -- last action + guard verdict
+        if st["last_act"]:
+            divider(y)
+            y += 11.0
+            label("Last action", y)
+            gl, gk = guard_chip(st["last_guard"])
+            if gl:
+                pill(gl, gk, P + IW, y, align_right=True)
+            y += 18.0
+            act_s = attr(st["last_act"], sf(11.5, mono=True), white(0.90))
+            ah = min(measure(act_s, IW)[1], 32.0)
+            put(act_s, (P, y, IW, ah))
+            y += ah + 9.0
+
+        # -- thinking: streamed while decoding, else the last thought (never folded; the tail is kept)
+        live = st["live"]
+        decoding = bool(st["decoding"])
+        sections: List[Tuple[str, str, str]] = []
+        if decoding:
+            phase = live["phase"]
+            if live["think"] or phase in ("", "thinking"):
+                sections.append(("Thinking…" if phase in ("", "thinking") else "Thought", live["think"] or "…", "accent"))
+            if live["say"]:
+                sections.append(("Replying…" if phase == "saying" else "Reply", live["say"], "accent"))
+            if live["act"]:
+                sections.append(("Acting…" if phase == "acting" else "Action", live["act"], "exec"))
+        elif st["last_think"]:
+            sections.append(("Last thought", st["last_think"], "muted"))
+        body_font = sf(12.0)
+        body_col = white(0.86 if decoding else 0.70)
+        needs = [measure(attr(t, body_font, body_col, line=1.5), IW)[1] for _ti, t, _k in sections]
+        for i, (title, text, k) in enumerate(sections):
+            divider(y)
+            y += 11.0
+            ops.append(lambda yy=y, k=k: rrect((P, yy + 1.5, 3.0, 9.0), 1.5, fill=col(k, 0.95)))
+            label(title, y, P + 9.0)
+            if decoding and i == 0:
+                right(mono(f"{st['decode_s']:.1f} s", 9.5, 0.46), y, h=12.0)
+            y += 17.0
+            reserve = sum(min(nh, 70.0) + 34.0 for nh in needs[i + 1:])
+            room = max(30.0, Hmax - y - 12.0 - reserve)
+            body, bh = self._fit_tail(text, body_font, body_col, IW, room)
+            put(body, (P, y, IW, bh))
+            y += bh + 6.0
+
+        H = min(Hmax - 2.0, y + 6.0)
+
+        def card() -> None:
+            rrect((1.0, 1.0, W - 2.0, H), 16.0, fill=fill)
+
+        self._kit_shadowed()(card, 14.0, 0.26)
+        rrect((1.5, 1.5, W - 3.0, H - 1.0), 15.5, stroke=hair)
+        for op in ops:
+            op()
+
+    def _fit_tail(self, text: str, font: Any, color: Any, width: float, room: float) -> Tuple[Any, float]:
+        """Attributed ``text`` that fits ``room`` points: the whole text, else the longest tail
+        (cut at a word boundary) behind '…'."""
+        c = self.c
+        s = c["attr"](text, font, color, line=1.5)
+        h = c["measure"](s, width)[1]
+        if h <= room:
+            return s, h
+
+        def tail(keep: int) -> str:
+            t = text[-keep:]
+            prev = text[-keep - 1] if keep < len(text) else " "
+            if prev.isascii() and prev.isalnum():  # mid-word: start at the next word
+                i = 0
+                while i < len(t) and i < 24 and t[i].isascii() and t[i].isalnum():
+                    i += 1
+                t = t[i:]
+            return "…" + t.lstrip(" \t\n,.;:!?，。；：、！？")
+
+        lo, hi = 1, len(text)  # longest tail that fits
+        best: Optional[Tuple[Any, float]] = None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = c["attr"](tail(mid), font, color, line=1.5)
+            ch = c["measure"](cand, width)[1]
+            if ch <= room:
+                best, lo = (cand, ch), mid + 1
+            else:
+                hi = mid - 1
+        if best is None:
+            best = (c["attr"](tail(min(len(text), 40)), font, color, line=1.5), room)
+        return best[0], min(best[1], room)
 
     def _kit_shadowed(self) -> Callable[..., None]:
         from skydive.mac.visualizer import _appkit_classes
@@ -1224,6 +1579,16 @@ class OverlayConsoleUI(ConsoleUI):
         if force or hud_sig != self._hud_sig or ((animating or core.current_run_dir is not None) and self._frame_n % 2 == 0):
             self._hud_sig = hud_sig
             self.hud_view.setNeedsDisplay_(True)
+        if self.show_stats and self.stats_view is not None:
+            st = self.stats
+            sig = (st.version, status, self._orb, core.controller.dry_run, core.running, ink_theme())
+            # the "thinking… 1.2 s" clock, the breathing orb and the elapsed time (1 Hz)
+            since = now - self._stats_painted
+            live_tick = ((st.decoding or animating) and since > (0.2 if st.decoding else 0.1)) or (core.running and since > 1.0)
+            if force or sig != self._stats_sig or live_tick:
+                self._stats_sig = sig
+                self._stats_painted = now
+                self.stats_view.setNeedsDisplay_(True)
         if self.expanded:
             self.panel_root.setNeedsDisplay_(force)
             self._relayout_timeline()

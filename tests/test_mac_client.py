@@ -1652,3 +1652,41 @@ def test_local_pytorch_backend_compact_wires_to_real_stream_session_and_runner()
     assert runner.compactor.metrics.compaction_count == 1
     lp.close()
 
+
+
+def test_token_kwargs_only_when_an_observer_streams_and_the_backend_accepts() -> None:
+    class _Backend:
+        def with_cb(self, image: Any, ts: float, *, on_token: Any = None) -> None:
+            return None
+
+        def with_kwargs(self, image: Any, ts: float, **kw: Any) -> None:
+            return None
+
+        def without(self, image: Any, ts: float, *, force_keyframe: bool = False) -> None:
+            return None
+
+    class _Streamer:
+        def __init__(self) -> None:
+            self.got: List[Tuple[str, str]] = []
+
+        def on_token(self, piece: str, kind: str = "text") -> None:
+            self.got.append((piece, kind))
+
+    class _Plain:
+        def on_tick(self, event: Any) -> None:
+            return None
+
+    be = _Backend()
+    quiet = MacDesktopAgent(MacClientConfig(backend="ws"), backend=be, observers=[_Plain()], log_fn=lambda m: None)  # type: ignore[arg-type]
+    assert quiet._token_kwargs(be.with_cb) == {}  # nobody listens: no per-token callback overhead
+
+    s = _Streamer()
+    agent = MacDesktopAgent(MacClientConfig(backend="ws"), backend=be, observers=[_Plain(), s], log_fn=lambda m: None)  # type: ignore[arg-type]
+    assert agent._token_kwargs(be.without) == {}  # backend cannot take it: never a TypeError
+    assert agent._token_kwargs(len) == {}
+    kw = agent._token_kwargs(be.with_cb)
+    assert set(kw) == {"on_token"}
+    kw["on_token"]("Hel", "think")
+    kw["on_token"]("lo")
+    assert s.got == [("Hel", "think"), ("lo", "text")]
+    assert set(agent._token_kwargs(be.with_kwargs)) == {"on_token"}
