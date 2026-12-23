@@ -75,6 +75,7 @@ from skydive.runner.guard import (
     ActionLedgerEntry,
     DualSilenceController,
     SilenceTransition,
+    say_expects_user_reply,
 )
 from skydive.server.protocol import encode_frame_jpeg_b64
 
@@ -553,6 +554,7 @@ class SGLangSessionEngine:
         self._chat_messages: List[Dict[str, Any]] = []
         self._started: bool = False
         self._just_said: bool = False
+        self._awaiting_user_reply_after_say: bool = False
 
         # Lightweight RGB grid reference for 128x32 frame gating & +16.7ms FreshFrameGuard
         self._ref_tile_means: Optional[np.ndarray] = None  # [H_grid, W_grid, 3] float32 in [0, 1]
@@ -695,11 +697,13 @@ class SGLangSessionEngine:
         self.kv_len = self._estimate_tokens()
         self._started = True
         self._just_said = False
+        self._awaiting_user_reply_after_say = False
         return self.session_id
 
     def push_user_input(self, text: str, timestamp_s: Optional[float] = None) -> None:
         """Append a streaming user input onto the verbatim goal stack and session history."""
         self._just_said = False
+        self._awaiting_user_reply_after_say = False
         ts = self.last_timestamp_s if timestamp_s is None else max(float(timestamp_s), self.last_timestamp_s)
         self.last_timestamp_s = ts
         if not self._started:
@@ -1124,7 +1128,9 @@ class SGLangSessionEngine:
             mode = trans.effective_mode
             next_wait_sec = float(trans.next_heartbeat_delay_sec or 0.0)
         elif mode == "sleep":
-            trans = self.silence.on_sleep_emitted(awaiting_user_reply=False)
+            eff_awaiting = bool(self._awaiting_user_reply_after_say)
+            self._awaiting_user_reply_after_say = False
+            trans = self.silence.on_sleep_emitted(awaiting_user_reply=eff_awaiting)
             if trans.completed_goals:
                 self.completed_goals.extend(trans.completed_goals)
             mode = trans.effective_mode
@@ -1142,6 +1148,10 @@ class SGLangSessionEngine:
                 next_wait_sec = self.silence.next_wait_delay_sec
 
         self._just_said = (stop_reason == "closed_block" and mode == "say")
+        if self._just_said:
+            self._awaiting_user_reply_after_say = say_expects_user_reply(text)
+        elif stop_reason != "sleep":
+            self._awaiting_user_reply_after_say = False
 
         self.kv_len = reported_tokens if reported_tokens is not None else self._estimate_tokens()
 
@@ -1206,6 +1216,8 @@ class SGLangSessionEngine:
 
         if user_input_pending:
             status = AckStatus.REJECTED_USER_INPUT_PENDING
+        elif action.action_type in ("zoom_click", "zoom_double_click", "zoom_right_click"):
+            status = AckStatus.REJECTED_NO_ACTIVE_ZOOM
         else:
             target_changed = False
             if (action.has_point or action.bbox is not None) and self._pre_act_rgb is not None and fresh_rgb is not None:

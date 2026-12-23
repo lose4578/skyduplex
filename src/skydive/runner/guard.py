@@ -170,6 +170,13 @@ class FreshFrameGuard:
         # Priority 1: Pending user input always preempts dispatch.
         if user_input_pending:
             status = AckStatus.REJECTED_USER_INPUT_PENDING
+        elif step.action_type in (
+            ActionType.ZOOM_CLICK.value,
+            ActionType.ZOOM_DOUBLE_CLICK.value,
+            ActionType.ZOOM_RIGHT_CLICK.value,
+        ):
+            # Unmapped local zoom_*click without an active zoom observation must NEVER dispatch.
+            status = AckStatus.REJECTED_NO_ACTIVE_ZOOM
         else:
             # Priority 2: Target region visual stability check (point/bbox/drag-end ViT check +
             # explicit pixel_changed_override covering RGB shifts, drag endpoints, & keyboard focus).
@@ -212,6 +219,37 @@ class FreshFrameGuard:
             target_cells=target_cells,
             ack_text=ack_text,
         )
+
+    def reject_no_active_zoom(self, step: ActionStep, timestamp_sec: float) -> GuardDecision:
+        """Deterministically reject a `zoom_*click` emitted when no active zoom crop exists."""
+        ack_id = self.allocate_ack_id()
+        action_text = step.render_action_text(self.coord_config, wrap_tags=False)
+        status = AckStatus.REJECTED_NO_ACTIVE_ZOOM
+        ack_text = format_ack_text(ack_id, status)
+        self.ledger.append(
+            ActionLedgerEntry(
+                ack_id=ack_id,
+                timestamp_sec=timestamp_sec,
+                action_text=action_text,
+                status=status,
+            )
+        )
+        if len(self.ledger) > self.max_ledger_entries:
+            self.ledger = self.ledger[-self.max_ledger_entries :]
+        return GuardDecision(
+            ack_id=ack_id,
+            status=status,
+            dispatched=False,
+            max_target_cos_dist=0.0,
+            target_cells=[],
+            ack_text=ack_text,
+        )
+
+
+def say_expects_user_reply(text: str) -> bool:
+    """Return True when a closed `<|say|>` utterance asks the user a question (`?` / `？`)."""
+    cleaned = (text or "").strip().rstrip("\"'”’）)]】")
+    return bool(cleaned) and cleaned[-1] in ("?", "？")
 
     def recent_ledger_text(self, limit: Optional[int] = None) -> str:
         entries = self.ledger if limit is None else self.ledger[-limit:]

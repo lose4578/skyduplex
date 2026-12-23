@@ -1233,6 +1233,7 @@ def test_compaction_telemetry_propagation_all_paths() -> None:
 
         def encode_frame(self, frame: Any, **_: Any) -> torch.Tensor:
             self.calls += 1
+            t_enc0 = _time.perf_counter()
             if self.sleep_s > 0:
                 _time.sleep(self.sleep_s)
             arr = np.asarray(frame.convert("RGB"), dtype=np.float32)
@@ -1240,6 +1241,7 @@ def test_compaction_telemetry_propagation_all_paths() -> None:
             cell_mean = arr.reshape(h_m, 32, w_m, 32, 3).mean(axis=(1, 3)) / 255.0
             out = torch.ones((h_m, w_m, 8), dtype=torch.float32)
             out[:, :, :3] = torch.from_numpy(cell_mean) * 2.0 - 1.0
+            self.last_encode_ms = (_time.perf_counter() - t_enc0) * 1000.0
             return out
 
     tok = _ProtoTok()
@@ -1288,18 +1290,21 @@ def test_compaction_telemetry_propagation_all_paths() -> None:
     assert comp_pregate is True
     assert runner_direct.last_ingest_compacted is True and runner_direct.last_ingest_compaction_ms > 0.0
 
-    # 3. Post-ViT clean path (pixel_pregate_max_diff=0, 40ms simulated ViT encode):
-    #    compaction_ms MUST strictly exclude ViT encode latency!
-    vit_slow = _SlowStaticViT(sleep_s=0.04)
+    # 3. Post-ViT clean path (pixel_pregate_max_diff=0, 80ms simulated ViT encode):
+    #    compaction_ms MUST strictly exclude ViT encode latency (load-independent relative margin!).
+    vit_slow = _SlowStaticViT(sleep_s=0.08)
     agent_slow = SkyDuplex.from_components(_WaitOrActLM(next_tok_id=tok.eos_token_id), tok, pt, vit_slow)  # type: ignore[arg-type]
     with agent_slow.session(goal="Goal slow", grid_hw=(4, 8), context_window=2000, pixel_pregate_max_diff=0) as sess_slow:
         sess_slow.step(img_a, timestamp_sec=0.0)
         assert vit_slow.calls == 1
         sess_slow.runner.seq_len = sess_slow.runner.compactor.config.soft_watermark_tokens
+        t_step0 = _time.perf_counter()
         res_slow = sess_slow.step(img_a, timestamp_sec=1.0)
-        assert vit_slow.calls == 2  # ViT ran (40ms), gate returned clean, heartbeat compacted
+        wall_step_ms = (_time.perf_counter() - t_step0) * 1000.0
+        assert vit_slow.calls == 2  # ViT ran (80ms), gate returned clean, heartbeat compacted
         assert res_slow.compacted is True
-        assert 0.0 < res_slow.compaction_ms < 35.0  # strictly excludes 40ms ViT encode!
+        assert vit_slow.last_encode_ms >= 70.0
+        assert 0.0 < res_slow.compaction_ms < (wall_step_ms - 0.7 * vit_slow.last_encode_ms)
 
     # 4. ingest_user_input() goal_switched path: BOTH inline step(user_input=...) AND out-of-band send_user_input()
     lm_u = _WaitOrActLM(next_tok_id=tok.eos_token_id)

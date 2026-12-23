@@ -608,23 +608,11 @@ def _run_showcase_session(
                         act = raw_step
 
                     if zoom_missing_err:
-                        from skydive.protocol.ticks import AckStatus
-                        from skydive.runner.guard import GuardDecision
-
                         t_rej_s = round(time.monotonic() - t0_wall, 4)
-                        ack_id_rej = runner.guard.allocate_ack_id()
-                        rej_dec = GuardDecision(
-                            ack_id=ack_id_rej,
-                            status=AckStatus.REJECTED_TARGET_CHANGED,
-                            dispatched=False,
-                            max_target_cos_dist=1.0,
-                            target_cells=[],
-                            ack_text=f"[ack #{ack_id_rej}: rejected: no_active_zoom]",
-                        )
-                        guard_status = "rejected: no_active_zoom"
+                        rej_dec = runner.reject_no_active_zoom(raw_step, timestamp_sec=t_rej_s)
+                        guard_status = rej_dec.status.value
                         ack_text = rej_dec.ack_text
                         num_rej += 1
-                        runner.ingest_action_ack(t_rej_s, rej_dec)
                     elif act.action_type in (ActionType.TERMINATE.value, ActionType.REFUSE.value):
                         if act.x is not None and act.y is not None:
                             click_xy = (float(act.x), float(act.y))
@@ -1225,23 +1213,11 @@ def _run_zoom_foveation_sessions(
                             act = raw_step
 
                         if zoom_missing_err:
-                            from skydive.protocol.ticks import AckStatus
-                            from skydive.runner.guard import GuardDecision
-
                             t_rej_s = round(time.monotonic() - t0_wall, 4)
-                            ack_id_rej = runner.guard.allocate_ack_id()
-                            rej_dec = GuardDecision(
-                                ack_id=ack_id_rej,
-                                status=AckStatus.REJECTED_TARGET_CHANGED,
-                                dispatched=False,
-                                max_target_cos_dist=1.0,
-                                target_cells=[],
-                                ack_text=f"[ack #{ack_id_rej}: rejected: no_active_zoom]",
-                            )
-                            guard_status = "rejected: no_active_zoom"
+                            rej_dec = runner.reject_no_active_zoom(raw_step, timestamp_sec=t_rej_s)
+                            guard_status = rej_dec.status.value
                             ack_text = rej_dec.ack_text
                             num_rej += 1
-                            runner.ingest_action_ack(t_rej_s, rej_dec)
                         elif act.action_type in (ActionType.TERMINATE.value, ActionType.REFUSE.value):
                             guard_status = str(act.action_type)
                         else:

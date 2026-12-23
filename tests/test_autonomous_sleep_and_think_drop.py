@@ -906,3 +906,159 @@ def test_sft_runner_fast_sigterm_handler_exits_143_under_2s() -> None:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+# ---------------------------------------------------------------------------
+# 7. #271 + #274 Polish: REJECTED_NO_ACTIVE_ZOOM, Qwen3.5 enable_thinking=False,
+#    & question-aware awaiting_user_reply on `<|say|>...?<|/say|><|sleep|>`
+# ---------------------------------------------------------------------------
+
+
+def test_rejected_no_active_zoom_parity_across_runner_session_gguf_and_sglang(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from skydive.protocol.ir import ActionStep, ActionType
+    from skydive.protocol.ticks import AckStatus, format_ack_text
+
+    assert AckStatus.REJECTED_NO_ACTIVE_ZOOM.value == "rejected: no_active_zoom"
+    assert format_ack_text(1, AckStatus.REJECTED_NO_ACTIVE_ZOOM) == "[ack #1: rejected: no_active_zoom]"
+
+    tok = _ToyTokenizer()
+    pt = bind_protocol_tokens(tok, model_vocab_size=248320)
+    zclick_ids = tok.encode(f"{ACT_START}zoom_click(500,500){ACT_END}")
+    lm = _ScriptedLM([*zclick_ids, pt.wait_id])
+    vit = _StubViT()
+    runner = StatefulSessionRunner(lm, tok, pt, vit=vit, config=RunnerConfig(grid_hw=(2, 4)))
+    sess = StreamSession(runner, goal="Click tiny button")
+
+    img = Image.fromarray(np.full((64, 128, 3), 60, np.uint8))
+    res = sess.step(img, timestamp_sec=0.0)
+    # Must NOT raise RuntimeError when active_zoom_bbox is None; keeps raw zoom_click for guard!
+    assert res.action is not None
+    assert res.action.action_type == ActionType.ZOOM_CLICK.value
+    gdec = sess.verify_and_ack(res.action, img, timestamp_sec=0.05)
+    assert gdec.dispatched is False
+    assert gdec.status == AckStatus.REJECTED_NO_ACTIVE_ZOOM
+    assert gdec.ack_text == "[ack #1: rejected: no_active_zoom]"
+
+    # Direct runner helper also emits exact token parity
+    rej2 = runner.reject_no_active_zoom(res.action, timestamp_sec=0.1)
+    assert rej2.dispatched is False
+    assert rej2.status == AckStatus.REJECTED_NO_ACTIVE_ZOOM
+    assert rej2.ack_text == "[ack #2: rejected: no_active_zoom]"
+
+    # LocalGGUFBackend & SGLangSessionEngine also emit rejected: no_active_zoom
+    raw_z = ActionStep(action_type=ActionType.ZOOM_CLICK, width=256, height=128, x=0.5, y=0.5)
+    be = LocalGGUFBackend(llama_url="http://127.0.0.1:18080", target_size=(256, 128))
+    monkeypatch.setattr(be, "_wait_until_healthy", lambda: None)
+    monkeypatch.setattr(be, "_discover_media_marker", lambda: "<__media__>")
+    be.connect(goal="Click tiny button")
+    gb = be.verify_action(raw_z, 1, img, img, 0.1)
+    assert gb.dispatched is False
+    assert gb.status == "rejected: no_active_zoom"
+    assert "[ack #1: rejected: no_active_zoom]" in be._prompt_history
+
+    eng = SGLangSessionEngine(SGLangConfig(base_url="http://127.0.0.1:30000", grid_hw=(4, 8)))
+    eng.start_session(goal="Click tiny button", timestamp_s=0.0)
+    gs = eng.verify_and_ack(raw_z, img, 0.1)
+    assert gs.dispatched is False
+    assert gs.status == AckStatus.REJECTED_NO_ACTIVE_ZOOM
+    assert gs.ack_text == "[ack #1: rejected: no_active_zoom]"
+
+
+def test_qwen35_native_enable_thinking_false_short_circuits_think_without_headers() -> None:
+    tok = _ToyTokenizer()
+    pt = bind_protocol_tokens(tok, model_vocab_size=248320)
+
+    # Native Qwen3.5 enable_thinking=False is allowed with reasoning_effort=None (zero custom headers!)
+    cfg = RunnerConfig(grid_hw=(2, 4), model_family="qwen3_5", enable_thinking=False)
+    assert cfg.reasoning_effort is None
+    assert cfg.enable_thinking is False
+
+    # Model opens `<think>`, runner immediately short-circuits `\n\n</think>`, then model emits `<|act|>click(500,500)<|/act|>`!
+    act_ids = tok.encode(f"{ACT_START}click(500,500){ACT_END}")
+    # After `<think>`, runner inserts `[271, 248069]` as a 2-token chunk (`seq > 1` doesn't advance `_ScriptedLM._idx`),
+    # so script = `[THINK_START_ID, *act_ids]`!
+    lm = _ScriptedLM([THINK_START_ID, *act_ids])
+    runner = StatefulSessionRunner(lm, tok, pt, vit=_StubViT(), config=cfg)
+    runner.start_session(timestamp_sec=0.0, user_goal="Click OK")
+    out = runner.decode_micro_turn()
+    assert out.mode == "act"
+    assert out.stop_reason == "act_closed"
+    assert out.generated_text.startswith("<think>\n\n</think><|act|>click(500,500)<|/act|>")
+    assert out.parsed_action is not None and out.parsed_action.action_type == "click"
+
+    # `<|sleep|>` and `<|wait|>` are NEVER wrapped in `<think>` under enable_thinking=False!
+    lm_sleep = _ScriptedLM([pt.sleep_id])
+    runner_sleep = StatefulSessionRunner(lm_sleep, tok, pt, vit=_StubViT(), config=cfg)
+    runner_sleep.start_session(timestamp_sec=0.0, user_goal="Wait")
+    out_s = runner_sleep.decode_micro_turn()
+    assert out_s.mode == "sleep"
+    assert out_s.generated_text == SLEEP_TOKEN
+
+    # Qwen4 guards: conflicting (enable_thinking=False, reasoning_effort="high") raises; (False, None) -> "off"
+    cfg_q4 = RunnerConfig(grid_hw=(2, 4), model_family="qwen4", enable_thinking=False)
+    assert cfg_q4.reasoning_effort == "off"
+    with pytest.raises(ValueError, match="Conflicting"):
+        RunnerConfig(grid_hw=(2, 4), model_family="qwen4", enable_thinking=False, reasoning_effort="high")
+    with pytest.raises(ValueError, match="FORBIDDEN"):
+        RunnerConfig(grid_hw=(2, 4), model_family="qwen3_5", reasoning_effort="off")
+
+
+def test_question_say_then_sleep_hibernates_while_keeping_goal_stack_active(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from skydive.runner.guard import say_expects_user_reply
+
+    assert say_expects_user_reply("请确认是否继续执行？") is True
+    assert say_expects_user_reply("Should I proceed?") is True
+    assert say_expects_user_reply("已完成。") is False
+    assert say_expects_user_reply("All done.") is False
+
+    # 1. StatefulSessionRunner + StreamSession
+    tok = _ToyTokenizer()
+    pt = bind_protocol_tokens(tok, model_vocab_size=248320)
+    say_q_ids = tok.encode(f"{SAY_START}确认要清空吗？{SAY_END}")
+    lm = _ScriptedLM([*say_q_ids, pt.sleep_id, pt.wait_id])
+    runner = StatefulSessionRunner(lm, tok, pt, vit=_StubViT(), config=RunnerConfig(grid_hw=(2, 4)))
+    sess = StreamSession(runner, goal="清理下载目录")
+    img = Image.fromarray(np.full((64, 128, 3), 40, np.uint8))
+
+    r1 = sess.step(img, timestamp_sec=0.0)
+    assert r1.mode == "say" and r1.stop_reason == "closed_block"
+    r2 = sess.step(img, timestamp_sec=0.1)
+    assert r2.mode == "sleep" and r2.stop_reason == "sleep"
+    assert r2.next_wait_sec == 0.0
+    # Pending goal MUST stay active while hibernating because the assistant asked a question!
+    assert runner.silence.mode == "sleep"
+    assert runner.silence.goal_stack == ["清理下载目录"]
+    assert runner.completed_goals == []
+
+    # User replies "是" -> original goal is STILL in goal_stack alongside "是"!
+    sess.push_user_input("是", timestamp_sec=2.0)
+    assert runner.silence.goal_stack == ["清理下载目录", "是"]
+
+    # 2. LocalGGUFBackend & SGLangSessionEngine match identically
+    img_lg = Image.fromarray(np.full((128, 256, 3), 50, np.uint8))
+    be = LocalGGUFBackend(llama_url="http://127.0.0.1:18080", target_size=(256, 128))
+    monkeypatch.setattr(be, "_wait_until_healthy", lambda: None)
+    monkeypatch.setattr(be, "_discover_media_marker", lambda: "<__media__>")
+    resps = iter([(f"{SAY_START}Proceed?", SAY_END, 120, 2.0), ("", SLEEP_TOKEN, 121, 1.0)])
+    monkeypatch.setattr(be, "_infer_llama_completion", lambda *a, **kw: next(resps))
+    be.connect(goal="Delete drafts")
+    assert be.step_frame(img_lg, 0.0).mode == "say"
+    t_sl = be.step_frame(img_lg, 0.1)
+    assert t_sl.mode == "sleep" and t_sl.next_wait_sec == 0.0
+    assert be.goal_stack == ["Delete drafts"]
+    assert be.completed_goals == []
+
+    eng = SGLangSessionEngine(SGLangConfig(base_url="http://127.0.0.1:30000", grid_hw=(4, 8)))
+    eng.start_session(goal="Delete drafts", timestamp_s=0.0)
+    sresps = iter([(f"{SAY_START}确认吗？", SAY_END, 120), ("", SLEEP_TOKEN, 121)])
+    monkeypatch.setattr(eng, "_call_sglang_generate", lambda **kw: next(sresps))
+    assert eng.step(img_lg, 0.0).mode == "say"
+    st_sl = eng.step(img_lg, 0.1)
+    assert st_sl.mode == "sleep" and st_sl.next_wait_sec == 0.0
+    assert eng.goal_stack == ["Delete drafts"]
+    assert eng.completed_goals == []
+

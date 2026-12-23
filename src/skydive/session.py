@@ -523,7 +523,8 @@ class StreamSession:
                 ActionType.ZOOM_DOUBLE_CLICK.value,
                 ActionType.ZOOM_RIGHT_CLICK.value,
             ):
-                resolved_action = self._runner.resolve_action_to_global(resolved_action, clear_zoom=True)
+                if getattr(self._runner, "active_zoom_bbox", None) is not None:
+                    resolved_action = self._runner.resolve_action_to_global(resolved_action, clear_zoom=True)
             elif resolved_action.action_type != ActionType.ZOOM.value:
                 self._runner.active_zoom_bbox = None
 
@@ -607,7 +608,8 @@ class StreamSession:
                 ActionType.ZOOM_DOUBLE_CLICK.value,
                 ActionType.ZOOM_RIGHT_CLICK.value,
             ):
-                resolved_action = self._runner.resolve_action_to_global(resolved_action, clear_zoom=True)
+                if getattr(self._runner, "active_zoom_bbox", None) is not None:
+                    resolved_action = self._runner.resolve_action_to_global(resolved_action, clear_zoom=True)
             elif resolved_action.action_type != ActionType.ZOOM.value:
                 self._runner.active_zoom_bbox = None
 
@@ -803,6 +805,7 @@ class SkyDuplex:
         *,
         mode: InferenceMode = "gui",
         reasoning_effort: Optional[ReasoningEffort] = None,
+        enable_thinking: Optional[bool] = None,
         grid_hw: Optional[Tuple[int, int]] = None,
         fps: Optional[float] = None,
         system_prompt: Optional[str] = None,
@@ -811,11 +814,15 @@ class SkyDuplex:
     ) -> StreamSession:
         """Create a stateful :class:`StreamSession` configured for ``"gui"`` or ``"video"`` mode."""
         eff = reasoning_effort if reasoning_effort is not None else self.default_reasoning_effort
-        if eff is not None:
-            eff = validate_effort_for_model_family(eff, self.metadata.model_family)
+        if eff is not None or enable_thinking is not None:
+            eff = validate_effort_for_model_family(
+                eff, self.metadata.model_family, enable_thinking=enable_thinking
+            )
 
         overrides: dict[str, Any] = dict(runner_overrides)
         overrides["temperature"] = float(temperature)
+        if enable_thinking is not None:
+            overrides["enable_thinking"] = bool(enable_thinking)
         if grid_hw is not None:
             overrides["grid_hw"] = (int(grid_hw[0]), int(grid_hw[1]))
         elif "grid_hw" not in overrides:

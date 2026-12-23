@@ -67,7 +67,13 @@ from skydive.protocol.tokens import (
     ProtocolTokens,
 )
 from skydive.runner.compaction import CompactedPrefix, CompactionConfig, SyncCompactor
-from skydive.runner.guard import DualSilenceController, FreshFrameGuard, GuardDecision, SilenceTransition
+from skydive.runner.guard import (
+    DualSilenceController,
+    FreshFrameGuard,
+    GuardDecision,
+    SilenceTransition,
+    say_expects_user_reply,
+)
 
 CLAUSE_PUNCTUATION = frozenset(".,;!?，。；！？\n")
 
@@ -97,6 +103,7 @@ class RunnerConfig:
     is_qwen4: bool = False
     model_family: ModelFamily = "qwen3_5"
     reasoning_effort: Optional[ReasoningEffort] = None
+    enable_thinking: Optional[bool] = None  # Native Qwen3.5 binary thinking toggle (False -> 0-CoT short-circuit)
     temperature: float = 0.0  # greedy default for deterministic evals
     pixel_pregate_max_diff: int = 0  # opt-in conservative static-frame ViT skip (0=off; 2=live inference)
     allow_autonomous_sleep: bool = True  # True on live sessions; False only for external-verifier eval harnesses
@@ -111,6 +118,7 @@ class RunnerConfig:
         self.reasoning_effort = validate_effort_for_model_family(
             self.reasoning_effort,
             self.model_family,
+            enable_thinking=self.enable_thinking,
         )
         if self.grid_hw is not None:
             self.grid_hw = (int(self.grid_hw[0]), int(self.grid_hw[1]))
@@ -121,6 +129,7 @@ class RunnerConfig:
         mode: InferenceMode = "gui",
         *,
         reasoning_effort: Optional[ReasoningEffort] = None,
+        enable_thinking: Optional[bool] = None,
         model_family: ModelFamily = "qwen3_5",
         fps: Optional[float] = None,
         metadata: Optional[Dict[str, Any]] = None,
@@ -224,6 +233,7 @@ class RunnerConfig:
             "is_qwen4": resolved_family == "qwen4",
             "model_family": resolved_family,
             "reasoning_effort": resolved_effort,
+            "enable_thinking": enable_thinking,
         }
         if "is_qwen4" in overrides and "model_family" not in overrides:
             cfg_kwargs["model_family"] = "qwen4" if overrides["is_qwen4"] else "qwen3_5"
@@ -485,6 +495,7 @@ class StatefulSessionRunner:
         self.active_zoom_bbox: Optional[Tuple[float, float, float, float]] = None
         self.last_ingest_compacted: bool = False
         self.last_ingest_compaction_ms: float = 0.0
+        self._awaiting_user_reply_after_say: bool = False
 
     def _get_embed_layer(self) -> nn.Module:
         if hasattr(self.model, "get_input_embeddings"):
@@ -564,6 +575,7 @@ class StatefulSessionRunner:
         self.active_zoom_bbox = None
         self.last_ingest_compacted = False
         self.last_ingest_compaction_ms = 0.0
+        self._awaiting_user_reply_after_say = False
         self.last_timestamp_sec = float(timestamp_sec)
         self.cursor.reset()
         self.gate.reset()
@@ -883,6 +895,17 @@ class StatefulSessionRunner:
             params=dict(step.params),
         )
 
+    def reject_no_active_zoom(
+        self,
+        step: ActionStep,
+        timestamp_sec: Optional[float] = None,
+    ) -> GuardDecision:
+        """Reject an unmapped `zoom_*click` with `[ack #k: rejected: no_active_zoom]` and ingest the ack."""
+        ts = self.last_timestamp_sec if timestamp_sec is None else float(timestamp_sec)
+        gdec = self.guard.reject_no_active_zoom(step, timestamp_sec=ts)
+        self.ingest_action_ack(ts, gdec)
+        return gdec
+
     def ingest_tick(
         self,
         tick: TickSegment,
@@ -1104,6 +1127,7 @@ class StatefulSessionRunner:
     ) -> TickSegment:
         """Append a streaming user-input tick, optionally pushing onto verbatim goal stack and compacting on goal switch."""
         self.last_timestamp_sec = float(timestamp_sec)
+        self._awaiting_user_reply_after_say = False
         compacted_prefix: Optional[CompactedPrefix] = None
         if push_goal:
             had_prior_goal = len(self.silence.goal_stack) > 0
@@ -1321,8 +1345,10 @@ class StatefulSessionRunner:
                     mode = "wait"
                     break
                 if next_id == self.pt.sleep_id:
+                    eff_awaiting = bool(awaiting_user_reply or self._awaiting_user_reply_after_say)
+                    self._awaiting_user_reply_after_say = False
                     silence_transition = self.silence.on_sleep_emitted(
-                        awaiting_user_reply=awaiting_user_reply
+                        awaiting_user_reply=eff_awaiting
                     )
                     if silence_transition.completed_goals:
                         self.completed_goals.extend(silence_transition.completed_goals)
@@ -1380,9 +1406,17 @@ class StatefulSessionRunner:
                 self.silence.on_real_event()
             elif self.pt.think_start_id is not None and next_id == self.pt.think_start_id:
                 self.silence.on_real_event()
-                if self.config.reasoning_effort == "off" and self.pt.think_end_id is not None:
-                    # Short-circuit <think> immediately under reasoning_effort="off"
-                    # without ever wrapping <|wait|> / <|sleep|>.
+                short_circuit_think = (
+                    self.config.reasoning_effort == "off"
+                    or (
+                        self.config.model_family == "qwen3_5"
+                        and not self.config.is_qwen4
+                        and self.config.enable_thinking is False
+                    )
+                )
+                if short_circuit_think and self.pt.think_end_id is not None:
+                    # Short-circuit <think> immediately under Qwen4 reasoning_effort="off" (`</think>`)
+                    # or Qwen3.5 native enable_thinking=False (`\n\n</think>`) without wrapping <|wait|>/<|sleep|>.
                     if self.config.model_family == "qwen4" or self.config.is_qwen4:
                         close_ids = [self.pt.think_end_id]
                     else:
@@ -1451,14 +1485,18 @@ class StatefulSessionRunner:
             # Record verbatim Assistant <|say|> utterance (including multi-call spans) for C2 dialogue history.
             if SAY_START in gen_text:
                 say_span = gen_text[gen_text.find(SAY_START) :].strip()
+                say_body_text = say_span[len(SAY_START) :].replace(SAY_END, "").strip()
             else:
-                say_body = self._say_buffer.strip()
-                say_span = f"{SAY_START}{say_body}{SAY_END}" if say_body else ""
+                say_body_text = self._say_buffer.strip()
+                say_span = f"{SAY_START}{say_body_text}{SAY_END}" if say_body_text else ""
             self._say_buffer = ""
+            self._awaiting_user_reply_after_say = say_expects_user_reply(say_body_text)
             if say_span:
                 self.dialogue_history.append(
                     f"{format_timestamp(self.last_timestamp_sec)} Assistant: {say_span}"
                 )
+        elif stop_reason != "sleep":
+            self._awaiting_user_reply_after_say = False
         parsed_action: Optional[ActionStep] = None
         if stop_reason == "act_closed":
             try:
@@ -1492,6 +1530,12 @@ class StatefulSessionRunner:
                 parsed_action = tool_action
                 mode = "act"
                 stop_reason = "tool_call"
+                if parsed_action.action_type in (
+                    ActionType.TERMINATE.value,
+                    ActionType.REFUSE.value,
+                ):
+                    self.clear_goals()
+                    self.silence.mode = "sleep"
 
         if generated_ids:
             self.compactor.metrics.record_append_tick(len(generated_ids))

@@ -24,6 +24,7 @@ if TYPE_CHECKING:
         FreshFrameGuard,
         GuardDecision,
         SilenceTransition,
+        say_expects_user_reply,
     )
     from skydive.runner.stateful_runner import (
         CLAUSE_PUNCTUATION,
@@ -48,6 +49,7 @@ _LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
     "FreshFrameGuard": ("skydive.runner.guard", "FreshFrameGuard"),
     "GuardDecision": ("skydive.runner.guard", "GuardDecision"),
     "SilenceTransition": ("skydive.runner.guard", "SilenceTransition"),
+    "say_expects_user_reply": ("skydive.runner.guard", "say_expects_user_reply"),
     "CLAUSE_PUNCTUATION": ("skydive.runner.stateful_runner", "CLAUSE_PUNCTUATION"),
     "GUI_SYSTEM_PROMPT": ("skydive.runner.stateful_runner", "GUI_SYSTEM_PROMPT"),
     "S4_GUI_SYSTEM_PROMPT": ("skydive.runner.stateful_runner", "S4_GUI_SYSTEM_PROMPT"),
@@ -93,5 +95,6 @@ __all__ = [
     "StatefulSessionRunner",
     "SyncCompactor",
     "VIDEO_SYSTEM_PROMPT",
+    "say_expects_user_reply",
     "verify_incremental_logit_parity",
 ]

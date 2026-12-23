@@ -76,6 +76,7 @@ from skydive.runner.guard import (
     BACKOFF_SCHEDULE_SEC,
     ActionLedgerEntry,
     DualSilenceController,
+    say_expects_user_reply,
 )
 
 GUI_SYSTEM_PROMPT: str = DEFAULT_GUI_SYSTEM_PROMPT
@@ -1152,6 +1153,7 @@ class LocalGGUFBackend(MacAgentBackend):
         self._last_timestamp_s: float = 0.0
         self._active_zoom_bbox: Optional[Tuple[float, float, float, float]] = None
         self._just_said: bool = False
+        self._awaiting_user_reply_after_say: bool = False
 
     @property
     def goal_stack(self) -> List[str]:
@@ -1382,6 +1384,7 @@ class LocalGGUFBackend(MacAgentBackend):
         self._last_timestamp_s = 0.0
         self._active_zoom_bbox = None
         self._just_said = False
+        self._awaiting_user_reply_after_say = False
 
         self._prompt_history = self._build_initial_prompt()
         self._multimodal_data = []
@@ -1692,7 +1695,9 @@ class LocalGGUFBackend(MacAgentBackend):
             mode = trans.effective_mode
             next_wait_sec = float(trans.next_heartbeat_delay_sec or 0.0)
         elif mode == "sleep":
-            trans = self.silence.on_sleep_emitted(awaiting_user_reply=False)
+            eff_awaiting = bool(self._awaiting_user_reply_after_say)
+            self._awaiting_user_reply_after_say = False
+            trans = self.silence.on_sleep_emitted(awaiting_user_reply=eff_awaiting)
             if trans.completed_goals:
                 self.completed_goals.extend(trans.completed_goals)
             mode = trans.effective_mode
@@ -1713,6 +1718,10 @@ class LocalGGUFBackend(MacAgentBackend):
                 next_wait_sec = self.silence.next_wait_delay_sec
 
         self._just_said = (stop_reason == "closed_block" and mode == "say")
+        if self._just_said:
+            self._awaiting_user_reply_after_say = say_expects_user_reply(text)
+        elif stop_reason != "sleep":
+            self._awaiting_user_reply_after_say = False
 
         if note_text:
             self._progress_note = note_text
@@ -1912,7 +1921,9 @@ class LocalGGUFBackend(MacAgentBackend):
             mode = trans.effective_mode
             z_next_wait_sec = float(trans.next_heartbeat_delay_sec or 0.0)
         elif mode == "sleep":
-            trans = self.silence.on_sleep_emitted(awaiting_user_reply=False)
+            eff_awaiting = bool(self._awaiting_user_reply_after_say)
+            self._awaiting_user_reply_after_say = False
+            trans = self.silence.on_sleep_emitted(awaiting_user_reply=eff_awaiting)
             if trans.completed_goals:
                 self.completed_goals.extend(trans.completed_goals)
             mode = trans.effective_mode
@@ -1932,6 +1943,10 @@ class LocalGGUFBackend(MacAgentBackend):
                 self.silence.on_real_event()
                 z_next_wait_sec = float(BACKOFF_SCHEDULE_SEC[0])
         self._just_said = (stop_reason == "closed_block" and mode == "say")
+        if self._just_said:
+            self._awaiting_user_reply_after_say = say_expects_user_reply(text)
+        elif stop_reason != "sleep":
+            self._awaiting_user_reply_after_say = False
         if note_text:
             self._progress_note = note_text
         self._record_assistant_say(raw_text, timestamp_s)
@@ -2002,6 +2017,8 @@ class LocalGGUFBackend(MacAgentBackend):
         max_drift = 0.0
         if user_input_pending:
             status = AckStatus.REJECTED_USER_INPUT_PENDING
+        elif action.action_type in _ZOOM_CLICK_MAP:
+            status = AckStatus.REJECTED_NO_ACTIVE_ZOOM
         elif ref_img is not None and (action.has_point or action.bbox is not None):
             changed, max_drift = self.gate.check_target_changed(
                 ref_img,
@@ -2048,6 +2065,7 @@ class LocalGGUFBackend(MacAgentBackend):
         if not cleaned:
             return
         self._just_said = False
+        self._awaiting_user_reply_after_say = False
         self._last_timestamp_s = float(timestamp_s)
         had_prior_goal = len(self.goal_stack) > 0
         if had_prior_goal and self._last_image is not None:
