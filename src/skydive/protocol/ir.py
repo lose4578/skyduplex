@@ -614,6 +614,79 @@ def parse_static_tool_call(
     )
 
 
+_QUOTED_RE = re.compile(r"""['"]([^'"]+)['"]""")
+_POINT_REQUIRED = {
+    ActionType.CLICK.value, ActionType.DOUBLE_CLICK.value, ActionType.RIGHT_CLICK.value, ActionType.MIDDLE_CLICK.value,
+    ActionType.MOVE.value, ActionType.DRAG.value, ActionType.CLICK_AND_TYPE.value, ActionType.SELECT.value,
+}
+_STREAMING_TOOL_CALL_TYPES = _POINT_REQUIRED | {
+    ActionType.SCROLL.value, ActionType.TYPE.value, ActionType.KEY.value, ActionType.HOTKEY.value,
+}
+
+
+def _tool_call_keys(raw: Any) -> List[str]:
+    """Key names from a tool-call ``key`` / ``keys`` value: ``"enter"``, ``"cmd+space"``,
+    ``["cmd", "space"]`` or leaked AgentNet code such as ``"pyautogui.hotkey(['cmd', 'space'])"``."""
+    if isinstance(raw, (list, tuple)):
+        keys = [str(k) for k in raw]
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if "(" in s and (s.startswith("pyautogui") or s.startswith("hotkey") or s.startswith("press")):
+            keys = _QUOTED_RE.findall(s)
+        elif "+" in s and len(s) > 1:
+            keys = s.split("+")
+        else:
+            keys = [s]
+    else:
+        keys = []
+    return [k.strip().lower() for k in keys if k and k.strip()]
+
+
+def parse_streaming_tool_call(
+    text: str,
+    width: int = 1280,
+    height: int = 704,
+    coord_config: CoordConfig = CoordConfig(),
+) -> Optional[ActionStep]:
+    """A complete ``<tool_call>{...}</tool_call>`` the model emitted *inside the streaming protocol*
+    (the Bucket 3 single-turn format leaking into a live session) as the same executable
+    :class:`ActionStep` an ``<|act|>`` block would give, or ``None`` when it is not a usable GUI action.
+
+    Normalises what the leak actually produces: ``key`` values holding raw ``pyautogui.hotkey([...])``
+    code or ``a+b`` combos become ``hotkey`` / ``key``; ``type`` with a coordinate becomes
+    ``click_and_type``. Coordinates use ``coord_config`` exactly like ``<|act|>`` (0-1000 by default)."""
+    if "<tool_call>" not in text or "</tool_call>" not in text:
+        return None
+    try:
+        step = parse_static_tool_call(text, width=width, height=height, coord_config=coord_config)
+    except (ValueError, TypeError):
+        return None
+    atype = step.action_type
+    params = dict(step.params)
+    if atype in (ActionType.KEY.value, ActionType.HOTKEY.value):
+        keys = _tool_call_keys(params.get("keys", params.get("key")))
+        if not keys:
+            return None
+        if len(keys) > 1:
+            atype, params = ActionType.HOTKEY.value, {"keys": keys}
+        else:
+            atype, params = ActionType.KEY.value, {"key": keys[0]}
+    elif atype == ActionType.TYPE.value:
+        if not isinstance(params.get("text"), str):
+            return None
+        params = {"text": params["text"]}
+        if step.x is not None and step.y is not None:
+            atype = ActionType.CLICK_AND_TYPE.value
+    if atype not in _STREAMING_TOOL_CALL_TYPES:
+        return None
+    if atype in _POINT_REQUIRED and (step.x is None or step.y is None):
+        return None
+    if atype == ActionType.DRAG.value and (step.end_x is None or step.end_y is None):
+        return None
+    return ActionStep(action_type=atype, width=step.width, height=step.height, x=step.x, y=step.y,
+                      end_x=step.end_x, end_y=step.end_y, params=params)
+
+
 @dataclass
 class TrajectoryIR:
     """Coordinate-Agnostic trajectory container shared across farm, open-datasets, and cache."""
