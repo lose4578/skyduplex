@@ -1679,8 +1679,9 @@ class OverlayConsoleUI(ConsoleUI):
         label, key, banner = status
         acted = (now - self._acted_at) if self._acted_at is not None else None
         self._orb = orb_state(core.state, label, key, acted_ago_s=acted)
-        if banner and core.running:
-            icon = "pause.circle.fill" if label.startswith("Paused") else "hand.raised.fill"
+        speaking = self._voice[0] != "idle"
+        if banner and (core.running or speaking):
+            icon = "mic.fill" if speaking else "pause.circle.fill" if label.startswith("Paused") else "hand.raised.fill"
             self.toasts.set_sticky("hold", banner, "held", icon)
         elif core.state == "error" and core.error:
             self.toasts.set_sticky("hold", core.error, "bad", "exclamationmark.octagon.fill")

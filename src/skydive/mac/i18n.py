@@ -460,6 +460,47 @@ ZH: Dict[str, str] = {
     "Invalid zoom": "放大区域无效",
     "Zoom limit": "放大层数上限",
     "Status panel": "状态面板",
+    # voice input
+    "Voice input": "语音输入",
+    "Voice input hotkey": "语音输入快捷键",
+    "e.g. ctrl+alt+space; empty = off": "例如 ctrl+alt+space；留空 = 关闭",
+    "Hold to speak, release to send what you said. The agent pauses while you speak.": "按住说话，松开就把说的话发出去。说话期间模型暂停。",
+    "Voice hotkey behaviour": "语音快捷键方式",
+    "Hold to talk": "按住说话",
+    "Press to start, press again to send": "按一下开始，再按一下发送",
+    "Press twice": "按两下",
+    "Speak while holding the key; releasing it sends the text.": "按住快捷键说话，松开即发送。",
+    "Press once to start speaking, press again to send.": "按一下开始说话，再按一下发送。",
+    "Speech service": "语音识别服务",
+    "Fallback speech service": "备用语音识别服务",
+    "Alibaba Cloud Model Studio (DashScope)": "阿里云百炼（DashScope）",
+    "Google Gemini Live": "谷歌 Gemini Live",
+    "Alibaba Cloud": "阿里云百炼",
+    "Google Gemini": "谷歌 Gemini",
+    "None": "无",
+    "Needs DASHSCOPE_API_KEY and DASHSCOPE_WORKSPACE, or GEMINI_API_KEY, in the environment.":
+        "需要在环境变量里设置 DASHSCOPE_API_KEY 和 DASHSCOPE_WORKSPACE，或 GEMINI_API_KEY。",
+    "Gets the same recording if the first service fails.": "第一个服务失败时，把同一段录音交给它识别。",
+    "If the speech service fails, nothing is sent.": "语音识别失败时不发送任何内容。",
+    "DashScope model": "百炼模型",
+    "Gemini model": "Gemini 模型",
+    "paraformer-realtime-v2, fun-asr-realtime, …": "paraformer-realtime-v2、fun-asr-realtime 等",
+    "Listening": "正在听",
+    "Recognizing…": "正在识别…",
+    "Speak now": "请说话",
+    "Esc cancels": "Esc 取消",
+    "Recognizing what you said": "正在识别你说的话",
+    "Voice input failed": "语音输入失败",
+    "Voice input: no speech service configured — set DASHSCOPE_API_KEY (and DASHSCOPE_WORKSPACE) or GEMINI_API_KEY.":
+        "语音输入：未配置语音识别服务——请设置 DASHSCOPE_API_KEY（及 DASHSCOPE_WORKSPACE）或 GEMINI_API_KEY。",
+    "Voice input: no audio recorded (key released too soon?).": "语音输入：没有录到声音（快捷键松得太快？）。",
+    "Voice input: no speech recognized.": "语音输入：没有识别出文字。",
+    "Microphone permission requested — allow it in the macOS prompt, then try again.": "已请求麦克风权限——请在 macOS 弹窗里允许，然后再试一次。",
+    "Microphone access is off — System Settings › Privacy & Security › Microphone.": "麦克风权限已关闭——系统设置 › 隐私与安全性 › 麦克风。",
+    "Voice input needs AVFoundation: pip install -e '.[mac,voice]'": "语音输入需要 AVFoundation：pip install -e '.[mac,voice]'",
+    "No microphone input available.": "没有可用的麦克风输入。",
+    "DashScope voice input needs the SDK: pip install -e '.[mac,voice]'": "百炼语音输入需要安装 SDK：pip install -e '.[mac,voice]'",
+    "Gemini voice input needs the SDK: pip install -e '.[mac,voice]'": "Gemini 语音输入需要安装 SDK：pip install -e '.[mac,voice]'",
 }
 
 Rule = Tuple[Pattern[str], Union[str, Callable[["re.Match[str]"], str]]]
@@ -490,6 +531,9 @@ ZH_RULES: List[Rule] = [
     (re.compile(r"^Waiting (\d+) s$"), r"已等待 \1 秒"),
     (re.compile(r"^next check in (\d+) s$"), r"\1 秒后再看"),
     (re.compile(r"^Grant it to “(.+)” \(the app that launched SkyDuplex\), then restart it$"), r"请授权给「\1」（启动 SkyDuplex 的应用），然后重启它"),
+    (re.compile(r"^Voice input: no answer from the speech service within (\d+) s\.$"), r"语音输入：语音识别服务 \1 秒内没有返回结果。"),
+    (re.compile(r"^Microphone error: (.*)$", re.S), r"麦克风出错：\1"),
+    (re.compile(r"^Could not start the microphone: (.*)$", re.S), r"无法启动麦克风：\1"),
 ]
 
 

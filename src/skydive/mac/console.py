@@ -101,15 +101,18 @@ class DispatchGate:
         self._cond = threading.Condition()
         self._explicit = False
         self._composing = False
+        self._dictating = False  # voice input: from hotkey press until the transcript is sent / fails
 
     @property
     def paused(self) -> bool:
         with self._cond:
-            return self._explicit or self._composing
+            return self._explicit or self._composing or self._dictating
 
     @property
     def reason(self) -> Optional[str]:
         with self._cond:
+            if self._dictating:
+                return "dictating"
             if self._composing:
                 return "composing"
             if self._explicit:
@@ -121,6 +124,16 @@ class DispatchGate:
         with self._cond:
             return self._explicit
 
+    @property
+    def composing(self) -> bool:
+        with self._cond:
+            return self._composing
+
+    @property
+    def dictating(self) -> bool:
+        with self._cond:
+            return self._dictating
+
     def set_explicit(self, on: bool) -> None:
         with self._cond:
             self._explicit = bool(on)
@@ -129,6 +142,13 @@ class DispatchGate:
     def set_composing(self, on: bool) -> None:
         with self._cond:
             self._composing = bool(on)
+            self._cond.notify_all()
+
+    def set_dictating(self, on: bool) -> None:
+        """Voice input owns this flag (:class:`skydive.mac.voice.VoiceInput`): set on the hotkey
+        press, cleared by an event (transcript sent, error, cancel) -- never by a timer."""
+        with self._cond:
+            self._dictating = bool(on)
             self._cond.notify_all()
 
     def wake(self) -> None:
@@ -152,7 +172,7 @@ class DispatchGate:
                 now = time.monotonic()
                 if now < deadline:
                     self._cond.wait(min(deadline - now, 0.1))
-                elif self._explicit or self._composing:
+                elif self._explicit or self._composing or self._dictating:
                     self._cond.wait(0.1)
                 else:
                     return
@@ -247,7 +267,7 @@ class ConsoleSafetyMonitor(HumanSafetyMonitor):
         return t is not None and ((time.monotonic() if now is None else now) - t) <= self.override_hold_s
 
     def hold_reason(self) -> Optional[str]:
-        """Why an action would be held right now: ``composing`` / ``paused`` / ``input`` / ``mouse`` / None."""
+        """Why an action would be held right now: ``dictating`` / ``composing`` / ``paused`` / ``input`` / ``mouse`` / None."""
         if self.gate.paused:
             return self.gate.reason
         if self.extra_pending():
@@ -431,6 +451,8 @@ class GatedController(MacInputController):
                         guard_reason = f"post-wait target check failed: {exc}"
                     if guard_reason:
                         reason = str(guard_reason)
+                if reason is None and self.gate.dictating:  # the user began speaking during the wait above
+                    reason = self._hold("paused (dictating)")
                 if reason is None:
                     try:
                         return super().execute(step)
@@ -1031,8 +1053,15 @@ class ConsoleCore:
         self.safety_monitor.rebaseline(dispatching=not self.controller.dry_run)
 
     def set_composing(self, on: bool) -> None:
-        if on != (self.gate.reason == "composing"):
+        if on != self.gate.composing:
             self.gate.set_composing(on)
+
+    def set_dictating(self, on: bool) -> None:
+        """Hold the agent while the user speaks (voice input). Not touched by :meth:`resume`: only
+        the voice input's own events (sent / failed / cancelled) clear it."""
+        self.gate.set_dictating(on)
+        if not on:
+            self.safety_monitor.rebaseline(dispatching=not self.controller.dry_run)
 
     def set_dry_run(self, dry: bool) -> bool:
         if not dry and not self.execute_allowed:
@@ -1341,6 +1370,12 @@ def run_console(
             "confirm_seconds": getattr(args, "confirm_seconds", None) or 3,
             "hotkey_focus": getattr(args, "hotkey_focus", "alt+space"),
             "hotkey_pause": getattr(args, "hotkey_pause", "ctrl+alt+p"),
+            "voice_hotkey": getattr(args, "voice_hotkey", "ctrl+alt+space"),
+            "voice_mode": getattr(args, "voice_mode", None) or "hold",
+            "voice_provider": getattr(args, "voice_provider", None) or "dashscope",
+            "voice_fallback": getattr(args, "voice_fallback", None) or "gemini",
+            "voice_dashscope_model": getattr(args, "voice_dashscope_model", None) or "",
+            "voice_gemini_model": getattr(args, "voice_gemini_model", None) or "",
             "notify": getattr(args, "notify", True),
             "action_speed": getattr(args, "action_speed", "normal") or "normal",
             "target_guard": getattr(args, "target_guard", None) or "pixel",

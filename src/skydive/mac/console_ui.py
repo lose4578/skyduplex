@@ -395,8 +395,10 @@ def history_path() -> Any:
     return Path("~/.config/skyduplex/input-history.json").expanduser()
 
 
-def status_model(core: "ConsoleCore", *, compose_detail: str, wait_text: str, now: float) -> Tuple[str, str, str]:
-    """``(pill text, color key, banner text)``. The banner says why the agent is held and how to resume."""
+def status_model(core: "ConsoleCore", *, compose_detail: str, wait_text: str, now: float,
+                 voice: Tuple[str, str] = ("idle", "")) -> Tuple[str, str, str]:
+    """``(pill text, color key, banner text)``. The banner says why the agent is held and how to resume.
+    ``voice`` = ``(state, partial transcript)`` of :class:`skydive.mac.voice.VoiceInput`."""
     st = core.state
     sm = core.safety_monitor
     if st == "error":
@@ -407,6 +409,11 @@ def status_model(core: "ConsoleCore", *, compose_detail: str, wait_text: str, no
         return "Stopping…", "bad", ""
     if st in ("closing", "closed"):
         return "Closing…", "muted", ""
+    vstate, vtext = voice
+    if vstate == "listening":
+        return "Listening", "held", (f"“{vtext}” · Esc cancels" if vtext else "Speak now · Esc cancels")
+    if vstate == "recognizing":
+        return "Recognizing…", "held", (f"“{vtext}” · Esc cancels" if vtext else "Recognizing what you said · Esc cancels")
     if st != "running":
         reason = core.last_end_reason or ""
         if reason:
@@ -821,6 +828,8 @@ class ConsoleUI:
         self._focus_since_s: Optional[float] = None
         self._compose_detail = ""
         self._new_task_mode = False
+        self.voice: Any = None  # skydive.mac.voice.VoiceInput, set up by ConsoleExtras when a voice hotkey is on
+        self._voice: Tuple[str, str] = ("idle", "")
         self._metrics = ""
         self._console_rect_q: Optional[Tuple[float, float, float, float]] = None
         self._app_active = False
@@ -1340,6 +1349,7 @@ class ConsoleUI:
         def _on_global(ev: Any) -> None:
             try:
                 if int(ev.keyCode()) == esc:
+                    self.cancel_voice()
                     if self._approval is not None:
                         self.answer_approval(False)
                     if self.core.running:
@@ -1348,15 +1358,17 @@ class ConsoleUI:
                 pass
 
         def _on_local(ev: Any) -> Any:
+            spoke = False
             try:
                 if int(ev.keyCode()) == esc:
+                    spoke = self.cancel_voice()
                     if self._approval is not None:
                         self.answer_approval(False)
                     if self.core.running:
                         sm.record_escape_press()
             except Exception:
                 pass
-            return ev
+            return None if spoke else ev  # else the input box's own Esc would also resume the agent
 
         def _on_global_click(_ev: Any) -> None:
             # a click anywhere else cancels a countdown (approval waits for Enter / the Allow chip)
@@ -1369,6 +1381,7 @@ class ConsoleUI:
             AppKit.NSEventMaskLeftMouseDown | AppKit.NSEventMaskRightMouseDown, _on_global_click))
 
     def close(self) -> None:
+        self.cancel_voice()
         AppKit = self.AppKit
         if self._timer is not None:
             self._timer.invalidate()
@@ -1460,6 +1473,8 @@ class ConsoleUI:
         AppKit = self.AppKit
         try:
             self._update_compose()
+            if self.voice is not None:
+                self.voice.check_timeout()
             self._app_active = bool(AppKit.NSApplication.sharedApplication().isActive())
             f = self.window.frame()
             main_h = AppKit.NSScreen.screens()[0].frame().size.height
@@ -1519,7 +1534,7 @@ class ConsoleUI:
 
         core = self.core
         wt = wait_status(self._wait_since, self._next_check, now=now) if core.running else ""
-        status = status_model(core, compose_detail=self._compose_detail, wait_text=wt, now=now)
+        status = status_model(core, compose_detail=self._compose_detail, wait_text=wt, now=now, voice=self._voice)
         if self._compose_detail in ("draft", "focused") and status[2]:
             from skydive.mac.console import COMPOSE_FOCUS_GRACE_S, DRAFT_IDLE_S
 
@@ -1602,6 +1617,8 @@ class ConsoleUI:
         if not text:
             self.on_escape()
             return
+        if text.split()[0].lower() in ("/stop", "/quit", "/exit"):
+            self.cancel_voice()
         self.history.add(text)
         if text.lower() == "/clear":
             self.input.setStringValue_("")
@@ -1698,19 +1715,56 @@ class ConsoleUI:
         self.refresh(force=True)
 
     def on_escape(self) -> None:
+        if self.cancel_voice():
+            return
         if self._approval is not None:
             self.answer_approval(False)
         self._esc_released = True
         self._release_input()
         self.core.resume()
 
+    # -- voice input (skydive.mac.voice.VoiceInput sink; main thread) ------------------------------
+
+    def cancel_voice(self) -> bool:
+        """Esc while speaking: drop the utterance. True if there was one."""
+        if self.voice is not None and self.voice.active:
+            self.voice.cancel()
+            return True
+        return False
+
+    def on_voice_state(self, state: str, text: str) -> None:
+        self._voice = (state, text)
+        self.refresh()
+
+    def on_voice_final(self, text: str) -> None:
+        """Send the transcript exactly like typing it and pressing Enter (a draft in the box is kept
+        in front of it). Runs before the voice hold is cleared, so the agent resumes with it queued."""
+        text = (text or "").strip()
+        if not text:
+            return
+        draft = str(self.input.stringValue() or "").strip()
+        self.input.setStringValue_(f"{draft} {text}" if draft else text)
+        self.on_send()
+
+    def on_voice_error(self, message: str) -> None:
+        self.timeline.note(message, "warn")
+        self._relayout_timeline()
+        self.refresh()
+
     def on_pause_resume(self) -> None:
-        if self.core.gate.paused:
+        gate = self.core.gate
+        if gate.dictating:  # toggle only the user's own pause; the utterance goes on
+            if gate.explicit:
+                self.core.resume()
+            else:
+                self.core.pause()
+        elif gate.paused:
             self.on_escape()
         else:
             self.core.pause()
 
     def on_stop(self) -> None:
+        self.cancel_voice()  # a late transcript must not start a new task
         self.core.stop_task("console_stop")
 
     def on_new_task(self) -> None:
