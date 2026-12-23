@@ -447,6 +447,8 @@ ZH: Dict[str, str] = {
     "Action": "动作",
     "Last thought": "上一段思考",
     "Peak": "峰值",
+    "Sleeping": "休眠中",
+    "Task complete — sleeping at 0 FPS. Type a follow-up task to wake, or click Stop.": "任务完成，已休眠（不截屏、不调用模型）。输入新任务即可唤醒，或点停止。",
     "Soft": "软阈值",
     "Hard": "硬阈值",
     "Act": "动作",

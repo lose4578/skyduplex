@@ -1690,3 +1690,44 @@ def test_token_kwargs_only_when_an_observer_streams_and_the_backend_accepts() ->
     kw["on_token"]("lo")
     assert s.got == [("Hel", "think"), ("lo", "text")]
     assert set(agent._token_kwargs(be.with_kwargs)) == {"on_token"}
+
+
+def test_key_combo_presses_the_chord_and_never_types_its_name() -> None:
+    """Regression (live run 2026-12-23): the model emitted ``key("cmd+space")``; the Quartz path
+    did not know ``"cmd+space"`` as a key name and *typed it as text* into the focused chat box,
+    and the next Enter sent "cmd+spacewe" to a real contact."""
+    display = DisplayInfo(
+        display_id=1, origin_x_pt=0.0, origin_y_pt=0.0, width_pt=1470.0, height_pt=956.0,
+        pixel_width=2940, pixel_height=1912, scale_factor=2.0,
+    )
+
+    fq = FakeQuartz()
+    ctrl = MacInputController(display=display, dry_run=False, quartz_module=fq)
+    res = ctrl.execute(ActionStep(action_type=ActionType.KEY, params={"key": "cmd+space"}))
+    assert res.dispatched is True and res.error is None
+    evs = [ev for _, ev in fq.posted if ev.kind == "key"]
+    assert [ev.unicode_text for ev in evs if ev.unicode_text] == []
+    downs = [ev for ev in evs if ev.is_down]
+    assert len(downs) == 1
+    assert downs[0].keycode == MACOS_KEYCODES["space"]
+    assert downs[0].flags == MACOS_MODIFIER_FLAGS["cmd"]
+
+    # An unknown multi-character key name must fail loudly, not be typed into the focused field.
+    fq = FakeQuartz()
+    ctrl = MacInputController(display=display, dry_run=False, quartz_module=fq)
+    res = ctrl.execute(ActionStep(action_type=ActionType.KEY, params={"key": "notakey"}))
+    assert res.dispatched is False and res.error
+    assert fq.posted == []
+
+    # Plain named keys still work.
+    fq = FakeQuartz()
+    ctrl = MacInputController(display=display, dry_run=False, quartz_module=fq)
+    assert ctrl.execute(ActionStep(action_type=ActionType.KEY, params={"key": "enter"})).dispatched
+    assert [ev.keycode for _, ev in fq.posted if ev.is_down] == [MACOS_KEYCODES["enter"]]
+
+
+def test_key_combo_goes_through_the_high_risk_hotkey_check() -> None:
+    assert is_high_risk_action(ActionStep(action_type=ActionType.KEY, params={"key": "cmd+q"}))
+    assert is_high_risk_action(ActionStep(action_type=ActionType.HOTKEY, params={"keys": ["cmd", "q"]}))
+    assert not is_high_risk_action(ActionStep(action_type=ActionType.KEY, params={"key": "cmd+space"}))
+    assert not is_high_risk_action(ActionStep(action_type=ActionType.KEY, params={"key": "enter"}))
