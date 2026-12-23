@@ -20,6 +20,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from skydive.mac.console_stats import LiveStats
 from skydive.mac.fonts import ui_font
 from skydive.mac.i18n import tr
 
@@ -224,7 +225,7 @@ class Timeline:
             self._add(Card("system", f"Context compacted → {_k(int(rec.get('kv_len') or 0))} tokens"))
         think = " ".join(str(rec.get("think") or "").split())
         if think:
-            self._add(Card("think", think, tick=n))
+            self._add(Card("think", think, tick=n, collapsed=False))
         if mode in ("wait", "sleep"):
             # the latest non-system card (a compaction note in between does not end a wait run)
             last = next((c for c in reversed(self.cards) if c.kind != "system"), None)
@@ -833,6 +834,7 @@ class ConsoleUI:
         self._laid_changed = -1
         self._laid_width = -1.0
         self.focus: Optional[FocusKeeper] = None
+        self.stats = LiveStats()
 
     # -- construction ----------------------------------------------------------------
 
@@ -1077,7 +1079,7 @@ class ConsoleUI:
         elif k == "action":
             th = 44.0 if card.thumb is not None else 0.0
             tw = inner - 12.0 - 30.0 - 10.0 - (th * 16 / 9 + 10.0 if th else 0.0) - 8.0
-            title_h = min(m(c["attr"](card.text, c["sf"](12.0, mono=True), c["white"](1.0)), tw)[1], 34.0)
+            title_h = m(c["attr"](card.text, c["sf"](12.0, mono=True), c["white"](1.0)), tw)[1]
             h = max(title_h + 30.0, th + 16.0, 50.0)
         elif k == "note":
             h = m(c["attr"](card.text, c["sf"](12.0), c["white"](1.0)), inner - 40.0)[1] + 14.0
@@ -1160,7 +1162,7 @@ class ConsoleUI:
                 tx = x + P + 50.0
                 tw = inner - 50.0 - (tw_img + 12.0 if th else 0.0) - 8.0
                 ts = attr(card.text, sf(12.0, mono=True), white(0.93))
-                tth = min(c["measure"](ts, tw)[1], 34.0)
+                tth = c["measure"](ts, tw)[1]
                 top = y + (h - (tth + 22.0)) / 2.0
                 draw(ts, (tx, top, tw, tth))
                 bs = attr(card.badge, sf(10.5, "semibold"), col(key, 1.0), wrap=False)
@@ -1831,13 +1833,33 @@ class ConsoleUI:
         elif msg.startswith("[console]") and ("failed" in msg or "refused" in msg or "error" in msg):
             self._post(self.timeline.note, msg[len("[console] "):], "warn")
 
+    def _kv_limits(self) -> Tuple[int, int, int]:
+        """(context window, soft, hard watermark) of the live session, 0 when unknown."""
+        try:
+            backend = getattr(self.core.agent, "backend", None)
+            inner = getattr(backend, "wrapped_backend", backend)
+            runner = getattr(getattr(inner, "_session", None), "_runner", None)
+            cfg = runner.compactor.config  # type: ignore[union-attr]
+            return int(cfg.context_window), int(cfg.soft_watermark_tokens), int(cfg.hard_watermark_tokens)
+        except Exception:
+            ctx = int(getattr(getattr(self.core.agent, "backend", None), "ctx_size", 0) or 0)
+            return ctx, int(ctx * 0.75), int(ctx * 0.95)
+
+    def on_token(self, piece: str, kind: str = "text") -> None:
+        """Worker thread, once per decoded piece: feeds the live think / say text."""
+        self.stats.on_token(piece)
+
     def on_session_start(self, agent: "MacDesktopAgent", goal: str) -> None:
         dry = agent._controller.dry_run if agent._controller is not None else True
         n = self.core.task_count
+        self.stats.reset(n)
+        self.stats.set_limits(*self._kv_limits())
+        hinted = bool(str(getattr(self.core, "task_hint", "") or "").strip())  # settings: "Task hint"
 
         def _apply() -> None:
             self._wait_since = self._next_check = None
-            self.timeline.system(f"Task {n} started · {'Dry-run' if dry else 'Execute'}" + (" · recording" if self.core.record else ""))
+            self.timeline.system(f"Task {n} started · {'Dry-run' if dry else 'Execute'}" + (" · recording" if self.core.record else "")
+                                 + (" · app-launch hint on" if hinted else ""))
             self._set_placeholder("Message the agent…")
             self.layout()
 
@@ -1869,6 +1891,22 @@ class ConsoleUI:
         except Exception:
             wait_s = float(tel.next_wait_sec or 0.0)
         metrics = f"#{tel.tick} · {tel.decode_ms / 1000:.2f} s · kv {_k(int(tel.kv_len))}"
+        turn = getattr(event, "turn", None)
+        try:
+            backend = getattr(self.core.agent, "backend", None)
+            grid = getattr(getattr(getattr(backend, "wrapped_backend", backend), "_session", None), "_runner", None)
+            grid = tuple(grid.cursor.grid_hw) if grid is not None else None
+        except Exception:
+            grid = None
+        if not self.stats.ctx:
+            self.stats.set_limits(*self._kv_limits())
+        self.stats.on_tick(
+            {**rec, "raw_text": getattr(turn, "raw_text", "") or "", "think": tel.think, "text": tel.text},
+            timings=getattr(event, "timings_ms", None) or {},
+            vis_fed=getattr(turn, "vis_tokens_fed", None), vis_dense=getattr(turn, "vis_tokens_dense", None),
+            compaction_ms=float(getattr(turn, "compaction_ms", 0.0) or 0.0),
+            flush_ms=float(getattr(self.core.agent, "last_flush_ms", 0.0) or 0.0), grid=grid,
+        )
 
         def _apply() -> None:
             self._metrics = metrics

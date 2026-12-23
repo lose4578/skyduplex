@@ -102,15 +102,18 @@ def test_deferred_guard_clicks_first_then_acks_in_order():
     assert res.dispatched and res.status == "dispatched" and res.ack_id == 7
     assert inner.calls == []  # no encode before the click
     b.report_action_result(1, 1.0, dispatched=True)
-    assert inner.calls == [("verify", 1, False), ("report", 1, True)]  # ack first, same order as before
+    # a dispatched click keeps its guard pending: the ~1 s re-encode must not delay the tick event
+    assert inner.calls == [("report", 1, True)] and b._pending_guard is not None
+    b.step_frame(f, 2.0)  # ...it runs at the next backend call, before the next frame
+    assert inner.calls == [("report", 1, True), ("verify", 1, False), ("step", 2.0)]
     assert inner.seen == [float("inf")] and inner.guard.tau_target_changed == 0.06
-    b.step_frame(f, 2.0)
-    assert inner.calls[-1] == ("step", 2.0)  # nothing pending any more
+    assert b._pending_guard is None
 
-    # Declined/failed dispatch flushes deferred guard with user_input_pending=True (never fake dispatched!)
+    # Declined/failed dispatch flushes deferred guard at once with user_input_pending=True (never fake dispatched!)
     b.verify_action(CLICK, 2, f, f, 3.0)
     b.report_action_result(2, 3.0, dispatched=False, error="user_declined")
     assert inner.calls[-2:] == [("verify", 2, True), ("report", 2, False)]
+    assert b._pending_guard is None
 
 
 def test_deferred_guard_flushes_before_next_frame_and_drops_on_new_session():
@@ -135,3 +138,35 @@ def test_user_input_pending_and_real_pixel_change_stay_synchronous():
     b.target_guard = "pixel"
     b.verify_action(CLICK, 2, f, near, 2.0)
     assert inner.calls[-1] == ("verify", 2, False) and inner.seen[-1] == 0.06
+
+
+def test_console_agent_run_tick_flushes_pending_guard_before_capture(monkeypatch):
+    import time
+
+    from skydive.mac.client import MacClientConfig, MacDesktopAgent
+    from skydive.mac.console import ConsoleAgent
+
+    f = _frame()
+    inner = _Inner()
+    real_verify = inner.verify_action
+
+    def slow_verify(*a, **k):
+        time.sleep(0.02)  # stands in for the fresh-frame ViT encode
+        return real_verify(*a, **k)
+
+    inner.verify_action = slow_verify
+    b = TaskScopedBackend(inner)
+    agent = ConsoleAgent(MacClientConfig(backend="ws"), backend=b, capturer=object(), controller=object(), log_fn=lambda m: None)
+
+    def base_tick(self, tick_idx, timestamp_s, **kw):  # the base tick starts with the capture
+        inner.calls.append(("capture", tick_idx))
+
+    monkeypatch.setattr(MacDesktopAgent, "run_tick", base_tick)
+    b.verify_action(CLICK, 1, f, f, 1.0)
+    b.report_action_result(1, 1.0, dispatched=True)
+    assert b._pending_guard is not None
+    agent.run_tick(2, 2.0)
+    assert inner.calls == [("report", 1, True), ("verify", 1, False), ("capture", 2)]
+    assert b._pending_guard is None and agent.last_flush_ms >= 15.0
+    agent.run_tick(3, 3.0)  # nothing pending: no flush, no time
+    assert inner.calls[-1] == ("capture", 3) and agent.last_flush_ms == 0.0

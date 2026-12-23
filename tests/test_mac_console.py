@@ -26,6 +26,7 @@ from skydive.mac.console import (
     TaskScopedBackend,
     end_task_session,
     format_tick_lines,
+    goal_with_hint,
 )
 from skydive.mac.permissions import DisplayInfo, PermissionStatus
 from skydive.mac.recorder import load_events
@@ -169,6 +170,33 @@ def test_core_starts_dry_run_and_idle_submit_starts_a_task(tmp_path: Path) -> No
     core.quit()
     assert core.join(5)
     assert be.real_closes == 1 and core.state == "closed"
+
+
+def test_goal_with_hint() -> None:
+    assert goal_with_hint("Open Calculator", "") == "Open Calculator"
+    assert goal_with_hint("Open Calculator", None) == "Open Calculator"
+    assert goal_with_hint("Open Calculator", "   ") == "Open Calculator"
+    assert goal_with_hint("Open Calculator", " Use Spotlight. ") == "Open Calculator Use Spotlight."
+
+
+def test_task_hint_reaches_the_model_but_not_the_displayed_goal(tmp_path: Path) -> None:
+    be = StubBackend()
+    core, _q, events = _core(tmp_path, be, max_ticks=1)
+    assert core.task_hint == ""  # off until the settings hand it over
+    core.task_hint = "HINT: use cmd+space."
+    core.start()
+    _wait(lambda: core.state == "idle")
+    assert core.submit("Open Calculator") == "task"
+    _wait(_ended(events))
+    assert be.connects == [None, "Open Calculator HINT: use cmd+space."]
+    assert core.goal == "Open Calculator"
+    assert [p.get("goal") for k, p in events if k == "state" and p.get("state") == "running"] == ["Open Calculator"]
+    core.task_hint = ""  # "" = off: the next task gets the plain goal
+    assert core.submit("Open Notes") == "task"
+    _wait(_ended(events, 2))
+    assert be.connects[-1] == "Open Notes"
+    core.quit()
+    assert core.join(5)
 
 
 def test_composing_pauses_dispatch_blocks_and_acks_then_resume_dispatches(tmp_path: Path) -> None:

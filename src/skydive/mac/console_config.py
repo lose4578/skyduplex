@@ -17,6 +17,14 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 ENV_PATH = "SKYDUPLEX_CONSOLE_CONFIG"
 ENV_PREFER = "SKYDUPLEX_CONSOLE_PREFER_CONFIG"
 
+# Appended to every new task goal the model sees (setting "Task hint"; "" = off). Without it the
+# model rarely thinks of Spotlight for apps that are not on screen (probe: hotkey first on 0/6
+# open-app goals without it, 5/6 with it; 0/4 misfires when the app is already visible).
+DEFAULT_TASK_HINT = (
+    "提示：要打开屏幕上看不到的应用时，按 hotkey(\"cmd+space\") 打开聚焦搜索，输入应用名后按 key(\"enter\")。"
+    "屏幕上已有的应用直接操作。"
+)
+
 
 @dataclass(frozen=True)
 class Field:
@@ -48,6 +56,9 @@ FIELDS: Tuple[Field, ...] = (
           description="Dry-run shows what the agent would do without clicking or typing."),
     Field("allow_execute", "allow_execute", "bool", True, "Allow Execute", hot=True,
           description="Off keeps the console in Dry-run: nothing is sent to your Mac."),
+    Field("task_hint", "task_hint", "text", DEFAULT_TASK_HINT, "Task hint", hot=True, help="empty = off",
+          description="Added after every new task you type, so the model knows to open apps with Spotlight "
+                      "(cmd+space, type the name, Enter). Applies from the next task. Empty = off."),
     Field("max_ticks", "max_ticks", "int", 0, "Max ticks (0 = no limit)", hot=True, section="safety",
           description="A task stops after this many steps."),
     Field("record", "record", "bool", True, "Record each task", hot=True, section="recording",
@@ -76,7 +87,7 @@ FIELDS: Tuple[Field, ...] = (
 
 FIELD_BY_KEY: Dict[str, Field] = {f.key: f for f in FIELDS}
 # keys with no command-line flag: always taken from the file (or the default)
-CONFIG_ONLY = ("action_speed", "target_guard", "start_mode", "allow_execute", "record", "confirm_mode", "confirm_seconds", "hotkey_focus", "hotkey_pause", "notify", "notify_sound")
+CONFIG_ONLY = ("action_speed", "target_guard", "start_mode", "allow_execute", "record", "confirm_mode", "confirm_seconds", "hotkey_focus", "hotkey_pause", "notify", "notify_sound", "task_hint")
 
 
 def config_path() -> Path:
@@ -219,7 +230,7 @@ def validate(cfg: Dict[str, Any]) -> List[Tuple[str, str]]:
 
 
 __all__ = [
-    "CONFIG_ONLY", "ENV_PATH", "ENV_PREFER", "FIELDS", "FIELD_BY_KEY", "Field", "coerce", "config_exists", "config_path",
+    "CONFIG_ONLY", "DEFAULT_TASK_HINT", "ENV_PATH", "ENV_PREFER", "FIELDS", "FIELD_BY_KEY", "Field", "coerce", "config_exists", "config_path",
     "defaults", "effective", "explicit_dests", "load_config", "merge_into_args", "needs_setup", "normalise",
     "restart_needed", "save_config", "validate",
 ]
