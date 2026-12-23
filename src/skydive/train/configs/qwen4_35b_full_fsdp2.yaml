@@ -113,7 +113,9 @@ logging_steps: 20
 save_steps: 2500
 save_total_limit: 1
 save_trainer_state: true
-dataloader_num_workers: 2
+dataloader_num_workers: 4
+dataloader_prefetch_factor: 2
+dataloader_persistent_workers: true
 
 # Hooks 1-4 (CPU-pinned 20B PLE outside FSDP2 + native router aux loss + router entropy monitor)
 drop_visual: true

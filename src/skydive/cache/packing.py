@@ -1215,14 +1215,17 @@ class PackedCacheDataset(Dataset[PackedSequence]):
         self.epoch = 0
 
         all_metas = [reader.get_meta(i) for i in range(len(reader))]
-        # Optional exact fractional entry_repeat_weights (e.g. 1.0x large pools, 1.5x compact pools)
+        # Optional exact fractional entry_repeat_weights supporting BOTH:
+        # - fractional subsampling (`0 < w < 1.0`, e.g. `target_weight: 0.20` -> deterministic 20% slice), and
+        # - fractional upsampling (`w > 1.0`, e.g. `1.5x` compact pools) without duplicating shard files.
         base_indices: list[int] | None = None
+        self.entry_sampling_stats: list[dict[str, Any]] = []
         if entry_repeat_weights is not None:
             weights_list = [float(w) for w in entry_repeat_weights]
             if any(w <= 0.0 for w in weights_list):
                 raise ValueError(f"All entry_repeat_weights must be > 0, got {weights_list}")
+            manifests = getattr(reader, "manifests", None)
             if any(abs(w - 1.0) > 1e-6 for w in weights_list):
-                manifests = getattr(reader, "manifests", None)
                 if manifests is None or len(manifests) != len(weights_list):
                     raise ValueError(
                         f"entry_repeat_weights length ({len(weights_list)}) must match "
@@ -1235,19 +1238,46 @@ class PackedCacheDataset(Dataset[PackedSequence]):
                     idxs = list(range(offset, offset + n_i))
                     offset += n_i
                     full_reps = int(math.floor(w))
+                    chosen_for_entry: list[int] = []
                     for _ in range(full_reps):
-                        expanded.extend(idxs)
+                        chosen_for_entry.extend(idxs)
                     frac = w - full_reps
                     if frac > 1e-6 and n_i > 0:
-                        k_extra = max(1, int(round(n_i * frac)))
+                        k_extra = min(n_i, max(1, int(round(n_i * frac))))
                         extra = list(idxs)
                         random.Random(self.seed + entry_idx * 7919).shuffle(extra)
-                        expanded.extend(extra[:k_extra])
+                        slice_extra = extra[:k_extra]
+                        # Preserve shard-order locality for pure fractional subsampling (0 < w < 1)
+                        if full_reps == 0:
+                            slice_extra.sort()
+                        chosen_for_entry.extend(slice_extra)
+                    expanded.extend(chosen_for_entry)
+                    self.entry_sampling_stats.append(
+                        {
+                            "entry_idx": entry_idx,
+                            "bucket": str(mf.bucket),
+                            "target_weight": float(w),
+                            "original_samples": n_i,
+                            "selected_samples": len(chosen_for_entry),
+                        }
+                    )
                 if offset != len(all_metas):
                     raise RuntimeError(
                         f"reader.manifests total samples ({offset}) != len(reader) ({len(all_metas)})"
                     )
                 base_indices = expanded
+            elif manifests is not None and len(manifests) == len(weights_list):
+                for entry_idx, (mf, w) in enumerate(zip(manifests, weights_list)):
+                    n_i = int(sum(int(s.num_samples) for s in mf.shards))
+                    self.entry_sampling_stats.append(
+                        {
+                            "entry_idx": entry_idx,
+                            "bucket": str(mf.bucket),
+                            "target_weight": float(w),
+                            "original_samples": n_i,
+                            "selected_samples": n_i,
+                        }
+                    )
 
         if self.data_fraction < 1.0:
             # Deterministic bucket-stratified subsampling for 25%/50%/100% Tier A scaling curve

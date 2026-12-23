@@ -47,6 +47,13 @@ from skydive.cache.schema import (
     load_training_manifest,
 )
 from skydive.train.collator import SkydiveOfflineCollator
+from skydive.train.expert_parallel import (
+    apply_expert_parallel_to_qwen4_layer,
+    build_ep_param_map,
+    clip_grad_norm_distributed,
+    gather_ep_expert_param,
+    scatter_ep_expert_param,
+)
 from skydive.train.swift_hooks import (
     SkydiveHooksBundle,
     WeightedLossOutput,
@@ -459,6 +466,9 @@ def apply_fsdp2_sharding(
     """Wrap model with PyTorch FSDP2 (`fully_shard`) for full-parameter MoE/dense SFT.
 
     - Freezes non-differentiable Qwen4 QSA indexer parameters (`requires_grad=False`) before sharding.
+    - When `cfg.ep_size > 1`, constructs a 2D `DeviceMesh(dp_shard, ep)` where `ep` sits intra-node
+      (`num_experts` split across `ep`, sharded over `dp_shard` with exact `set_gradient_divide_factor(W)`),
+      while all non-expert layers shard across the full `world_size` 1D DP mesh!
     - Shards each decoder layer individually (plus root) with `reshard_after_forward`.
     - Keeps frozen `CpuPinnedPLEWrapper` (Qwen4 20B `ngram_embedding`) completely outside FSDP2
       on CPU pinned RAM (since `_cpu_weight` is not an `nn.Parameter`).
@@ -467,6 +477,7 @@ def apply_fsdp2_sharding(
     """
     if _is_fsdp2_module(model):
         return model
+    from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
     frozen_qsa = freeze_zero_grad_qsa_indexer(model)
@@ -490,22 +501,62 @@ def apply_fsdp2_sharding(
         reduce_dtype=torch.float32,
         cast_forward_inputs=True,
     )
+
+    ep_size = int(getattr(cfg, "ep_size", 1))
+    world_size = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
+    dp_all_mesh: Any = None
+    dp_shard_mesh: Any = None
+    ep_mesh: Any = None
+    if ep_size > 1:
+        if world_size % ep_size != 0:
+            raise ValueError(
+                f"FSDP2+EP requires world_size ({world_size}) divisible by ep_size ({ep_size})"
+            )
+        dp_shard_size = world_size // ep_size
+        dev_type = "cuda" if (device is not None and device.type == "cuda") else "cpu"
+        mesh_2d = init_device_mesh(dev_type, (dp_shard_size, ep_size), mesh_dim_names=("dp_shard", "ep"))
+        dp_shard_mesh = mesh_2d["dp_shard"]
+        ep_mesh = mesh_2d["ep"]
+        dp_all_mesh = init_device_mesh(dev_type, (world_size,), mesh_dim_names=("dp",))
+        model._skydive_mesh_2d = mesh_2d  # type: ignore[attr-defined]
+        model._skydive_dp_all_mesh = dp_all_mesh  # type: ignore[attr-defined]
+
     text_model, _ = get_language_backbone_and_embeddings(model)
     layers = getattr(text_model, "layers", None)
     sharded_layers: list[nn.Module] = []
+    ep_patched_total = 0
     if layers is not None and isinstance(layers, (nn.ModuleList, list, tuple)):
         for layer in layers:
+            if ep_size > 1:
+                ep_patched_total += apply_expert_parallel_to_qwen4_layer(
+                    layer,
+                    ep_mesh=ep_mesh,
+                    dp_shard_mesh=dp_shard_mesh,
+                    world_size=world_size,
+                    mp_policy=mp_policy,
+                    reshard_after_forward=cfg.fsdp2_reshard_after_forward,
+                )
             fully_shard(
                 layer,
+                mesh=dp_all_mesh,
                 mp_policy=mp_policy,
                 reshard_after_forward=cfg.fsdp2_reshard_after_forward,
             )
             sharded_layers.append(layer)
     fully_shard(
         model,
+        mesh=dp_all_mesh,
         mp_policy=mp_policy,
         reshard_after_forward=cfg.fsdp2_reshard_after_forward,
     )
+    if ep_size > 1 and (not dist.is_available() or not dist.is_initialized() or dist.get_rank() == 0):
+        logger.info(
+            "2D FSDP2+EP enabled: world_size=%d (dp_shard=%d x ep=%d), patched %d Qwen4MoeTextExperts modules",
+            world_size,
+            world_size // ep_size,
+            ep_size,
+            ep_patched_total,
+        )
     # Overlap RDMA all_gather of layer[i+1] with compute of layer[i] (free FSDP2 speedup!)
     if len(sharded_layers) >= 2:
         for i in range(len(sharded_layers) - 1):
@@ -790,6 +841,7 @@ class SFTConfig:
     cache_dirs: list[str] = field(default_factory=list)
     expected_vit_model_id: str | None = None
     bucket_loss_scales: dict[str, float] = field(default_factory=dict)
+    bucket_target_weights: dict[str, float] = field(default_factory=dict)
     scenario_loss_scales: dict[str, float] = field(default_factory=dict)
     b2r_wait_weight_scale: float = 1.0
     b2r_say_open_weight_scale: float = 1.0
@@ -835,6 +887,8 @@ class SFTConfig:
     save_steps: int = 200
     save_total_limit: int = 3
     dataloader_num_workers: int = 4
+    dataloader_prefetch_factor: int = 2
+    dataloader_persistent_workers: bool = True
     live_log_dir: str | None = None
     resume_from_checkpoint: str | None = None
     save_trainer_state: bool = True
@@ -867,15 +921,18 @@ class SFTConfig:
     # FSDP2 full-parameter SFT options (Training #3 Qwen4-35B-A3B BF16, NO LoRA!)
     fsdp2_fp32_master_weights: bool = True
     fsdp2_reshard_after_forward: bool = True
+    ep_size: int = 1
     save_full_state_dict_on_checkpoints: bool = False
     save_final_checkpoint: bool = True
 
-    # Kernel & throughput accelerators (#615) & perception metadata (#690)
+    # Kernel & throughput accelerators (#615 / #342) & perception metadata (#690)
     use_triton_kahan: bool = True
     gradient_checkpointing_every_n: int = 1
     experts_implementation: str = "grouped_mm"
     use_liger_kernel: bool = False
+    use_liger_rmsnorm: bool = False
     use_torch_compile: bool = False
+    torch_compile_scope: Literal["submodules", "layers"] = "submodules"
     force_corner_anchors: bool = False
 
     # Framework backend ("torch_ddp", "torch_fsdp2", "ms_swift", or "auto")
@@ -934,6 +991,25 @@ class SFTConfig:
             raise ValueError(
                 f"gui_sleep_weight_scale must be > 0, got {self.gui_sleep_weight_scale}"
             )
+        if int(self.dataloader_num_workers) < 0:
+            raise ValueError(f"dataloader_num_workers must be >= 0, got {self.dataloader_num_workers}")
+        if int(self.dataloader_prefetch_factor) < 1:
+            raise ValueError(
+                f"dataloader_prefetch_factor must be >= 1, got {self.dataloader_prefetch_factor}"
+            )
+        for bname, tw in (self.bucket_target_weights or {}).items():
+            if float(tw) <= 0.0:
+                raise ValueError(f"bucket_target_weights[{bname!r}] must be > 0, got {tw}")
+        if int(self.ep_size) < 1:
+            raise ValueError(f"ep_size must be >= 1, got {self.ep_size}")
+        if int(self.ep_size) > 1 and self.trainer_backend != "torch_fsdp2":
+            raise ValueError(
+                f"ep_size={self.ep_size} > 1 requires trainer_backend='torch_fsdp2', got {self.trainer_backend!r}"
+            )
+        if self.torch_compile_scope not in ("submodules", "layers"):
+            raise ValueError(
+                f"torch_compile_scope must be 'submodules' or 'layers', got {self.torch_compile_scope!r}"
+            )
 
     @classmethod
     def from_yaml(cls, path: str | Path, overrides: dict[str, Any] | None = None) -> "SFTConfig":
@@ -961,20 +1037,25 @@ class SFTConfig:
 def resolve_cache_dirs_scales_and_weights(
     cfg: SFTConfig,
 ) -> tuple[list[Path], dict[str, float], list[float]]:
-    """Resolve physically validated cache dirs, per-bucket loss scales, and per-entry repeat weights."""
+    """Resolve physically validated cache dirs, per-bucket loss scales, and per-entry repeat/subsample weights."""
     dirs: list[Path] = []
     scales: dict[str, float] = {}
     repeat_weights: list[float] = []
+    tw_overrides = {str(k): float(v) for k, v in (cfg.bucket_target_weights or {}).items()}
     if cfg.training_manifest:
         manifest = load_training_manifest(
             cfg.training_manifest, allow_research_only=cfg.allow_research_only
         )
         for entry in manifest.get("entries", []):
+            bucket = str(entry["bucket"])
             dirs.append(Path(entry["cache_dir"]))
-            repeat_weights.append(float(entry.get("target_weight", 1.0)))
+            tw = tw_overrides.get(bucket, float(entry.get("target_weight", 1.0)))
+            if tw <= 0.0:
+                raise ValueError(f"target_weight for bucket {bucket!r} must be > 0, got {tw}")
+            repeat_weights.append(tw)
             sc = float(entry.get("loss_weight_scale", 1.0))
             if sc != 1.0:
-                scales[str(entry["bucket"])] = sc
+                scales[bucket] = sc
     for d in cfg.cache_dirs:
         dirs.append(Path(d))
         repeat_weights.append(1.0)
@@ -1081,10 +1162,151 @@ def build_sft_dataset_and_dataloader(
         "pin_memory": torch.cuda.is_available(),
     }
     if cfg.dataloader_num_workers > 0:
-        dl_kwargs["persistent_workers"] = True
-        dl_kwargs["prefetch_factor"] = 2
+        dl_kwargs["persistent_workers"] = bool(cfg.dataloader_persistent_workers)
+        dl_kwargs["prefetch_factor"] = int(cfg.dataloader_prefetch_factor)
     loader = DataLoader(dataset, **dl_kwargs)
     return dataset, sampler, collator, loader
+
+
+def patch_liger_kernels(
+    model: nn.Module,
+    *,
+    patch_swiglu: bool = True,
+    patch_rmsnorm: bool = False,
+) -> dict[str, int]:
+    """Patch Qwen3.5 / Qwen4 SwiGLU MLPs and non-grouped RMSNorms in-place via Liger-Kernel.
+
+    - Leaves weighted CE to Hook 3 and preserves 100% identical ``state_dict`` / FSDP2 keys.
+    - **RMSNorm safety**: Both ``Qwen3_5RMSNorm`` and ``Qwen4MoeTextRMSNorm`` use
+      ``(1.0 + weight.float())`` with FP32 compute -> strictly uses
+      ``LigerRMSNormFunction.apply(x, w, eps, 1.0, "gemma", False, None)`` (``offset=1.0``,
+      ``casting_mode="gemma"``, ``in_place=False``).
+    - **Grouped RMSNorm guard**: ``Qwen4MoeTextRMSNorm`` with ``group_size is not None``
+      (81 hyper-connection ``hc_norm`` + PLE ``norm_key/norm_query/norm_conv``) and
+      ``*RMSNormGated`` (which uses ``offset=0.0`` + ``fla`` hub kernel) are NEVER touched!
+    """
+    report = {
+        "patched_swiglu": 0,
+        "patched_rmsnorm": 0,
+        "skipped_grouped_rmsnorm": 0,
+    }
+    if not (patch_swiglu or patch_rmsnorm):
+        return report
+
+    swiglu_fn: Any = None
+    rmsnorm_fn: Any = None
+    if patch_swiglu:
+        try:
+            from liger_kernel.ops.swiglu import LigerSiLUMulFunction
+
+            swiglu_fn = LigerSiLUMulFunction
+        except Exception as exc:
+            logger.warning("Liger SwiGLU unavailable, skipping: %s", exc)
+    if patch_rmsnorm:
+        try:
+            from liger_kernel.ops.rms_norm import LigerRMSNormFunction
+
+            rmsnorm_fn = LigerRMSNormFunction
+        except Exception as exc:
+            logger.warning("Liger RMSNorm unavailable, skipping: %s", exc)
+
+    tm_lg, _ = get_language_backbone_and_embeddings(model)
+    for _, mod in list(tm_lg.named_modules()):
+        tname = type(mod).__name__
+        if (
+            swiglu_fn is not None
+            and tname in ("Qwen3_5MLP", "Qwen4MoeTextMLP")
+            and hasattr(mod, "gate_proj")
+            and hasattr(mod, "up_proj")
+            and hasattr(mod, "down_proj")
+        ):
+            orig_mlp_fwd = mod.forward
+
+            def _make_liger_mlp_fwd(_m: nn.Module, _orig: Any, _fn: Any) -> Any:
+                def _liger_mlp_fwd(x: torch.Tensor) -> torch.Tensor:
+                    if not x.is_cuda:
+                        return _orig(x)
+                    return _m.down_proj(_fn.apply(_m.gate_proj(x), _m.up_proj(x)))
+
+                return _liger_mlp_fwd
+
+            mod.forward = _make_liger_mlp_fwd(mod, orig_mlp_fwd, swiglu_fn)  # type: ignore[method-assign]
+            report["patched_swiglu"] += 1
+        elif (
+            rmsnorm_fn is not None
+            and tname in ("Qwen3_5RMSNorm", "Qwen4MoeTextRMSNorm")
+            and hasattr(mod, "weight")
+            and hasattr(mod, "eps")
+        ):
+            if getattr(mod, "group_size", None) is not None:
+                report["skipped_grouped_rmsnorm"] += 1
+                continue
+            orig_norm_fwd = mod.forward
+
+            def _make_liger_norm_fwd(_m: nn.Module, _orig: Any, _fn: Any) -> Any:
+                def _liger_norm_fwd(x: torch.Tensor) -> torch.Tensor:
+                    if not x.is_cuda:
+                        return _orig(x)
+                    return _fn.apply(x, _m.weight, float(_m.eps), 1.0, "gemma", False, None)
+
+                return _liger_norm_fwd
+
+            mod.forward = _make_liger_norm_fwd(mod, orig_norm_fwd, rmsnorm_fn)  # type: ignore[method-assign]
+            report["patched_rmsnorm"] += 1
+    return report
+
+
+_SELECTIVE_COMPILE_SUBMODULE_TYPES = frozenset(
+    {
+        "Qwen4MoeTextGatedResidual",
+        "Qwen4MoeTextTopKRouter",
+        "Qwen3_5MLP",
+        "Qwen4MoeTextMLP",
+    }
+)
+
+
+def apply_selective_torch_compile(
+    model: nn.Module,
+    *,
+    scope: Literal["submodules", "layers"] = "submodules",
+    skip_liger_mlp: bool = False,
+) -> dict[str, Any]:
+    """Apply in-place ``nn.Module.compile(fullgraph=False, dynamic=True)`` without mutating ``state_dict`` keys.
+
+    - ``scope="submodules"`` (recommended for Qwen4-35B-A3B): compiles ONLY pure-PyTorch
+      graph-break-free submodules (``Qwen4MoeTextGatedResidual`` incl. grouped ``hc_norm``,
+      ``Qwen4MoeTextTopKRouter``, and non-Liger MLPs), strictly avoiding ``fla`` GatedDeltaNet,
+      QSA dynamic attention masks, ``CpuPinnedPLEWrapper``, and ``grouped_mm``/EP experts.
+    - ``scope="layers"``: compiles each decoder layer in-place.
+    """
+    tm_c, _ = get_language_backbone_and_embeddings(model)
+    compiled_by_type: dict[str, int] = {}
+    total = 0
+    if scope == "layers":
+        c_layers = getattr(tm_c, "layers", None)
+        if c_layers is not None and isinstance(c_layers, (nn.ModuleList, list, tuple)):
+            for lyr in c_layers:
+                lyr.compile(fullgraph=False, dynamic=True)
+                tname = type(lyr).__name__
+                compiled_by_type[tname] = compiled_by_type.get(tname, 0) + 1
+                total += 1
+    else:
+        allowed = set(_SELECTIVE_COMPILE_SUBMODULE_TYPES)
+        if skip_liger_mlp:
+            allowed.discard("Qwen3_5MLP")
+            allowed.discard("Qwen4MoeTextMLP")
+        for _, mod in tm_c.named_modules():
+            tname = type(mod).__name__
+            if tname in allowed:
+                mod.compile(fullgraph=False, dynamic=True)
+                compiled_by_type[tname] = compiled_by_type.get(tname, 0) + 1
+                total += 1
+    return {
+        "scope": scope,
+        "compiled_modules": total,
+        "compiled_types": compiled_by_type,
+    }
 
 
 def prepare_model_with_hooks(
@@ -1133,32 +1355,13 @@ def prepare_model_with_hooks(
                     if idx_l % step_n != 0 and hasattr(lyr, "gradient_checkpointing"):
                         lyr.gradient_checkpointing = False
 
-    if cfg.use_liger_kernel:
-        # Optional liger_kernel fused RMSNorm / SwiGLU / RoPE (leaves weighted CE to Hook 3!)
-        try:
-            from liger_kernel.transformers import (
-                LigerRMSNorm,
-                LigerSwiGLUMLP,
-            )
-            patched_liger = 0
-            tm_lg, _ = get_language_backbone_and_embeddings(model)
-            for mod_name, mod in list(tm_lg.named_modules()):
-                # Only patch standard 1D RMSNorm / SwiGLU MLP modules cleanly
-                tname = type(mod).__name__
-                if tname in ("Qwen3_5MLP", "Qwen4MoeTextMLP") and hasattr(mod, "gate_proj") and hasattr(mod, "up_proj") and hasattr(mod, "down_proj"):
-                    # Replace forward in-place via LigerSiLUMulFunction so state_dict keys stay 100% identical!
-                    from liger_kernel.ops.swiglu import LigerSiLUMulFunction
-
-                    def _make_liger_mlp_fwd(_m: nn.Module) -> Any:
-                        def _liger_mlp_fwd(x: torch.Tensor) -> torch.Tensor:
-                            return _m.down_proj(LigerSiLUMulFunction.apply(_m.gate_proj(x), _m.up_proj(x)))
-                        return _liger_mlp_fwd
-
-                    mod.forward = _make_liger_mlp_fwd(mod)  # type: ignore[method-assign]
-                    patched_liger += 1
-            logger.info("Liger-Kernel fused SwiGLU patched %d MLP modules (zero state_dict key change)", patched_liger)
-        except Exception as exc:
-            logger.warning("use_liger_kernel=True skipped (liger_kernel unavailable or incompatible): %s", exc)
+    if cfg.use_liger_kernel or cfg.use_liger_rmsnorm:
+        liger_report = patch_liger_kernels(
+            model,
+            patch_swiglu=bool(cfg.use_liger_kernel),
+            patch_rmsnorm=bool(cfg.use_liger_rmsnorm),
+        )
+        logger.info("Liger-Kernel patch summary (zero state_dict key change): %s", json.dumps(liger_report))
 
     # Always bind the 8 Skydive protocol tokens onto tokenizer (zero vocab resize!) for ALL modes
     # (full and moe_lora) so saved checkpoints always carry <|say|>, <|act|>, <|wait|>, <|sleep|>, etc.
@@ -1229,13 +1432,16 @@ def _build_swift_trainer_class() -> type:
             super().__init__(*args, **kwargs)
 
         def get_train_dataloader(self) -> DataLoader:
-            return DataLoader(
-                self.skydive_dataset,
-                batch_sampler=self.skydive_sampler,
-                collate_fn=self.skydive_collator,
-                num_workers=self.skydive_cfg.dataloader_num_workers,
-                pin_memory=torch.cuda.is_available(),
-            )
+            dl_kwargs: dict[str, Any] = {
+                "batch_sampler": self.skydive_sampler,
+                "collate_fn": self.skydive_collator,
+                "num_workers": self.skydive_cfg.dataloader_num_workers,
+                "pin_memory": torch.cuda.is_available(),
+            }
+            if self.skydive_cfg.dataloader_num_workers > 0:
+                dl_kwargs["persistent_workers"] = bool(self.skydive_cfg.dataloader_persistent_workers)
+                dl_kwargs["prefetch_factor"] = int(self.skydive_cfg.dataloader_prefetch_factor)
+            return DataLoader(self.skydive_dataset, **dl_kwargs)
 
         def compute_loss(
             self,
@@ -1435,13 +1641,13 @@ def run_torch_sft_loop(
         )
 
     if cfg.use_torch_compile and dev.type == "cuda":
-        tm_c, _ = get_language_backbone_and_embeddings(model)
-        c_layers = getattr(tm_c, "layers", None)
-        if c_layers is not None and isinstance(c_layers, (nn.ModuleList, list, tuple)):
-            for i_c in range(len(c_layers)):
-                c_layers[i_c] = torch.compile(c_layers[i_c], fullgraph=False)
-            if rank == 0:
-                logger.info("Compiled %d decoder layers via torch.compile(fullgraph=False)", len(c_layers))
+        compile_rep = apply_selective_torch_compile(
+            model,
+            scope=cfg.torch_compile_scope,
+            skip_liger_mlp=bool(cfg.use_liger_kernel),
+        )
+        if rank == 0:
+            logger.info("Selective torch.compile summary: %s", json.dumps(compile_rep))
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     has_bf16_params = any(p.dtype == torch.bfloat16 for p in trainable_params)
@@ -1696,8 +1902,8 @@ def run_torch_sft_loop(
             "pin_memory": (dev.type == "cuda"),
         }
         if cfg.dataloader_num_workers > 0:
-            ep_dl_kwargs["persistent_workers"] = True
-            ep_dl_kwargs["prefetch_factor"] = 2
+            ep_dl_kwargs["persistent_workers"] = bool(cfg.dataloader_persistent_workers)
+            ep_dl_kwargs["prefetch_factor"] = int(cfg.dataloader_prefetch_factor)
         loader = DataLoader(dataset, **ep_dl_kwargs)
         rem_batches = num_batches % cfg.gradient_accumulation_steps
         tail_start_idx = (num_batches - rem_batches) if rem_batches > 0 else num_batches
@@ -1759,8 +1965,12 @@ def run_torch_sft_loop(
             total_valid_tokens_seen += loss_out.global_valid_tokens
 
             if is_sync_step:
-                gn_t = torch.nn.utils.clip_grad_norm_(trainable_params, cfg.max_grad_norm)
-                grad_norm = float(gn_t.full_tensor().item() if hasattr(gn_t, "full_tensor") else gn_t.item())
+                grad_norm = clip_grad_norm_distributed(
+                    trainable_params,
+                    cfg.max_grad_norm,
+                    device=dev,
+                    is_fsdp2=is_fsdp2,
+                )
                 step_is_finite = math.isfinite(accum_loss_val) and math.isfinite(grad_norm)
                 if is_dist and world_size > 1:
                     ft = torch.tensor(1 if step_is_finite else 0, device=dev, dtype=torch.int32)
@@ -2158,9 +2368,14 @@ def _save_fsdp2_checkpoint(
                 total_size += nbytes
 
             # 1. Stream trainable/non-PLE parameters ONE AT A TIME across all ranks (zero 140 GB gather!)
+            #    Supports both 1D FSDP2 and 2D FSDP2+EP (reconstructs standard HF `[E_global, ...]` experts).
+            ep_param_map = build_ep_param_map(model)
             for pname, p in model.named_parameters():
-                t_full = p.detach().full_tensor() if hasattr(p, "full_tensor") else p.detach()
-                if rank == 0:
+                if pname in ep_param_map:
+                    t_full = gather_ep_expert_param(p, ep_param_map[pname][0])
+                else:
+                    t_full = p.detach().full_tensor() if hasattr(p, "full_tensor") else p.detach()
+                if rank == 0 and t_full is not None:
                     lname = pname.lower()
                     keep_fp32 = promote_sensitive_fp32 and any(
                         pat in lname for pat in SENSITIVE_FP32_PARAM_PATTERNS
@@ -2365,7 +2580,9 @@ def _load_model_for_fsdp2(
     else:
         raise FileNotFoundError(f"FSDP2 streaming loader requires safetensors in {mdir}")
 
-    expected_params = {k for k, _ in model.named_parameters()}
+    expected_params_dict = {k: p for k, p in model.named_parameters()}
+    expected_params = set(expected_params_dict.keys())
+    ep_param_map = build_ep_param_map(model)
     expected_bufs = {k: b for k, b in model.named_buffers()}
     expected_all = expected_params | set(expected_bufs.keys())
 
@@ -2440,13 +2657,24 @@ def _load_model_for_fsdp2(
                         shard_buf_sd[k] = t
 
         param_keys_in_shard = [k for k in keys if k in expected_params]
-        if param_keys_in_shard:
+        ep_keys_in_shard = [k for k in param_keys_in_shard if k in ep_param_map]
+        std_param_keys_in_shard = [k for k in param_keys_in_shard if k not in ep_param_map]
+        if std_param_keys_in_shard:
+            std_sd = {k: shard_param_sd[k] for k in std_param_keys_in_shard if k in shard_param_sd}
             set_model_state_dict(
                 model,
-                model_state_dict=shard_param_sd,
+                model_state_dict=std_sd,
                 options=StateDictOptions(full_state_dict=True, broadcast_from_rank0=True, strict=False),
             )
-            loaded_params.update(param_keys_in_shard)
+            loaded_params.update(std_param_keys_in_shard)
+        for ek in ep_keys_in_shard:
+            scatter_ep_expert_param(
+                expected_params_dict[ek],
+                ep_param_map[ek][0],
+                shard_param_sd.get(ek) if rank == 0 else None,
+                device=device,
+            )
+            loaded_params.add(ek)
 
         buf_keys_in_shard = [k for k in keys if k in expected_bufs]
         for bk in buf_keys_in_shard:
