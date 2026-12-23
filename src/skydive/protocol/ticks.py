@@ -17,7 +17,7 @@ Blueprint §4.2 exact sequence topology:
      [ack #k: rejected: no_active_zoom]
    (+ optional co-occurring visual delta / user input attached cleanly).
 4. User input tick:
-   <t.t seconds> + user text.
+   <t.t seconds> + user text + \n.
 """
 
 from __future__ import annotations
@@ -258,7 +258,12 @@ def build_ack_tick(
     pad_count = 0
 
     if user_text:
-        token_ids.extend(encode_untrusted_text(tokenizer, f"\n{user_text}"))
+        nl_ids = _encode_no_special(tokenizer, "\n")
+        body = str(user_text)
+        token_ids.extend(nl_ids)
+        token_ids.extend(encode_untrusted_text(tokenizer, body))
+        if not body.endswith("\n"):
+            token_ids.extend(nl_ids)
 
     if quad_coords:
         if l_before is None:
@@ -293,9 +298,17 @@ def build_user_input_tick(
     user_text: str,
     tokenizer: Any,
 ) -> TickSegment:
-    """Build a streaming user-input tick: `<t.t seconds>` + user instruction text."""
+    """Build a streaming user-input tick: `<t.t seconds>` + user instruction text + `\\n`.
+
+    Always appends a trailing newline (`\\n`) when absent so bare unpunctuated user prompts
+    have an explicit turn boundary before `<think>` (1:1 parity with `Arm B` caches,
+    `SGLangSessionEngine`, and `LocalGGUFBackend`).
+    """
     ts_ids = _encode_no_special(tokenizer, format_timestamp(timestamp_sec))
-    text_ids = encode_untrusted_text(tokenizer, user_text)
+    body = str(user_text)
+    text_ids = encode_untrusted_text(tokenizer, body)
+    if not body.endswith("\n"):
+        text_ids = text_ids + _encode_no_special(tokenizer, "\n")
     token_ids = ts_ids + text_ids
     return TickSegment(
         tick_type="user_input",

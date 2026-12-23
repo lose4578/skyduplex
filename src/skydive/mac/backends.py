@@ -1711,8 +1711,12 @@ class LocalGGUFBackend(MacAgentBackend):
                 ActionType.TERMINATE.value,
                 ActionType.REFUSE.value,
             ):
+                self.silence.on_model_action_or_say()
                 self.clear_goals()
                 next_wait_sec = 0.0
+            elif mode in ("act", "say") or action is not None:
+                self.silence.on_model_action_or_say()
+                next_wait_sec = self.silence.next_wait_delay_sec
             else:
                 self.silence.on_real_event()
                 next_wait_sec = self.silence.next_wait_delay_sec
@@ -1937,8 +1941,12 @@ class LocalGGUFBackend(MacAgentBackend):
                 ActionType.TERMINATE.value,
                 ActionType.REFUSE.value,
             ):
+                self.silence.on_model_action_or_say()
                 self.clear_goals()
                 z_next_wait_sec = 0.0
+            elif mode in ("act", "say") or action is not None:
+                self.silence.on_model_action_or_say()
+                z_next_wait_sec = self.silence.next_wait_delay_sec
             else:
                 self.silence.on_real_event()
                 z_next_wait_sec = float(BACKOFF_SCHEDULE_SEC[0])

@@ -1,7 +1,7 @@
 # Full-Parameter FSDP2 Wave-3 Polish (NO LoRA) for Native BF16 Qwen/Qwen4-35B-A3B
 # Continuation run from qwen4_35b_full_fsdp2/final on 16x 80 GB GPUs RDMA FSDP2 (~45 min):
-#   - 50% effective CE on all 4 verified Qwen4 Wave-3 packs (Pack C long-context multi-task C2 +
-#     Pack A zoom_v2 + Pack B clean safety/chat + Pack D honest-verify) + 50% streaming anchors
+#   - 43.3% effective CE on all 4 verified Qwen4 Wave-3 packs (Pack C 21.9%, Pack B 9.9%,
+#     Pack A 6.5% with z0_=22.0, Pack D 5.4%) + 56.7% streaming anchors (`<|sleep|>` CE = 1.28%)
 #   - Strictly native Qwen4 4-tier encoding_qwen4.py (think_drop_prob: 0.0, off/low/high/xhigh)
 #   - Full-param FSDP2 FP32 master weights + AdamW FP32, QSA sdpa, MoE grouped_mm, Liger SwiGLU,
 #     frozen 20B /dev/shm mmap CPU-pinned PLE, native router aux loss (0.001)
@@ -21,10 +21,10 @@ force_corner_anchors: true
 training_manifest: ${SKY_OSS_DATA}/vit_cache_qwen4_corners/qwen4_35b_wave3_polish_manifest.json
 expected_vit_model_id: Qwen/Qwen4-35B-A3B
 
-# Calibrated Wave-3 polish shares for Qwen4 (real_os_streaming_agentnet lowered to 1.3 since think_drop=0.0)
+# Calibrated Wave-3 polish shares for Qwen4 (`gui_sleep=0.6` -> 1.28% <|sleep|> CE; `zoom=10.0` + `z0_=22.0`)
 bucket_loss_scales:
   ablation_c_s4_c2: 11.0
-  zoom_foveation_pack_v1: 20.0
+  zoom_foveation_pack_v1: 10.0
   full_duplex_chat_pack_v1: 17.5
   real_os_streaming_grounding: 3.0
   bucket1_farm: 8.5
@@ -38,6 +38,7 @@ scenario_loss_scales:
   d1_: 34.0
   d2_: 34.0
   d3_: 34.0
+  z0_: 22.0
   recovery_: 9.0
   s3_fork_neg: 8.5
   s3_fork_pos: 10.0
@@ -46,7 +47,7 @@ b2r_wait_weight_scale: 0.12
 b2r_say_open_weight_scale: 1.5
 gui_wait_weight_scale: 0.03
 gui_say_open_weight_scale: 1.0
-gui_sleep_weight_scale: 4.0
+gui_sleep_weight_scale: 0.6
 mask_gui_t0_preroll_wait: true
 mask_gui_post_say_wait: true
 normalize_loss_weights_global_mean: true

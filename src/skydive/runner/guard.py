@@ -283,21 +283,29 @@ class DualSilenceController:
         self._backoff_idx: int = 0
         self.mode: str = "active"  # "active" | "wait" | "sleep"
         self.goal_stack: List[str] = []
+        self._acted_or_said_since_user_input: bool = False
 
     def reset(self) -> None:
         """Reset backoff schedule, silence mode, and goal stack for a new session."""
         self._backoff_idx = 0
         self.mode = "active"
         self.goal_stack.clear()
+        self._acted_or_said_since_user_input = False
 
     @property
     def next_wait_delay_sec(self) -> float:
         """Current scheduled `<|wait|>` backoff interval in seconds."""
         return float(self.schedule_sec[self._backoff_idx])
 
+    @property
+    def acted_or_said_since_user_input(self) -> bool:
+        """True once the model has emitted at least one `<|act|>` or `<|say|>` since the latest user goal."""
+        return self._acted_or_said_since_user_input
+
     def push_goal(self, user_goal: str) -> None:
-        """Record a verbatim user goal on the external goal stack and wake from sleep."""
+        """Record a verbatim user goal on the external goal stack, arm first-turn sleep guard, and wake."""
         self.goal_stack.append(user_goal)
+        self._acted_or_said_since_user_input = False
         self.on_real_event()
 
     def clear_goals(self) -> None:
@@ -316,6 +324,11 @@ class DualSilenceController:
         self._backoff_idx = 0
         self.mode = "active"
 
+    def on_model_action_or_say(self) -> None:
+        """Record substantive `<|act|>` or `<|say|>` emission since the latest user input and reset backoff."""
+        self._acted_or_said_since_user_input = True
+        self.on_real_event()
+
     def on_wait_emitted(self) -> SilenceTransition:
         """Handle model emitting `<|wait|>`: return current backoff interval and advance schedule."""
         delay = self.schedule_sec[self._backoff_idx]
@@ -331,13 +344,17 @@ class DualSilenceController:
     def on_sleep_emitted(self, awaiting_user_reply: bool = False) -> SilenceTransition:
         """Handle model emitting `<|sleep|>`.
 
-        - Live autonomous mode (`allow_autonomous_sleep=True`, default): genuinely enters
-          zero-KV `"sleep"` (`next_heartbeat_delay_sec=None`); when `not awaiting_user_reply`,
-          moves active `goal_stack` into `completed_goals` and clears `goal_stack` so stale
-          completed goals never pollute subsequent tasks or compaction.
         - External-verifier harness mode (`allow_autonomous_sleep=False`): keeps the
           Blueprint §4.3 anti-deadlock override (`<|sleep|>` -> 30s-capped `<|wait|>`) while
           external `goal_stack` is non-empty and `not awaiting_user_reply`.
+        - Live autonomous mode (`allow_autonomous_sleep=True`, default):
+          - First-turn-after-user-input guard: if `has_active_goals` and `not awaiting_user_reply`
+            and `not acted_or_said_since_user_input`, NEVER silently complete/swallow the brand-new
+            goal or hibernate — override to a short `schedule_sec[0]` (`250ms`) `<|wait|>` retry
+            keeping `goal_stack` intact.
+          - Otherwise genuinely enters zero-KV `"sleep"` (`next_heartbeat_delay_sec=None`); when
+            `not awaiting_user_reply`, moves active `goal_stack` into `completed_goals` and clears
+            `goal_stack` so stale completed goals never pollute subsequent tasks or compaction.
         """
         if (not self.allow_autonomous_sleep) and self.has_active_goals and not awaiting_user_reply:
             self.mode = "wait"
@@ -346,6 +363,20 @@ class DualSilenceController:
                 effective_mode="wait",
                 next_heartbeat_delay_sec=self.schedule_sec[-1],
                 overridden_sleep_to_wait=True,
+            )
+        if (
+            self.allow_autonomous_sleep
+            and self.has_active_goals
+            and not awaiting_user_reply
+            and not self._acted_or_said_since_user_input
+        ):
+            self.mode = "wait"
+            self._backoff_idx = 0
+            return SilenceTransition(
+                effective_mode="wait",
+                next_heartbeat_delay_sec=self.schedule_sec[0],
+                overridden_sleep_to_wait=True,
+                completed_goals=(),
             )
         completed: Tuple[str, ...] = ()
         if self.allow_autonomous_sleep and not awaiting_user_reply and self.has_active_goals:

@@ -1,7 +1,7 @@
 # Tier B++ 4B v2.2 Wave-3 Polish: Long-Horizon Multi-Task C2 + Composite + Zoom-v2 + Clean Safety/Chat + Honest-Verify
 # Continuation run from tier_b_pp_4b_v2_1/final on 16x 80 GB GPUs RDMA DDP (~0.135B seen tok, ~527 steps).
-# 50.8% effective CE on 4 verified Wave-3 packs (Pack C 22.0%, Pack A 12.5%, Pack B 10.3%, Pack D 6.1%) +
-# 49.2% anti-forgetting streaming anchors, keeping native Qwen3.5 binary thinking + 2-corner anchors.
+# 45.0% effective CE on 4 verified Wave-3 packs (Pack C 23.0%, Pack B 10.1%, Pack A 6.7% with z0_=22.0,
+# Pack D 5.6%) + 55.0% anti-forgetting streaming anchors (`<|sleep|>` CE = 1.26%), keeping native Qwen3.5 binary thinking + 2-corner anchors.
 # Path placeholders (${SKY_OSS_CKPT}, ${SKY_OSS_DATA}, ${SKY_LOG_DIR}) expand via SFTConfig.from_yaml()
 # with portable defaults (./checkpoints, ./data, ./logs).
 stage: sft_v2
@@ -17,10 +17,10 @@ force_corner_anchors: true
 training_manifest: ${SKY_OSS_DATA}/vit_cache_tier_b_pp_corners/tier_b_pp_4b_v2_2_wave3_manifest.json
 expected_vit_model_id: Qwen/Qwen3.5-4B
 
-# Calibrated 50.8% Wave-3 / 49.2% streaming anchor gradient shares (1:1 with manifest loss_weight_scale)
+# Calibrated Wave-3 / streaming anchor gradient shares (`gui_sleep=0.6` -> 1.26% <|sleep|> CE; `zoom=10.0` + `z0_=22.0`)
 bucket_loss_scales:
   ablation_c_s4_c2: 11.0
-  zoom_foveation_pack_v1: 20.0
+  zoom_foveation_pack_v1: 10.0
   full_duplex_chat_pack_v1: 17.5
   real_os_streaming_grounding: 3.0
   bucket1_farm: 8.5
@@ -34,6 +34,7 @@ scenario_loss_scales:
   d1_: 34.0
   d2_: 34.0
   d3_: 34.0
+  z0_: 22.0
   recovery_: 9.0
   s3_fork_neg: 8.5
   s3_fork_pos: 10.0
@@ -42,7 +43,7 @@ b2r_wait_weight_scale: 0.12
 b2r_say_open_weight_scale: 1.5
 gui_wait_weight_scale: 0.03
 gui_say_open_weight_scale: 1.0
-gui_sleep_weight_scale: 4.0
+gui_sleep_weight_scale: 0.6
 mask_gui_t0_preroll_wait: true
 mask_gui_post_say_wait: true
 normalize_loss_weights_global_mean: true

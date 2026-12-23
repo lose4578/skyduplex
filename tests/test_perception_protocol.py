@@ -347,10 +347,19 @@ def test_tick_builders_heartbeat_ack_user_and_raster_validation() -> None:
     assert (19 + first_vp) % 4 == 0
     assert ack_seg.token_ids[first_vp - 1] == VISION_START_ID
 
-    # User input tick
+    # User input tick: always terminates with trailing `\n` (no double `\n` if already present)
     usr = build_user_input_tick(5.0, "Stop and open settings", tok)
     assert usr.visual_coords == []
     assert len(usr.token_ids) > len(hb.token_ids)
+    nl_ids = tok.encode("\n", add_special_tokens=False)
+    assert usr.token_ids[-len(nl_ids) :] == nl_ids
+    assert usr.token_ids == (
+        tok.encode("<5.0 seconds>", add_special_tokens=False)
+        + tok.encode("Stop and open settings", add_special_tokens=False)
+        + nl_ids
+    )
+    usr_nl = build_user_input_tick(5.0, "Stop and open settings\n", tok)
+    assert usr_nl.token_ids == usr.token_ids
 
     # Reject non-multiple-of-4 or out-of-raster-order quads
     with pytest.raises(ValueError, match="divisible by 4"):
@@ -812,8 +821,20 @@ def test_fresh_frame_guard_and_dual_silence_controller() -> None:
     assert tr_sleep.overridden_sleep_to_wait is False
     assert tr_sleep.completed_goals == ()
 
-    # Default live autonomous mode (`allow_autonomous_sleep=True`): <|sleep|> completes active goals cleanly!
+    # Default live autonomous mode (`allow_autonomous_sleep=True`):
+    # Turn-0 bare <|sleep|> right after push_goal (before any <|act|>/<|say|>) MUST NOT swallow the goal!
     sil.push_goal("Open Safari and check docs.")
+    assert sil.acted_or_said_since_user_input is False
+    tr_guard = sil.on_sleep_emitted()
+    assert tr_guard.effective_mode == "wait"
+    assert tr_guard.next_heartbeat_delay_sec == BACKOFF_SCHEDULE_SEC[0]
+    assert tr_guard.overridden_sleep_to_wait is True
+    assert tr_guard.completed_goals == ()
+    assert sil.has_active_goals is True
+
+    # Once the model emits any <|act|> or <|say|>, <|sleep|> completes active goals and hibernates cleanly!
+    sil.on_model_action_or_say()
+    assert sil.acted_or_said_since_user_input is True
     tr_auto = sil.on_sleep_emitted()
     assert tr_auto.effective_mode == "sleep"
     assert tr_auto.next_heartbeat_delay_sec is None

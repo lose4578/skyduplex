@@ -195,10 +195,11 @@ class _StubViT:
 def test_autonomous_sleep_moves_goals_and_preserves_clean_task2_stack() -> None:
     tok = _ToyTokenizer()
     pt = bind_protocol_tokens(tok, model_vocab_size=248320)
-    # Turn 1: emit <|sleep|>, Turn 2 (after Task 2 wakes): emit <|act|>terminate("ok")<|/act|>
-    term_ids = tok.encode(f'{ACT_START}terminate("ok"){ACT_END}')
-    # _ScriptedLM pops 1 id on prefill (first token of decode) and 1 per subsequent token
-    script = [pt.sleep_id, *term_ids, pt.wait_id]
+    # Turn 0: bare <|sleep|> before any <|act|>/<|say|> -> intercepted by first-turn guard!
+    # Turn 1: <|act|>click(500,500)<|/act|>, Turn 2: <|sleep|> -> completes Task 1 cleanly!
+    # Turn 3 (after Task 2 wakes): bare <|sleep|> -> intercepted again so Task 2 is NOT swallowed!
+    click_ids = tok.encode(f"{ACT_START}click(500,500){ACT_END}")
+    script = [pt.sleep_id, *click_ids, pt.sleep_id, pt.sleep_id, pt.wait_id]
     lm = _ScriptedLM(script)
     runner = StatefulSessionRunner(
         lm, tok, pt, vit=_StubViT(), config=RunnerConfig(grid_hw=(2, 4))
@@ -208,7 +209,25 @@ def test_autonomous_sleep_moves_goals_and_preserves_clean_task2_stack() -> None:
     runner.start_session(timestamp_sec=0.0, user_goal="Task 1: Open Notes")
     runner.ingest_frame(img1, timestamp_sec=0.0, force_keyframe=True)
     assert runner.silence.goal_stack == ["Task 1: Open Notes"]
+    assert runner.silence.acted_or_said_since_user_input is False
 
+    # Turn 0 bare <|sleep|> MUST NOT complete Task 1 or hibernate!
+    out0 = runner.decode_micro_turn()
+    assert out0.stop_reason == "sleep"
+    assert out0.mode == "wait"
+    assert out0.silence_transition is not None
+    assert out0.silence_transition.overridden_sleep_to_wait is True
+    assert out0.silence_transition.next_heartbeat_delay_sec == pytest.approx(0.25)
+    assert out0.silence_transition.completed_goals == ()
+    assert runner.silence.goal_stack == ["Task 1: Open Notes"]
+    assert runner.completed_goals == []
+
+    # Turn 1 acts -> arms autonomous completion
+    out_act = runner.decode_micro_turn()
+    assert out_act.mode == "act"
+    assert runner.silence.acted_or_said_since_user_input is True
+
+    # Turn 2 <|sleep|> -> cleanly completes Task 1 & hibernates!
     out1 = runner.decode_micro_turn()
     assert out1.mode == "sleep"
     assert out1.stop_reason == "sleep"
@@ -219,8 +238,17 @@ def test_autonomous_sleep_moves_goals_and_preserves_clean_task2_stack() -> None:
     assert runner.silence.goal_stack == []
     assert runner.completed_goals == ["Task 1: Open Notes"]
 
-    # Task 2 wakes cleanly -> active goal_stack has ONLY Task 2 (zero stale Task 1!)
+    # Task 2 wakes cleanly -> active goal_stack has ONLY Task 2 and re-arms first-turn sleep guard!
     runner.ingest_user_input(5.0, "Task 2: Close window")
+    assert runner.silence.goal_stack == ["Task 2: Close window"]
+    assert runner.completed_goals == ["Task 1: Open Notes"]
+    assert runner.silence.acted_or_said_since_user_input is False
+
+    # Bare <|sleep|> on Turn 0 of Task 2 MUST NOT swallow Task 2!
+    out_t2_guard = runner.decode_micro_turn()
+    assert out_t2_guard.mode == "wait"
+    assert out_t2_guard.silence_transition is not None
+    assert out_t2_guard.silence_transition.overridden_sleep_to_wait is True
     assert runner.silence.goal_stack == ["Task 2: Close window"]
     assert runner.completed_goals == ["Task 1: Open Notes"]
 
@@ -993,7 +1021,7 @@ def test_qwen35_native_enable_thinking_false_short_circuits_think_without_header
     # `<|sleep|>` and `<|wait|>` are NEVER wrapped in `<think>` under enable_thinking=False!
     lm_sleep = _ScriptedLM([pt.sleep_id])
     runner_sleep = StatefulSessionRunner(lm_sleep, tok, pt, vit=_StubViT(), config=cfg)
-    runner_sleep.start_session(timestamp_sec=0.0, user_goal="Wait")
+    runner_sleep.start_session(timestamp_sec=0.0, user_goal=None)
     out_s = runner_sleep.decode_micro_turn()
     assert out_s.mode == "sleep"
     assert out_s.generated_text == SLEEP_TOKEN
@@ -1063,4 +1091,147 @@ def test_question_say_then_sleep_hibernates_while_keeping_goal_stack_active(
     assert st_sl.mode == "sleep" and st_sl.next_wait_sec == 0.0
     assert eng.goal_stack == ["Delete drafts"]
     assert eng.completed_goals == []
+
+
+# ---------------------------------------------------------------------------
+# 8. #328 Runtime Fixes: user_input trailing `\n` parity + first-turn <|sleep|> guard
+# ---------------------------------------------------------------------------
+
+
+def test_user_input_tick_trailing_newline_parity_and_mod4_alignment() -> None:
+    from skydive.protocol.ticks import (
+        AckStatus,
+        build_ack_tick,
+        build_user_input_tick,
+        build_visual_tick,
+    )
+
+    tok = _ToyTokenizer()
+    pt = bind_protocol_tokens(tok, model_vocab_size=248320)
+
+    # Bare unpunctuated CJK & EN user prompts ALWAYS end with `\n` (token 198) -> matches Arm B / GGUF / SGLang 1:1
+    for prompt_txt in ("点击计算器上的 7", "Click 7", "打开设置"):
+        seg = build_user_input_tick(2.5, prompt_txt, tok)
+        assert seg.token_ids[-1] == 198
+        assert tok.decode(seg.token_ids) == f"<2.5 seconds>{prompt_txt}\n"
+        # Idempotent if already newline-terminated (no double `\n`)
+        seg2 = build_user_input_tick(2.5, f"{prompt_txt}\n", tok)
+        assert seg2.token_ids == seg.token_ids
+
+    # Subsequent visual tick stays strictly mod-4 aligned (`<|video_pad|>` at 4k)
+    vis = build_visual_tick(
+        l_before=len(seg.token_ids),
+        timestamp_sec=2.5,
+        quad_coords=[(0, 0)],
+        tokenizer=tok,
+        protocol_tokens=pt,
+        is_keyframe=False,
+    )
+    first_vp = len(seg.token_ids) + vis.token_ids.index(VIDEO_TOKEN_ID)
+    assert first_vp % 4 == 0
+
+    # Ack tick with co-occurring user_text also terminates cleanly with `\n`
+    ack_u = build_ack_tick(
+        3.0, 1, AckStatus.REJECTED_USER_INPUT_PENDING, tok, user_text="点击计算器上的 8"
+    )
+    assert ack_u.token_ids[-1] == 198
+    assert tok.decode(ack_u.token_ids).endswith("\n点击计算器上的 8\n")
+
+
+def test_first_turn_sleep_guard_across_runner_gguf_and_sglang(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#328 Part B: Bare `<|sleep|>` (or `<think>...</think><|sleep|>` / `<|wait|>` -> `<|sleep|>`)
+    on Turn 0 right after a new user goal MUST NOT swallow the goal or hibernate across ALL 3 engines!
+    Once any `<|act|>` or `<|say|>` is emitted, `<|sleep|>` completes & hibernates cleanly.
+    """
+    tok = _ToyTokenizer()
+    pt = bind_protocol_tokens(tok, model_vocab_size=248320)
+
+    # 1. StatefulSessionRunner + StreamSession:
+    #    Turn 0: <think>hmm</think><|sleep|> (no act/say!) -> MUST override to wait, keep goal!
+    #    Turn 1: <|wait|> -> still no act/say!
+    #    Turn 2: <|sleep|> -> STILL overridden to wait, keep goal!
+    #    Turn 3: <|say|>Done.<|/say|> -> sets acted_or_said_since_user_input=True
+    #    Turn 4: <|sleep|> -> completes goal & hibernates cleanly!
+    think_sleep = [THINK_START_ID, *tok.encode("\nhmm\n"), THINK_END_ID, pt.sleep_id]
+    say_done = tok.encode(f"{SAY_START}Done.{SAY_END}")
+    lm = _ScriptedLM([*think_sleep, pt.wait_id, pt.sleep_id, *say_done, pt.sleep_id])
+    runner = StatefulSessionRunner(lm, tok, pt, vit=_StubViT(), config=RunnerConfig(grid_hw=(2, 4)))
+    sess = StreamSession(runner, goal="点击计算器上的 7")
+    img = Image.fromarray(np.full((64, 128, 3), 50, np.uint8))
+
+    r0 = sess.step(img, timestamp_sec=0.0)
+    assert r0.mode == "wait" and r0.stop_reason == "sleep"
+    assert r0.next_wait_sec == pytest.approx(0.25)
+    assert runner.silence.goal_stack == ["点击计算器上的 7"]
+    assert runner.completed_goals == []
+
+    r1 = sess.step(img, timestamp_sec=0.3)
+    assert r1.mode == "wait"
+    assert runner.silence.acted_or_said_since_user_input is False
+
+    r2 = sess.step(img, timestamp_sec=0.6)
+    assert r2.mode == "wait" and r2.stop_reason == "sleep"
+    assert runner.silence.goal_stack == ["点击计算器上的 7"]
+    assert runner.completed_goals == []
+
+    r3 = sess.step(img, timestamp_sec=0.9)
+    assert r3.mode == "say"
+    assert runner.silence.acted_or_said_since_user_input is True
+
+    r4 = sess.step(img, timestamp_sec=1.0)
+    assert r4.mode == "sleep" and r4.next_wait_sec == 0.0
+    assert runner.silence.goal_stack == []
+    assert runner.completed_goals == ["点击计算器上的 7"]
+
+    # 2. LocalGGUFBackend: Turn 0 bare <|sleep|> overridden; after <|act|>, <|sleep|> completes;
+    #    then send_user_input("Task 2") re-arms guard so bare <|sleep|> does NOT swallow Task 2!
+    img_lg = Image.fromarray(np.full((128, 256, 3), 60, np.uint8))
+    be = LocalGGUFBackend(llama_url="http://127.0.0.1:18080", target_size=(256, 128))
+    monkeypatch.setattr(be, "_wait_until_healthy", lambda: None)
+    monkeypatch.setattr(be, "_discover_media_marker", lambda: "<__media__>")
+    gguf_resps = iter([
+        ("", SLEEP_TOKEN, 100, 1.0),
+        (f"{ACT_START}click(500,500)", ACT_END, 110, 2.0),
+        ("", SLEEP_TOKEN, 111, 1.0),
+        ("", SLEEP_TOKEN, 120, 1.0),
+    ])
+    monkeypatch.setattr(be, "_infer_llama_completion", lambda *a, **kw: next(gguf_resps))
+    be.connect(goal="Task 1")
+    g0 = be.step_frame(img_lg, 0.0)
+    assert g0.mode == "wait" and g0.next_wait_sec == pytest.approx(0.25)
+    assert be.goal_stack == ["Task 1"] and be.completed_goals == []
+    g1 = be.step_frame(img_lg, 0.3)
+    assert g1.mode == "act"
+    g2 = be.step_frame(img_lg, 0.6)
+    assert g2.mode == "sleep" and g2.next_wait_sec == 0.0
+    assert be.goal_stack == [] and be.completed_goals == ["Task 1"]
+    be.send_user_input("Task 2", 2.0)
+    g3 = be.step_frame(img_lg, 2.1, force_keyframe=True)
+    assert g3.mode == "wait" and g3.next_wait_sec == pytest.approx(0.25)
+    assert be.goal_stack == ["Task 2"] and be.completed_goals == ["Task 1"]
+
+    # 3. SGLangSessionEngine: identical first-turn guard & post-wake re-arm!
+    eng = SGLangSessionEngine(SGLangConfig(base_url="http://127.0.0.1:30000", grid_hw=(4, 8)))
+    eng.start_session(goal="Task 1", timestamp_s=0.0)
+    sgl_resps = iter([
+        ("", SLEEP_TOKEN, 100),
+        (f"{SAY_START}On it.", SAY_END, 110),
+        ("", SLEEP_TOKEN, 111),
+        ("", SLEEP_TOKEN, 120),
+    ])
+    monkeypatch.setattr(eng, "_call_sglang_generate", lambda **kw: next(sgl_resps))
+    s0 = eng.step(img_lg, 0.0)
+    assert s0.mode == "wait" and s0.next_wait_sec == pytest.approx(0.25)
+    assert eng.goal_stack == ["Task 1"] and eng.completed_goals == []
+    s1 = eng.step(img_lg, 0.3)
+    assert s1.mode == "say"
+    s2 = eng.step(img_lg, 0.4)
+    assert s2.mode == "sleep" and s2.next_wait_sec == 0.0
+    assert eng.goal_stack == [] and eng.completed_goals == ["Task 1"]
+    eng.push_user_input("Task 2", timestamp_s=2.0)
+    s3 = eng.step(img_lg, 2.1, force_keyframe=True)
+    assert s3.mode == "wait" and s3.next_wait_sec == pytest.approx(0.25)
+    assert eng.goal_stack == ["Task 2"] and eng.completed_goals == ["Task 1"]
 

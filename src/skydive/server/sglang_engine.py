@@ -1141,8 +1141,12 @@ class SGLangSessionEngine:
             )
         else:
             if action is not None and action.action_type in ("terminate", "refuse"):
+                self.silence.on_model_action_or_say()
                 self.clear_goals()
                 next_wait_sec = 0.0
+            elif mode in ("act", "say") or action is not None:
+                self.silence.on_model_action_or_say()
+                next_wait_sec = self.silence.next_wait_delay_sec
             else:
                 self.silence.on_real_event()
                 next_wait_sec = self.silence.next_wait_delay_sec

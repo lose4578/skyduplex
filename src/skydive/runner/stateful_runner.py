@@ -1361,7 +1361,7 @@ class StatefulSessionRunner:
                 self.open_block = "act"
                 mode = "act"
                 act_tokens_in_block = 1
-                self.silence.on_real_event()
+                self.silence.on_model_action_or_say()
                 continue
 
             if self.open_block == "act":
@@ -1403,7 +1403,7 @@ class StatefulSessionRunner:
                 mode = "say"
                 self._say_buffer = ""
                 soft_tokens_in_turn = 0
-                self.silence.on_real_event()
+                self.silence.on_model_action_or_say()
             elif self.pt.think_start_id is not None and next_id == self.pt.think_start_id:
                 self.silence.on_real_event()
                 short_circuit_think = (
@@ -1530,6 +1530,7 @@ class StatefulSessionRunner:
                 parsed_action = tool_action
                 mode = "act"
                 stop_reason = "tool_call"
+                self.silence.on_model_action_or_say()
                 if parsed_action.action_type in (
                     ActionType.TERMINATE.value,
                     ActionType.REFUSE.value,
