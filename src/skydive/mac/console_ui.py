@@ -91,6 +91,8 @@ def outcome_badge(outcome: Optional[str], guard: Optional[str], error: Optional[
     g = guard or ""
     if g == "rejected: target_changed":
         return "Skipped · screen changed", "held"
+    if g == "rejected: invalid_action":
+        return "Not executed · incomplete or invalid action", "bad"
     if g == "rejected: user_input_pending":
         why = HOLD_TEXT.get(hold or "", "")
         return (f"Held · {why}" if why else "Held"), "held"

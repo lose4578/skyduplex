@@ -75,6 +75,7 @@ from skydive.runner.guard import (
     ActionLedgerEntry,
     DualSilenceController,
     SilenceTransition,
+    ledger_excerpt,
     say_expects_user_reply,
 )
 from skydive.server.protocol import encode_frame_jpeg_b64
@@ -1172,6 +1173,8 @@ class SGLangSessionEngine:
             self._awaiting_user_reply_after_say = False
 
         self.kv_len = reported_tokens if reported_tokens is not None else self._estimate_tokens()
+        if mode == "act" and action is None:
+            self._reject_invalid_action(full_raw, action_text or "", ts)
 
         # Post-turn safe-point compaction check on silence turns.
         if not compacted and stop_reason in ("wait", "sleep"):
@@ -1207,6 +1210,32 @@ class SGLangSessionEngine:
             session_id=self.session_id,
             dirty_quad_count=len(dirty_quads),
         )
+
+    def _record_ack(self, ack_id: int, status: AckStatus, action_text: str, ts: float) -> None:
+        self.action_ledger.append(
+            ActionLedgerEntry(
+                ack_id=ack_id,
+                timestamp_sec=ts,
+                action_text=action_text,
+                status=status,
+            )
+        )
+        if len(self.action_ledger) > self.config.max_ledger_entries:
+            self.action_ledger = self.action_ledger[-self.config.max_ledger_entries :]
+
+    def _reject_invalid_action(self, full_raw: str, action_text: str, ts: float) -> None:
+        """Tell the model its cut-off or unparseable action was not executed (closing the block first)."""
+        if ACT_END not in full_raw:
+            self._prompt_text += ACT_END
+            self._chat_messages[-1]["content"] += ACT_END
+        ack_id = self._next_ack_id
+        self._next_ack_id += 1
+        status = AckStatus.REJECTED_INVALID_ACTION
+        self._record_ack(ack_id, status, ledger_excerpt(action_text), ts)
+        line = f"{format_timestamp(ts)}{format_ack_text(ack_id, status)}"
+        self._prompt_text += f"{line}\n"
+        self._chat_messages.append({"role": "user", "content": line})
+        self.silence.on_real_event()
 
     def verify_and_ack(
         self,
@@ -1264,16 +1293,7 @@ class SGLangSessionEngine:
 
         ack_text = format_ack_text(ack_id, status)
         dispatched = status == AckStatus.DISPATCHED
-        self.action_ledger.append(
-            ActionLedgerEntry(
-                ack_id=ack_id,
-                timestamp_sec=ts,
-                action_text=action_text,
-                status=status,
-            )
-        )
-        if len(self.action_ledger) > self.config.max_ledger_entries:
-            self.action_ledger = self.action_ledger[-self.config.max_ledger_entries :]
+        self._record_ack(ack_id, status, action_text, ts)
 
         self.silence.on_real_event()
         ts_str = format_timestamp(ts)

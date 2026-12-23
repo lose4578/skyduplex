@@ -67,13 +67,14 @@ def classify_outcome(
 ) -> Optional[str]:
     """Map one tick's dispatch facts to an overlay/replay outcome label.
 
-    Returns ``None`` (no action), ``"terminate"``, ``"executed"``, ``"dry_run"``
+    Returns ``None`` (no action emitted), ``"terminate"``, ``"executed"``, ``"dry_run"``
     (guard approved, would have been dispatched), ``"declined"`` (user declined a
     risky action), ``"error"`` (dispatch raised) or ``"blocked"`` (guard rejected,
     or the safety monitor stopped the session before dispatch).
     """
     if not action_type:
-        return None
+        # An action the model emitted but that was cut off or unparseable never ran.
+        return "blocked" if guard_status == "rejected: invalid_action" else None
     if action_type == "terminate":
         return "terminate"
     if action_type == "refuse":

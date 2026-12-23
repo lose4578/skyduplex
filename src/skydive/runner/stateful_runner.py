@@ -9,8 +9,8 @@ Blueprint §4.2, §4.3, §4.4, §7.3 (Stage A):
   - `<think>` / `<|say|>` -> soft budget `B_soft = 16` tokens: after `12..16` tokens at a clause
     punctuation (`.,;!?，。；！？\n`) or closing tag, yield cleanly if an external event is pending
     (NO artificial yield token!).
-  - `<|act|>` -> atomic hard budget `B_hard = 28` tokens: ignores mid-action interrupts until
-    `<|/act|>` closes (or hits 28 tokens), then triggers `+16.7ms` fresh-frame guard.
+  - `<|act|>` -> atomic hard budget `B_hard = 28` tokens (256 for `type(` / `select(`): ignores mid-action interrupts until
+    `<|/act|>` closes (or hits the budget), then triggers `+16.7ms` fresh-frame guard.
 - Includes `verify_incremental_logit_parity()` checking single full-forward vs tick-by-tick
   incremental `past_key_values` forward logit parity (required by Blueprint §4.2 & Stage 0).
 """
@@ -20,6 +20,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import dataclass, field, fields
 import inspect
+import re
 import time
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
@@ -60,6 +61,8 @@ from skydive.protocol.ticks import (
     format_timestamp,
 )
 from skydive.protocol.tokens import (
+    ACT_END,
+    ACT_START,
     IMAGE_TOKEN_ID,
     SAY_END,
     SAY_START,
@@ -84,6 +87,10 @@ VIDEO_SYSTEM_PROMPT: str = DEFAULT_PROACTIVE_SYSTEM_PROMPT
 InferenceMode = Literal["gui", "video"]
 
 
+# `type(...)`, `click(x,y);type(...)` and `select(x,y,...)`: the actions whose length depends on free text.
+_TEXT_ACTION_RE = re.compile(r"(?:^|;)\s*(?:type|select)\(")
+
+
 @dataclass
 class RunnerConfig:
     """Configuration for `StatefulSessionRunner`."""
@@ -95,6 +102,8 @@ class RunnerConfig:
     soft_budget_min: int = 12
     soft_budget_max: int = 16
     hard_act_budget: int = 28
+    # `type(...)` / `select(...)` carry free text, which does not fit the coordinate-action budget.
+    hard_type_act_budget: int = 256
     max_uninterrupted_tokens: int = 512
     coord_config: CoordConfig = field(default_factory=CoordConfig)
     gate_config: DualKeyGateConfig = field(default_factory=DualKeyGateConfig)
@@ -906,6 +915,26 @@ class StatefulSessionRunner:
         self.ingest_action_ack(ts, gdec)
         return gdec
 
+    def reject_invalid_action(
+        self,
+        out: MicroTurnOutput,
+        timestamp_sec: Optional[float] = None,
+    ) -> GuardDecision:
+        """Tell the model that the `<|act|>` block it just emitted was NOT executed.
+
+        Without this ack a cut-off or unparseable action looks like a successful one in context, and
+        the model carries on as if it had run. An unclosed block is closed first, so the ack is not
+        read as more of its quoted text.
+        """
+        if out.stop_reason != "act_closed":
+            res = self.cursor.step([self.pt.act_end_id])
+            self._forward_chunk([self.pt.act_end_id], res.position_ids, res.ple_input_ids.tolist())
+        ts = self.last_timestamp_sec if timestamp_sec is None else float(timestamp_sec)
+        body = out.generated_text.rpartition(ACT_START)[2].replace(ACT_END, "")
+        gdec = self.guard.reject_invalid_action(body, timestamp_sec=ts)
+        self.ingest_action_ack(ts, gdec)
+        return gdec
+
     def ingest_tick(
         self,
         tick: TickSegment,
@@ -1254,7 +1283,8 @@ class StatefulSessionRunner:
         """Run dual-watermark autoregressive decoding from the single `lm_head`.
 
         - `<|wait|>` / `<|sleep|>`: 1-token immediate stop (never wrapped in `<think>`).
-        - `<|act|>`: atomic protection up to `B_hard = 28` tokens ignoring mid-action interrupts
+        - `<|act|>`: atomic protection up to `B_hard = 28` tokens (256 once the block contains a
+          text-carrying `type(` / `select(`) ignoring mid-action interrupts
           and never truncated mid-block by `max_uninterrupted_tokens`.
         - `<note>...</note>`: captures summary text into `self.last_note` for 16K compaction Section 4.
         - `<think>` / `<|say|>`: soft clause safe-point (`B_soft = 12..16` tokens) when
@@ -1301,6 +1331,15 @@ class StatefulSessionRunner:
             piece_txt = self.tokenizer.convert_ids_to_tokens(tid)
             decoded_so_far += piece_txt
             return piece_txt
+
+        def _act_budget_exhausted() -> bool:
+            cfg = self.config
+            if act_tokens_in_block < cfg.hard_act_budget:
+                return False
+            if _TEXT_ACTION_RE.search(decoded_so_far.rpartition(ACT_START)[2]) is None:
+                return True
+            return act_tokens_in_block >= max(cfg.hard_act_budget, cfg.hard_type_act_budget)
+
         mode = self.open_block or "text"
         act_tokens_in_block = 0
         soft_tokens_in_turn = 0
@@ -1312,7 +1351,7 @@ class StatefulSessionRunner:
         while True:
             if steps_taken >= max_steps and self.open_block != "act":
                 break
-            if self.open_block == "act" and act_tokens_in_block >= self.config.hard_act_budget:
+            if self.open_block == "act" and _act_budget_exhausted():
                 self.open_block = None
                 stop_reason = "act_hard_cap"
                 break
@@ -1382,7 +1421,7 @@ class StatefulSessionRunner:
                     self.open_block = None
                     stop_reason = "act_closed"
                     break
-                if act_tokens_in_block >= self.config.hard_act_budget:
+                if _act_budget_exhausted():
                     self.open_block = None
                     stop_reason = "act_hard_cap"
                     break

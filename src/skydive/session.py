@@ -498,6 +498,8 @@ class StreamSession:
             on_token=on_token,
         )
         self._just_said = (out.stop_reason == "closed_block" and out.mode == "say")
+        if out.mode == "act" and out.parsed_action is None:
+            self._runner.reject_invalid_action(out, ts)
 
         think, text, action_text = _extract_turn_fields(out, self._runner.config.coord_config)
         delta_compacted, delta_compaction_ms = self._consume_compaction_delta()
@@ -600,6 +602,8 @@ class StreamSession:
             on_token=on_token,
         )
         self._just_said = (out.stop_reason == "closed_block" and out.mode == "say")
+        if out.mode == "act" and out.parsed_action is None:
+            self._runner.reject_invalid_action(out, ts)
         think, text, action_text = _extract_turn_fields(out, self._runner.config.coord_config)
         resolved_action = out.parsed_action
         if resolved_action is not None and hasattr(self._runner, "resolve_action_to_global"):

@@ -76,6 +76,7 @@ from skydive.runner.guard import (
     BACKOFF_SCHEDULE_SEC,
     ActionLedgerEntry,
     DualSilenceController,
+    ledger_excerpt,
     say_expects_user_reply,
 )
 
@@ -1791,6 +1792,8 @@ class LocalGGUFBackend(MacAgentBackend):
 
         if on_token is not None and raw_text:
             on_token(raw_text, mode)
+        if mode == "act" and action is None:
+            self._reject_invalid_action(raw_text, action_text or "", timestamp_s)
 
         action_seq: Optional[int] = None
         if action is not None:
@@ -1852,8 +1855,9 @@ class LocalGGUFBackend(MacAgentBackend):
             target_size=zoom_size,
             quality=max(self.jpeg_quality, 90),
         )
-        k = int(ack_id) if ack_id is not None else self._next_ack_id
-        self._next_ack_id = max(self._next_ack_id, k + 1)
+        # Never reuse an id: acks for actions that got no action_seq also advance the counter.
+        k = max(int(ack_id or 0), self._next_ack_id)
+        self._next_ack_id = k + 1
         header = (
             f"{format_timestamp(timestamp_s)}"
             f"[ack #{k}: zoom_ready bbox=({i_bbox[0]},{i_bbox[1]},{i_bbox[2]},{i_bbox[3]})]"
@@ -2014,6 +2018,8 @@ class LocalGGUFBackend(MacAgentBackend):
                 compacted = True
         if on_token is not None and raw_text:
             on_token(raw_text, mode)
+        if mode == "act" and action is None:
+            self._reject_invalid_action(raw_text, action_text or "", timestamp_s)
 
         action_seq: Optional[int] = None
         if action is not None:
@@ -2039,6 +2045,36 @@ class LocalGGUFBackend(MacAgentBackend):
             next_wait_sec=float(z_next_wait_sec),
             compaction_ms=float(compaction_ms),
         )
+
+    def _append_ack(self, ack_id: int, status: AckStatus, action_text: str, timestamp_s: float) -> None:
+        """Record the ack in the ledger and append its line to the prompt history."""
+        self.action_ledger.append(
+            ActionLedgerEntry(
+                ack_id=ack_id,
+                timestamp_sec=float(timestamp_s),
+                action_text=action_text,
+                status=status,
+            )
+        )
+        if len(self.action_ledger) > self.max_ledger_entries:
+            self.action_ledger = self.action_ledger[-self.max_ledger_entries :]
+
+        ack_line = f"{format_timestamp(timestamp_s)}{format_ack_text(ack_id, status)}\n"
+        self._prompt_history += ack_line
+        self._estimated_tokens += self._estimate_text_tokens(ack_line)
+        if self.api_mode == "openai":
+            self._openai_messages.append({"role": "user", "content": ack_line.strip()})
+        self.silence.on_real_event()
+
+    def _reject_invalid_action(self, raw_text: str, action_text: str, timestamp_s: float) -> None:
+        """Tell the model its cut-off or unparseable action was not executed (closing the block first)."""
+        if ACT_END not in raw_text:
+            self._prompt_history += ACT_END
+            if self.api_mode == "openai":
+                self._openai_messages[-1]["content"] += ACT_END
+        ack_id = self._next_ack_id
+        self._next_ack_id += 1
+        self._append_ack(ack_id, AckStatus.REJECTED_INVALID_ACTION, ledger_excerpt(action_text), timestamp_s)
 
     def verify_action(
         self,
@@ -2072,23 +2108,7 @@ class LocalGGUFBackend(MacAgentBackend):
             status = AckStatus.DISPATCHED
 
         action_text = action.render_action_text(self.coord_config, wrap_tags=False)
-        self.action_ledger.append(
-            ActionLedgerEntry(
-                ack_id=ack_id,
-                timestamp_sec=float(timestamp_s),
-                action_text=action_text,
-                status=status,
-            )
-        )
-        if len(self.action_ledger) > self.max_ledger_entries:
-            self.action_ledger = self.action_ledger[-self.max_ledger_entries :]
-
-        ack_line = f"{format_timestamp(timestamp_s)}{format_ack_text(ack_id, status)}\n"
-        self._prompt_history += ack_line
-        self._estimated_tokens += self._estimate_text_tokens(ack_line)
-        if self.api_mode == "openai":
-            self._openai_messages.append({"role": "user", "content": ack_line.strip()})
-        self.silence.on_real_event()
+        self._append_ack(ack_id, status, action_text, timestamp_s)
 
         if status == AckStatus.REJECTED_TARGET_CHANGED:
             # Update gate reference to fresh screen so next turn sees post-shift state cleanly
