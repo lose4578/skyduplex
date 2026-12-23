@@ -291,6 +291,7 @@ class SGLangConfig:
     max_dialogue_entries: int = 32
     sparse_mrope_extension: bool = False
     prefer_httpx: bool = True
+    allow_autonomous_sleep: bool = True
 
     def __post_init__(self) -> None:
         if self.mode not in ("gui", "video"):
@@ -515,7 +516,9 @@ class SGLangSessionEngine:
         self.model_name: str = self.config.model_name or "skyduplex"
 
         self.session_id: str = uuid.uuid4().hex
-        self.silence = DualSilenceController()
+        self.silence = DualSilenceController(
+            allow_autonomous_sleep=self.config.allow_autonomous_sleep
+        )
         self.compactor = SyncCompactor(
             CompactionConfig(
                 compaction_mode=self.config.compaction_mode,
@@ -549,6 +552,7 @@ class SGLangSessionEngine:
         self._images_b64: List[str] = []
         self._chat_messages: List[Dict[str, Any]] = []
         self._started: bool = False
+        self._just_said: bool = False
 
         # Lightweight RGB grid reference for 128x32 frame gating & +16.7ms FreshFrameGuard
         self._ref_tile_means: Optional[np.ndarray] = None  # [H_grid, W_grid, 3] float32 in [0, 1]
@@ -570,6 +574,12 @@ class SGLangSessionEngine:
     @property
     def goal_stack(self) -> List[str]:
         return self.silence.goal_stack
+
+    def clear_goals(self) -> None:
+        """Mark all active goals complete and move them into ``completed_goals``."""
+        self.completed_goals.extend(self.silence.goal_stack)
+        self.silence.clear_goals()
+        self.silence.mode = "sleep"
 
     @property
     def next_wait_sec(self) -> float:
@@ -684,10 +694,12 @@ class SGLangSessionEngine:
 
         self.kv_len = self._estimate_tokens()
         self._started = True
+        self._just_said = False
         return self.session_id
 
     def push_user_input(self, text: str, timestamp_s: Optional[float] = None) -> None:
         """Append a streaming user input onto the verbatim goal stack and session history."""
+        self._just_said = False
         ts = self.last_timestamp_s if timestamp_s is None else max(float(timestamp_s), self.last_timestamp_s)
         self.last_timestamp_s = ts
         if not self._started:
@@ -982,76 +994,86 @@ class SGLangSessionEngine:
             self.start_session(goal=None, timestamp_s=ts)
         self.last_timestamp_s = ts
 
-        pil_resized, rgb = self._resize_to_locked_grid(frame)
-        tile_means = self._compute_tile_means(rgb)
-        changed, dirty_quads = self._gate_frame_tiles(
-            tile_means,
-            force_keyframe=force_keyframe,
-            is_gop_keyframe=is_gop_keyframe,
-        )
         dense_tokens = self.grid_hw[0] * self.grid_hw[1]
+        just_said_continue = self._just_said and not force_keyframe and not is_gop_keyframe
+        self._just_said = False
 
         compacted = self._pending_compacted
         compaction_ms = self._pending_compaction_ms
         self._pending_compacted = False
         self._pending_compaction_ms = 0.0
         sent_image = False
+        tile_means: Optional[np.ndarray] = None
+        dirty_quads: List[Tuple[int, int]] = []
 
-        if changed:
-            frame_b64 = encode_frame_jpeg_b64(pil_resized, quality=self.config.jpeg_quality)
-            self._latest_frame_rgb = rgb
-            self._latest_frame_b64 = frame_b64
-            self.silence.on_real_event()
-
-            # Check proactive 5-section compaction before appending another full keyframe.
-            should_comp, comp_reason = self._should_compact(incoming_keyframe=True)
-            if should_comp and self.has_active_keyframe:
-                pre_ok, pre_ms = self.compact(
-                    latest_frame_b64=frame_b64,
-                    latest_tile_means=tile_means,
-                    timestamp_s=ts,
-                    reason=comp_reason,
-                )
-                if pre_ok:
-                    compacted = True
-                    compaction_ms += pre_ms
-            else:
-                ts_str = format_timestamp(ts)
-                self._prompt_text += f"{ts_str}{VISION_START_TOKEN}{IMAGE_PAD_TOKEN}{VISION_END_TOKEN}"
-                self._images_b64.append(frame_b64)
-                self._chat_messages.append(
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": ts_str},
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": f"data:image/jpeg;base64,{frame_b64}"},
-                            },
-                        ],
-                    }
-                )
-                self._ref_tile_means = tile_means.copy()
-                if self.has_active_keyframe:
-                    self.stale_keyframes += 1
-                else:
-                    self.has_active_keyframe = True
-
-            sent_image = True
-            vis_tokens_fed = dense_tokens
-        else:
-            # Clean frame: append pure `<t.t seconds>` wait-heartbeat text only (0 new images!).
-            self._latest_frame_rgb = rgb
-            ts_str = format_timestamp(ts)
-            self._prompt_text += ts_str
-            self._chat_messages.append({"role": "user", "content": ts_str})
+        if just_said_continue:
+            # Zero-delay continuation right after `<|/say|>`: decode follow-up (`<|sleep|>` or
+            # `<think><|act|>`) directly without injecting a spurious `<t.t seconds>` / visual tick.
             vis_tokens_fed = 0
+        else:
+            pil_resized, rgb = self._resize_to_locked_grid(frame)
+            tile_means = self._compute_tile_means(rgb)
+            changed, dirty_quads = self._gate_frame_tiles(
+                tile_means,
+                force_keyframe=force_keyframe,
+                is_gop_keyframe=is_gop_keyframe,
+            )
 
-        self.cum_vis_dense += dense_tokens
+            if changed:
+                frame_b64 = encode_frame_jpeg_b64(pil_resized, quality=self.config.jpeg_quality)
+                self._latest_frame_rgb = rgb
+                self._latest_frame_b64 = frame_b64
+                self.silence.on_real_event()
+
+                # Check proactive 5-section compaction before appending another full keyframe.
+                should_comp, comp_reason = self._should_compact(incoming_keyframe=True)
+                if should_comp and self.has_active_keyframe:
+                    pre_ok, pre_ms = self.compact(
+                        latest_frame_b64=frame_b64,
+                        latest_tile_means=tile_means,
+                        timestamp_s=ts,
+                        reason=comp_reason,
+                    )
+                    if pre_ok:
+                        compacted = True
+                        compaction_ms += pre_ms
+                else:
+                    ts_str = format_timestamp(ts)
+                    self._prompt_text += f"{ts_str}{VISION_START_TOKEN}{IMAGE_PAD_TOKEN}{VISION_END_TOKEN}"
+                    self._images_b64.append(frame_b64)
+                    self._chat_messages.append(
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": ts_str},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:image/jpeg;base64,{frame_b64}"},
+                                },
+                            ],
+                        }
+                    )
+                    self._ref_tile_means = tile_means.copy()
+                    if self.has_active_keyframe:
+                        self.stale_keyframes += 1
+                    else:
+                        self.has_active_keyframe = True
+
+                sent_image = True
+                vis_tokens_fed = dense_tokens
+            else:
+                # Clean frame: append pure `<t.t seconds>` wait-heartbeat text only (0 new images!).
+                self._latest_frame_rgb = rgb
+                ts_str = format_timestamp(ts)
+                self._prompt_text += ts_str
+                self._chat_messages.append({"role": "user", "content": ts_str})
+                vis_tokens_fed = 0
+
+            # Snapshot pre-action pixels immediately before decoding for +16.7ms FreshFrameGuard.
+            self._pre_act_rgb = rgb.copy()
+
+        self.cum_vis_dense += 0 if just_said_continue else dense_tokens
         self.cum_vis_fed += vis_tokens_fed
-
-        # Snapshot pre-action pixels immediately before decoding for +16.7ms FreshFrameGuard.
-        self._pre_act_rgb = rgb.copy()
 
         eff_temp = self.config.temperature if temperature is None else float(temperature)
         t_dec = time.perf_counter()
@@ -1095,7 +1117,7 @@ class SGLangSessionEngine:
             if say_span:
                 self.dialogue_history.append(f"{format_timestamp(ts)} Assistant: {say_span}")
 
-        # Update DualSilenceController (including anti-deadlock <|sleep|> -> 30s <|wait|> override).
+        # Update DualSilenceController (autonomous sleep moves active goal_stack -> completed_goals).
         next_wait_sec = self.silence.next_wait_delay_sec
         if mode == "wait":
             trans = self.silence.on_wait_emitted()
@@ -1103,11 +1125,23 @@ class SGLangSessionEngine:
             next_wait_sec = float(trans.next_heartbeat_delay_sec or 0.0)
         elif mode == "sleep":
             trans = self.silence.on_sleep_emitted(awaiting_user_reply=False)
+            if trans.completed_goals:
+                self.completed_goals.extend(trans.completed_goals)
             mode = trans.effective_mode
-            next_wait_sec = float(trans.next_heartbeat_delay_sec or 0.0)
+            next_wait_sec = (
+                0.0
+                if trans.next_heartbeat_delay_sec is None
+                else float(trans.next_heartbeat_delay_sec)
+            )
         else:
-            self.silence.on_real_event()
-            next_wait_sec = self.silence.next_wait_delay_sec
+            if action is not None and action.action_type in ("terminate", "refuse"):
+                self.clear_goals()
+                next_wait_sec = 0.0
+            else:
+                self.silence.on_real_event()
+                next_wait_sec = self.silence.next_wait_delay_sec
+
+        self._just_said = (stop_reason == "closed_block" and mode == "say")
 
         self.kv_len = reported_tokens if reported_tokens is not None else self._estimate_tokens()
 

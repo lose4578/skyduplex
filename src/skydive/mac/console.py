@@ -135,6 +135,15 @@ class DispatchGate:
         with self._cond:
             self._cond.notify_all()
 
+    def wait_for_wake(self, predicate: Callable[[], bool], abort: Callable[[], bool]) -> bool:
+        """Block at 0% CPU / 0 FPS until ``predicate()`` becomes True or ``abort()`` fires."""
+        with self._cond:
+            while not abort():
+                if predicate():
+                    return True
+                self._cond.wait(0.1)
+            return False
+
     def sleep(self, seconds: float, abort: Callable[[], bool]) -> None:
         """Sleep ``seconds``, then keep holding while paused; returns early once ``abort()``."""
         deadline = time.monotonic() + max(0.0, float(seconds))
@@ -697,6 +706,17 @@ class ConsoleAgent(MacDesktopAgent):
             except Exception:
                 pass
 
+    def _wait_for_wake(self, *, interactive_stdin: bool) -> bool:
+        """Hibernate at 0 FPS / 0 LLM calls until new console input enters ``self.inbox`` or stop fires."""
+        del interactive_stdin
+        gate = getattr(self.safety_monitor, "gate", None)
+        if isinstance(gate, DispatchGate):
+            return gate.wait_for_wake(
+                predicate=lambda: bool(self.inbox),
+                abort=lambda: self.safety_monitor.is_stopped,
+            )
+        return False
+
     def run_tick(self, tick_idx: int, timestamp_s: float, *, interactive_stdin: bool = False, force_keyframe: bool = False) -> TickTelemetry:
         flush = getattr(self.backend, "flush_guard", None)
         if callable(flush) and getattr(self.backend, "_pending_guard", None) is not None:
@@ -899,11 +919,18 @@ class ConsoleCore:
         self._set_state("running", goal=goal, run_dir=str(run_dir) if run_dir else "", task=self.task_count)
         reason = "error"
         try:
-            history = self.agent.run(goal=goal_with_hint(goal, self.task_hint), max_ticks=self.max_ticks, interactive_stdin=False)
+            history = self.agent.run(
+                goal=goal_with_hint(goal, self.task_hint),
+                max_ticks=self.max_ticks,
+                interactive_stdin=False,
+                hibernate_on_sleep=True,
+            )
             if self.agent._terminated:
                 reason = "refuse" if getattr(self.agent, "_refused", None) is not None else "terminate"
             elif self.safety_monitor.is_stopped:
                 reason = f"stopped: {self.safety_monitor.stop_reason}"
+            elif history and history[-1].mode == "sleep":
+                reason = "sleep"
             else:
                 reason = f"max_ticks ({len(history)})"
         finally:
@@ -929,6 +956,7 @@ class ConsoleCore:
         if self.running:
             self.agent.inbox.append(("input", text))
             self.resume()
+            self.gate.wake()
             return "input"
         return "task" if self.new_task(text) else "ignored"
 

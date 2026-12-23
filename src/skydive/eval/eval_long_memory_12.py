@@ -400,6 +400,7 @@ def main() -> None:
                 max_uninterrupted_tokens=max_toks,
                 model_family=fam,
                 reasoning_effort=eff,
+                allow_autonomous_sleep=False,
             )
             runner = StatefulSessionRunner(model=model, tokenizer=tok, protocol_tokens=pt, vit=vit, config=cfg)
             res = evaluate_long_memory_12(runner, compaction_mode=mode)

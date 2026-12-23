@@ -312,17 +312,26 @@ def test_canonical_training_yamls_have_only_real_buckets() -> None:
         for dead_key in ("chat_greeting_", "safety_refusal_", "anti_wait_recovery_"):
             assert dead_key not in cfg.scenario_loss_scales
 
-    # Verify calibrated anti-wait & T0 rebalance parameters on BOTH 4B-v2.1 and Qwen4-35B configs
+    # Verify calibrated anti-wait, sleep-weight, & T0/Arm-C rebalance parameters on BOTH 4B-v2.1 and Qwen4-35B configs
     for cfg_name in ("tier_b_pp_4b_v2.yaml", "qwen4_35b_full_fsdp2.yaml"):
         cal_cfg = SFTConfig.from_yaml(repo_root / "src/skydive/train/configs" / cfg_name)
         assert cal_cfg.gui_wait_weight_scale == pytest.approx(0.03)
         assert cal_cfg.gui_say_open_weight_scale == pytest.approx(1.0)
+        assert cal_cfg.gui_sleep_weight_scale == pytest.approx(4.0)
         assert cal_cfg.b2r_wait_weight_scale == pytest.approx(0.12)
         assert cal_cfg.bucket_loss_scales["b1_gui_narration_pack_v1"] == pytest.approx(3.5)
         assert cal_cfg.scenario_loss_scales["a2_"] == pytest.approx(1.0)
         assert cal_cfg.scenario_loss_scales["a3_"] == pytest.approx(1.0)
         assert cal_cfg.mask_gui_t0_preroll_wait is True
         assert cal_cfg.mask_gui_post_say_wait is True
+        if cfg_name == "tier_b_pp_4b_v2.yaml":
+            assert cal_cfg.bucket_loss_scales["real_os_streaming_agentnet"] == pytest.approx(4.5)
+            assert cal_cfg.think_drop_prob == pytest.approx(0.65)
+            assert cal_cfg.think_drop_buckets == ["real_os_streaming_agentnet"]
+        else:
+            assert cal_cfg.bucket_loss_scales["real_os_streaming_agentnet"] == pytest.approx(3.5)
+            assert cal_cfg.think_drop_prob == pytest.approx(0.0)
+            assert not cal_cfg.think_drop_buckets
 
 
 def test_surgical_gui_t0_and_post_say_wait_masks_and_k_recompute(tmp_path: Path) -> None:

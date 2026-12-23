@@ -20,11 +20,14 @@ import logging
 import math
 import os
 import re
+import signal
 import subprocess
+import sys
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Callable, Literal, Sequence
 
 import torch
 import torch.distributed as dist
@@ -792,6 +795,7 @@ class SFTConfig:
     b2r_say_open_weight_scale: float = 1.0
     gui_wait_weight_scale: float = 1.0
     gui_say_open_weight_scale: float = 1.0
+    gui_sleep_weight_scale: float = 1.0
     mask_gui_t0_preroll_wait: bool = False
     mask_gui_post_say_wait: bool = False
     normalize_loss_weights_global_mean: bool = False
@@ -806,8 +810,9 @@ class SFTConfig:
     pad_token_id: int = 151643
     pad_to_multiple_of: int | None = 4
 
-    # SFT-v1 think-drop (strictly 0.0 for sft_v2!)
+    # Online 0-CoT think-drop (global in sft_v1; strictly bucket-scoped & Qwen3.5-only in sft_v2!)
     think_drop_prob: float = 0.40
+    think_drop_buckets: list[str] | None = None
     empty_think_token_ids: list[int] = field(default_factory=lambda: [271])
 
     # Optimization & schedule
@@ -877,12 +882,21 @@ class SFTConfig:
     trainer_backend: Literal["auto", "ms_swift", "torch_ddp", "torch_fsdp2"] = "auto"
 
     def validate(self) -> None:
+        if not (0.0 <= float(self.think_drop_prob) <= 1.0):
+            raise ValueError(f"think_drop_prob must be in [0, 1], got {self.think_drop_prob}")
         if self.stage == "sft_v2":
             if self.think_drop_prob != 0.0:
-                raise ValueError(
-                    f"SFT-v2 requires think_drop_prob == 0.0 (random think-drop OFF), "
-                    f"got {self.think_drop_prob}"
-                )
+                if not self.think_drop_buckets:
+                    raise ValueError(
+                        f"SFT-v2 requires think_drop_prob == 0.0 (random think-drop OFF) unless "
+                        f"explicitly scoped via think_drop_buckets, got {self.think_drop_prob}"
+                    )
+                model_hint = f"{self.model_path or ''} {self.expected_vit_model_id or ''}".lower()
+                if "qwen4" in model_hint:
+                    raise ValueError(
+                        "think_drop_prob > 0 is FORBIDDEN on Qwen4 native 4-tier encoding_qwen4.py "
+                        f"models (got think_drop_prob={self.think_drop_prob}, model_path={self.model_path!r})"
+                    )
             if self.enforce_clean_base_for_v2:
                 lowered = self.model_path.lower()
                 if "sft_v1" in lowered or "sft-v1" in lowered:
@@ -915,6 +929,10 @@ class SFTConfig:
         if self.gui_say_open_weight_scale <= 0.0:
             raise ValueError(
                 f"gui_say_open_weight_scale must be > 0, got {self.gui_say_open_weight_scale}"
+            )
+        if self.gui_sleep_weight_scale <= 0.0:
+            raise ValueError(
+                f"gui_sleep_weight_scale must be > 0, got {self.gui_sleep_weight_scale}"
             )
 
     @classmethod
@@ -988,6 +1006,7 @@ def build_sft_dataset_and_dataloader(
     wait_token_id: int | None = None,
     say_start_token_id: int | None = None,
     say_end_token_id: int | None = None,
+    sleep_token_id: int | None = None,
     act_start_token_id: int | None = None,
 ) -> tuple[PackedCacheDataset, MixedS3BatchSampler, SkydiveOfflineCollator, DataLoader]:
     """Build packed 16K dataset, S3-mixed batch sampler, offline collator, and DataLoader."""
@@ -999,12 +1018,15 @@ def build_sft_dataset_and_dataloader(
     )
 
     think_drop: ThinkDropTransform | None = None
-    if cfg.stage == "sft_v1" and cfg.think_drop_prob > 0.0:
+    if cfg.think_drop_prob > 0.0 and (
+        cfg.stage == "sft_v1" or (cfg.stage == "sft_v2" and bool(cfg.think_drop_buckets))
+    ):
         think_drop = ThinkDropTransform(
             drop_prob=cfg.think_drop_prob,
             empty_think_token_ids=cfg.empty_think_token_ids,
             pad_align_id=pad_align_id,
             seed=cfg.seed,
+            target_buckets=cfg.think_drop_buckets,
         )
 
     dataset = PackedCacheDataset(
@@ -1019,11 +1041,13 @@ def build_sft_dataset_and_dataloader(
         b2r_say_open_weight_scale=cfg.b2r_say_open_weight_scale,
         gui_wait_weight_scale=cfg.gui_wait_weight_scale,
         gui_say_open_weight_scale=cfg.gui_say_open_weight_scale,
+        gui_sleep_weight_scale=cfg.gui_sleep_weight_scale,
         mask_gui_t0_preroll_wait=cfg.mask_gui_t0_preroll_wait,
         mask_gui_post_say_wait=cfg.mask_gui_post_say_wait,
         wait_token_id=wait_token_id,
         say_start_token_id=say_start_token_id,
         say_end_token_id=say_end_token_id,
+        sleep_token_id=sleep_token_id,
         act_start_token_id=act_start_token_id,
         entry_repeat_weights=entry_repeat_weights,
         data_fraction=cfg.data_fraction,
@@ -2586,9 +2610,62 @@ def run_swift_trainer(
     }
 
 
+def _install_fast_sigterm_handler(*, exit_code: int = 143) -> Callable[[], None]:
+    """Install a fast (<2s) SIGTERM exit handler so SLURM ``scancel`` never exceeds ``KillWait``.
+
+    Default Python/PyTorch teardown on 16-rank RDMA FSDP2 + 39 GB ``/dev/shm`` pinned PLE can
+    stall >60s inside NCCL/CUDA destructors and drain SLURM nodes. Flushing logs and invoking
+    ``os._exit(143)`` lets the OS kernel reclaim GPU contexts and shared memory in <1s.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return lambda: None
+
+    prev_handler = signal.getsignal(signal.SIGTERM)
+
+    def _on_sigterm(signum: int, _frame: Any) -> None:
+        rank_str = os.environ.get("RANK", "0")
+        try:
+            msg = (
+                f"\n[rank {rank_str}] Received signal {signum} (SIGTERM); "
+                f"flushing logs and exiting fast (code={exit_code}).\n"
+            )
+            os.write(2, msg.encode("utf-8", errors="replace"))
+        except Exception:
+            pass
+        for h in list(logging.getLogger().handlers) + list(logger.handlers):
+            try:
+                h.flush()
+            except Exception:
+                pass
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        os._exit(int(exit_code))
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+
+    def _restore() -> None:
+        try:
+            signal.signal(signal.SIGTERM, prev_handler)
+        except Exception:
+            pass
+
+    return _restore
+
+
 def run_sft_from_config(cfg: SFTConfig) -> dict[str, Any]:
     """Load Qwen3.5 / Qwen4 model, bind 8 protocol tokens, attach Hooks 1-4, and execute SFT."""
     cfg.validate()
+    restore_sigterm = _install_fast_sigterm_handler()
+    try:
+        return _run_sft_from_config_impl(cfg)
+    finally:
+        restore_sigterm()
+
+
+def _run_sft_from_config_impl(cfg: SFTConfig) -> dict[str, Any]:
     if "RANK" in os.environ and "WORLD_SIZE" in os.environ and not dist.is_initialized():
         backend = "nccl" if torch.cuda.is_available() else "gloo"
         dist.init_process_group(backend=backend, timeout=datetime.timedelta(minutes=30))
@@ -2675,6 +2752,7 @@ def run_sft_from_config(cfg: SFTConfig) -> dict[str, Any]:
         wait_token_id=bindings.wait_id,
         say_start_token_id=bindings.say_start_id,
         say_end_token_id=bindings.say_end_id,
+        sleep_token_id=bindings.sleep_id,
         act_start_token_id=bindings.act_start_id,
     )
 

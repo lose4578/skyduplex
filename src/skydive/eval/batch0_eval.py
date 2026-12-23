@@ -941,6 +941,7 @@ def evaluate_unseen_apps_closed_loop(
                         max_uninterrupted_tokens=resolved_max_tokens,
                         model_family=fam,
                         reasoning_effort=eff,
+                        allow_autonomous_sleep=False,
                     ),
                 )
 

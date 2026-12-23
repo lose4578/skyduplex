@@ -33,11 +33,13 @@ from skydive.cache.schema import (
     ThinkSpan,
 )
 
-try:
-    from skydive.protocol.tokens import VISION_END_ID, VISION_START_ID
-except Exception:  # pragma: no cover
-    VISION_START_ID = 248053
-    VISION_END_ID = 248054
+from skydive.protocol.tokens import VISION_END_ID, VISION_START_ID
+
+# Native Qwen3.5 / Qwen4 `<think>` and `</think>` token IDs.
+THINK_START_ID: int = 248068
+THINK_END_ID: int = 248069
+_QWEN4_NATIVE_EFFORTS = frozenset({"off", "low", "high", "xhigh"})
+_NEWLINE_TOKEN_IDS = frozenset({198, 271})
 
 
 def _is_span_s3_exempt(sample: CachedSample, span: ThinkSpan) -> bool:
@@ -78,6 +80,7 @@ class ThinkDropTransform:
         pad_align_id: int = 198,  # Single-token newline "\n" for pre-timestamp mod-4 re-alignment
         seed: int = 42,
         effort_protected: bool = True,
+        target_buckets: Sequence[str] | None = None,
     ) -> None:
         if not (0.0 <= drop_prob <= 1.0):
             raise ValueError(f"drop_prob must be in [0, 1], got {drop_prob}")
@@ -86,67 +89,110 @@ class ThinkDropTransform:
         self.pad_align_id = int(pad_align_id)
         self.seed = int(seed)
         self.effort_protected = bool(effort_protected)
+        self.target_buckets: frozenset[str] | None = (
+            frozenset(str(b) for b in target_buckets) if target_buckets else None
+        )
 
-    def __call__(
+    def applies_to_meta(self, meta: CacheSampleMeta) -> bool:
+        """Return True iff this sample is eligible for online 0-CoT think-drop."""
+        if self.drop_prob <= 0.0 or not meta.think_spans:
+            return False
+        if self.target_buckets is not None and meta.bucket not in self.target_buckets:
+            return False
+        if self.effort_protected:
+            extra = meta.extra or {}
+            if bool(extra.get("disable_think_drop", False)):
+                return False
+            if str(extra.get("model_family", "")).lower() == "qwen4":
+                return False
+            eff = extra.get("reasoning_effort")
+            if eff in _QWEN4_NATIVE_EFFORTS:
+                return False
+            # Without explicit bucket scoping, preserve legacy shield on any reasoning_effort tag;
+            # with explicit `target_buckets`, Qwen3.5 binary markers (`None` / `binary_on` / `binary_off`)
+            # are eligible while Qwen4 4-tier effort levels above remain strictly shielded.
+            if self.target_buckets is None and eff is not None:
+                return False
+        return True
+
+    @staticmethod
+    def _is_meta_span_s3_exempt(meta: CacheSampleMeta, span: ThinkSpan) -> bool:
+        if span.is_s3_exempt:
+            return True
+        for fork_idx in meta.s3_fork_token_indices:
+            if span.start <= fork_idx < span.end:
+                return True
+        is_s3_pos = meta.is_s3_fork or meta.scenario_type.lower() in ("s3", "s3_fork_pos")
+        if is_s3_pos and not any(s.is_s3_exempt for s in meta.think_spans):
+            return True
+        return False
+
+    def _plan_edits(
         self,
-        sample: CachedSample,
+        input_ids: torch.Tensor,
+        loss_weights: torch.Tensor,
+        meta: CacheSampleMeta,
         *,
         rng: random.Random | None = None,
         sample_seed: int | None = None,
-    ) -> CachedSample:
-        if self.drop_prob <= 0.0 or not sample.meta.think_spans:
-            return sample
-        # Effort-conditioned SFT safety (#426): NEVER silently drop <think> on samples carrying
-        # an explicit Qwen-native reasoning_effort tag (off/low/high/xhigh) or disable_think_drop!
-        # Online random 0-CoT drop applies ONLY to untagged legacy SFT-v1 samples.
-        if self.effort_protected:
-            extra = sample.meta.extra or {}
-            if extra.get("reasoning_effort") is not None or bool(extra.get("disable_think_drop", False)):
-                return sample
-
+    ) -> tuple[
+        list[ThinkSpan],
+        list[tuple[int, int, ThinkSpan, float]],
+        list[tuple[int, int, torch.Tensor, torch.Tensor, bool]],
+    ]:
         local_rng = rng if rng is not None else random.Random(
             self.seed if sample_seed is None else sample_seed
         )
-        seq_len = int(sample.input_ids.shape[0])
+        seq_len = int(input_ids.shape[0])
+        sorted_spans = sorted(meta.think_spans, key=lambda s: (s.start, s.end))
+        vis_mask = (input_ids == VIDEO_TOKEN_ID) | (input_ids == IMAGE_TOKEN_ID)
+        ids_list = input_ids.tolist()
+        lw_list = loss_weights.tolist()
 
-        # Sort spans in ascending order and verify non-overlap
-        sorted_spans = sorted(sample.meta.think_spans, key=lambda s: (s.start, s.end))
-        vis_mask = (sample.input_ids == VIDEO_TOKEN_ID) | (sample.input_ids == IMAGE_TOKEN_ID)
-
-        # Decide which think spans to drop: (c_start, c_end, span, span_weight)
+        # Decide which think spans to drop: (replace_start, replace_end, span, span_weight)
         drop_edits: list[tuple[int, int, ThinkSpan, float]] = []
         last_end = 0
         for span in sorted_spans:
             if span.start < last_end or span.end > seq_len:
                 continue
             last_end = span.end
-            if _is_span_s3_exempt(sample, span):
+            if self._is_meta_span_s3_exempt(meta, span):
                 continue
             c_start = span.content_start if span.content_start is not None else (span.start + 1)
             c_end = span.content_end if span.content_end is not None else (span.end - 1)
             if c_start > c_end or c_start < span.start or c_end > span.end:
                 continue
+            # When Qwen3.5 <think>\n<body>\n</think> wraps `content_start..content_end` with
+            # single-token `\n` padding inside `<think>`/`</think>`, replace the full interior
+            # `[span.start + 1 : span.end - 1]` with `empty_think_token_ids` (`[271]` = `\n\n`)
+            # so dropped spans match canonical `[<think>, \n\n, </think>]` (never 4 newlines!).
+            rep_start, rep_end = c_start, c_end
+            if (
+                span.end - span.start >= 2
+                and ids_list[span.start] == THINK_START_ID
+                and ids_list[span.end - 1] == THINK_END_ID
+                and (rep_start > span.start + 1 or rep_end < span.end - 1)
+                and all(tid in _NEWLINE_TOKEN_IDS for tid in ids_list[span.start + 1 : rep_start])
+                and all(tid in _NEWLINE_TOKEN_IDS for tid in ids_list[rep_end : span.end - 1])
+            ):
+                rep_start = span.start + 1
+                rep_end = span.end - 1
             # Never drop a span that contains visual placeholders
-            if c_end > c_start and bool(vis_mask[c_start:c_end].any().item()):
+            if rep_end > rep_start and bool(vis_mask[rep_start:rep_end].any().item()):
                 continue
             if local_rng.random() < self.drop_prob:
-                if c_end > c_start:
-                    span_w = float(sample.loss_weights[c_start:c_end].max().item())
+                if rep_end > rep_start:
+                    span_w = float(loss_weights[rep_start:rep_end].max().item())
                 else:
-                    span_w = float(sample.loss_weights[span.start].item())
-                drop_edits.append((c_start, c_end, span, span_w))
+                    span_w = float(loss_weights[span.start].item())
+                drop_edits.append((rep_start, rep_end, span, span_w))
 
         if not drop_edits:
-            return sample
+            return sorted_spans, [], []
 
         empty_ids = torch.tensor(self.empty_think_token_ids, dtype=torch.int64)
         empty_len = int(empty_ids.shape[0])
 
-        # Build unified ordered edit list: (orig_start, orig_end, repl_ids, repl_weights, is_think_drop)
-        # Interleaving think-drop edits with pre-timestamp mod-4 re-alignment before subsequent
-        # streaming visual ticks (<|vision_start|><|video_pad|>).
-        ids_list = sample.input_ids.tolist()
-        lw_list = sample.loss_weights.tolist()
         vis_starts = [
             i
             for i in range(seq_len - 1)
@@ -164,19 +210,17 @@ class ThinkDropTransform:
             next_v = vis_starts[v_ptr] if v_ptr < len(vis_starts) else seq_len + 1
 
             if next_d <= next_v:
-                c_start, c_end, span, span_w = drop_edits[d_ptr]
+                rep_start, rep_end, span, span_w = drop_edits[d_ptr]
                 d_ptr += 1
                 repl_w = torch.full((empty_len,), span_w, dtype=torch.float32)
-                unified_edits.append((c_start, c_end, empty_ids, repl_w, True))
-                cum_delta += (c_end - c_start) - empty_len
+                unified_edits.append((rep_start, rep_end, empty_ids, repl_w, True))
+                cum_delta += (rep_end - rep_start) - empty_len
                 min_safe_boundary = max(min_safe_boundary, span.end)
             else:
                 vs = vis_starts[v_ptr]
                 v_ptr += 1
                 proj_vid = (vs + 1) - cum_delta
                 if proj_vid % 4 != 0:
-                    # Walk backward from <|vision_start|> to the start of this visual tick's
-                    # masked (loss_weight == 0.0) pre-timestamp region.
                     tick_start = vs
                     while (
                         tick_start > min_safe_boundary
@@ -184,7 +228,6 @@ class ThinkDropTransform:
                         and ids_list[tick_start - 1] != VISION_END_ID
                     ):
                         tick_start -= 1
-                    # Count existing leading pad_align_id tokens (at most 3, strictly before vs)
                     existing_p = 0
                     while (
                         existing_p < 3
@@ -199,6 +242,78 @@ class ThinkDropTransform:
                     unified_edits.append((tick_start, tick_start + existing_p, pad_ids, pad_w, False))
                     cum_delta += existing_p - new_p
                 min_safe_boundary = max(min_safe_boundary, vs + 2)
+
+        return sorted_spans, drop_edits, unified_edits
+
+    def transform_ids_and_weights(
+        self,
+        input_ids: torch.Tensor,
+        loss_weights: torch.Tensor,
+        meta: CacheSampleMeta,
+        *,
+        rng: random.Random | None = None,
+        sample_seed: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, CacheSampleMeta]:
+        """Lightweight zero-visual-I/O equivalent of ``__call__`` for fast global weight stats."""
+        if not self.applies_to_meta(meta):
+            return input_ids, loss_weights, meta
+        _, _, unified_edits = self._plan_edits(
+            input_ids, loss_weights, meta, rng=rng, sample_seed=sample_seed
+        )
+        if not unified_edits:
+            return input_ids, loss_weights, meta
+        seq_len = int(input_ids.shape[0])
+        new_id_chunks: list[torch.Tensor] = []
+        new_w_chunks: list[torch.Tensor] = []
+        cursor = 0
+        for e_start, e_end, repl_ids, repl_w, _ in unified_edits:
+            if e_start > cursor:
+                new_id_chunks.append(input_ids[cursor:e_start])
+                new_w_chunks.append(loss_weights[cursor:e_start])
+            if int(repl_ids.shape[0]) > 0:
+                new_id_chunks.append(repl_ids.clone())
+                new_w_chunks.append(repl_w.clone())
+            cursor = e_end
+        if cursor < seq_len:
+            new_id_chunks.append(input_ids[cursor:])
+            new_w_chunks.append(loss_weights[cursor:])
+        new_ids = torch.cat(new_id_chunks, dim=0)
+        new_lw = torch.cat(new_w_chunks, dim=0)
+        if not meta.s3_fork_token_indices:
+            return new_ids, new_lw, meta
+
+        def _map_index(old_idx: int) -> int:
+            shift = 0
+            for e_start, e_end, repl_ids, _, _ in unified_edits:
+                r_len = int(repl_ids.shape[0])
+                if old_idx >= e_end:
+                    shift += (e_end - e_start) - r_len
+                elif old_idx > e_start:
+                    return e_start - shift
+            return old_idx - shift
+
+        new_meta = copy.copy(meta)
+        new_meta.s3_fork_token_indices = [_map_index(i) for i in meta.s3_fork_token_indices]
+        return new_ids, new_lw, new_meta
+
+    def __call__(
+        self,
+        sample: CachedSample,
+        *,
+        rng: random.Random | None = None,
+        sample_seed: int | None = None,
+    ) -> CachedSample:
+        if not self.applies_to_meta(sample.meta):
+            return sample
+
+        sorted_spans, drop_edits, unified_edits = self._plan_edits(
+            sample.input_ids, sample.loss_weights, sample.meta, rng=rng, sample_seed=sample_seed
+        )
+        if not unified_edits:
+            return sample
+
+        seq_len = int(sample.input_ids.shape[0])
+        empty_len = len(self.empty_think_token_ids)
 
         # Apply unified edits left-to-right, shifting position_ids cleanly
         new_input_chunks: list[torch.Tensor] = []
@@ -266,17 +381,18 @@ class ThinkDropTransform:
                     return e_start - shift
             return old_idx - shift
 
-        dropped_set = {(cs, ce) for cs, ce, _, _ in drop_edits}
+        dropped_by_span = {(sp.start, sp.end): (rs, re_) for rs, re_, sp, _ in drop_edits}
         new_spans: list[ThinkSpan] = []
         for span in sorted_spans:
-            c_start = span.content_start if span.content_start is not None else (span.start + 1)
-            c_end = span.content_end if span.content_end is not None else (span.end - 1)
             new_s = _map_index(span.start)
             new_e = _map_index(span.end)
-            if (c_start, c_end) in dropped_set:
-                new_cs = _map_index(c_start)
+            if (span.start, span.end) in dropped_by_span:
+                rs, _ = dropped_by_span[(span.start, span.end)]
+                new_cs = _map_index(rs)
                 new_ce = new_cs + empty_len
             else:
+                c_start = span.content_start if span.content_start is not None else (span.start + 1)
+                c_end = span.content_end if span.content_end is not None else (span.end - 1)
                 new_cs = _map_index(c_start) if span.content_start is not None else None
                 new_ce = _map_index(c_end) if span.content_end is not None else None
             new_spans.append(
@@ -998,11 +1114,13 @@ class PackedCacheDataset(Dataset[PackedSequence]):
         b2r_say_open_weight_scale: float = 1.0,
         gui_wait_weight_scale: float = 1.0,
         gui_say_open_weight_scale: float = 1.0,
+        gui_sleep_weight_scale: float = 1.0,
         mask_gui_t0_preroll_wait: bool = False,
         mask_gui_post_say_wait: bool = False,
         wait_token_id: int | None = None,
         say_start_token_id: int | None = None,
         say_end_token_id: int | None = None,
+        sleep_token_id: int | None = None,
         act_start_token_id: int | None = None,
         forbid_b2r_positive_say_truncation: bool = True,
         forbid_supervised_action_truncation: bool = False,
@@ -1037,6 +1155,7 @@ class PackedCacheDataset(Dataset[PackedSequence]):
         self.b2r_say_open_weight_scale = float(b2r_say_open_weight_scale)
         self.gui_wait_weight_scale = float(gui_wait_weight_scale)
         self.gui_say_open_weight_scale = float(gui_say_open_weight_scale)
+        self.gui_sleep_weight_scale = float(gui_sleep_weight_scale)
         self.mask_gui_t0_preroll_wait = bool(mask_gui_t0_preroll_wait)
         self.mask_gui_post_say_wait = bool(mask_gui_post_say_wait)
         if self.b2r_wait_weight_scale <= 0.0:
@@ -1051,9 +1170,14 @@ class PackedCacheDataset(Dataset[PackedSequence]):
             raise ValueError(
                 f"gui_say_open_weight_scale must be > 0, got {self.gui_say_open_weight_scale}"
             )
+        if self.gui_sleep_weight_scale <= 0.0:
+            raise ValueError(
+                f"gui_sleep_weight_scale must be > 0, got {self.gui_sleep_weight_scale}"
+            )
         self.wait_token_id = int(wait_token_id) if wait_token_id is not None else None
         self.say_start_token_id = int(say_start_token_id) if say_start_token_id is not None else None
         self.say_end_token_id = int(say_end_token_id) if say_end_token_id is not None else None
+        self.sleep_token_id = int(sleep_token_id) if sleep_token_id is not None else None
         self.act_start_token_id = int(act_start_token_id) if act_start_token_id is not None else None
         self.forbid_b2r_positive_say_truncation = bool(forbid_b2r_positive_say_truncation)
         self.forbid_supervised_action_truncation = bool(forbid_supervised_action_truncation)
@@ -1079,6 +1203,11 @@ class PackedCacheDataset(Dataset[PackedSequence]):
             raise ValueError(
                 "say_start_token_id (from ProtocolTokens.say_start_id) is required when "
                 "b2r_say_open_weight_scale != 1.0 or gui_say_open_weight_scale != 1.0"
+            )
+        if self.gui_sleep_weight_scale != 1.0 and self.sleep_token_id is None:
+            raise ValueError(
+                "sleep_token_id (from ProtocolTokens.sleep_id) is required when "
+                "gui_sleep_weight_scale != 1.0"
             )
         self.data_fraction = float(data_fraction)
         self.seed = int(seed)
@@ -1213,6 +1342,8 @@ class PackedCacheDataset(Dataset[PackedSequence]):
                     entry["gui_wait_weight_scale"] = self.gui_wait_weight_scale
                 if self.gui_say_open_weight_scale != 1.0:
                     entry["gui_say_open_weight_scale"] = self.gui_say_open_weight_scale
+                if self.gui_sleep_weight_scale != 1.0:
+                    entry["gui_sleep_weight_scale"] = self.gui_sleep_weight_scale
             out[b] = entry
         return out
 
@@ -1271,7 +1402,9 @@ class PackedCacheDataset(Dataset[PackedSequence]):
             self.mask_gui_t0_preroll_wait or self.mask_gui_post_say_wait
         )
         need_gui_tok_scale = meta.bucket != "bucket2_onestreamer" and (
-            self.gui_wait_weight_scale != 1.0 or self.gui_say_open_weight_scale != 1.0
+            self.gui_wait_weight_scale != 1.0
+            or self.gui_say_open_weight_scale != 1.0
+            or self.gui_sleep_weight_scale != 1.0
         )
         if not (scale != 1.0 or need_b2r_tok_scale or need_gui_wait_mask or need_gui_tok_scale):
             return loss_weights
@@ -1342,6 +1475,9 @@ class PackedCacheDataset(Dataset[PackedSequence]):
             if self.gui_say_open_weight_scale != 1.0 and self.say_start_token_id is not None:
                 gs_mask = (input_ids == self.say_start_token_id) & non_s3_sup
                 lw = torch.where(gs_mask, lw * self.gui_say_open_weight_scale, lw)
+            if self.gui_sleep_weight_scale != 1.0 and self.sleep_token_id is not None:
+                gsl_mask = (input_ids == self.sleep_token_id) & non_s3_sup
+                lw = torch.where(gsl_mask, lw * self.gui_sleep_weight_scale, lw)
         return lw.to(torch.float32)
 
     @staticmethod
@@ -1416,7 +1552,7 @@ class PackedCacheDataset(Dataset[PackedSequence]):
         n_valid_total = 0
         by_bucket_w: dict[str, float] = {}
         by_bucket_n: dict[str, int] = {}
-        fast_lightweight = self.think_drop is None and hasattr(self.reader, "get_ids_and_weights")
+        fast_lightweight = hasattr(self.reader, "get_ids_and_weights")
         r = max(0, int(rank))
         ws = max(1, int(world_size))
 
@@ -1425,9 +1561,9 @@ class PackedCacheDataset(Dataset[PackedSequence]):
             # Group non-truncated samples by shard_path so each .safetensors shard is opened
             # AT MOST ONCE across the entire distributed cluster (~100x faster on multi-million
             # sample OSS FUSE caches), while preserving exact sequential bin replay for any
-            # truncated bins.
+            # truncated bins AND bit-exact per-occurrence ThinkDropTransform seeds when active.
             shard_paths: dict[str, Path] = {}
-            shard_groups: dict[str, dict[int, int]] = {}
+            shard_groups: dict[str, dict[int, list[int]]] = {}
             trunc_bins: list[int] = []
             for bin_idx, b in enumerate(self.bins):
                 has_trunc = (sum(int(pl) for pl in b.lengths) > self.max_seq_len) or any(
@@ -1437,7 +1573,7 @@ class PackedCacheDataset(Dataset[PackedSequence]):
                 if has_trunc:
                     trunc_bins.append(bin_idx)
                     continue
-                for local_idx in b.sample_indices:
+                for pos_in_bin, local_idx in enumerate(b.sample_indices):
                     sample_idx = (
                         self._selected_indices[local_idx]
                         if self._selected_indices is not None
@@ -1449,30 +1585,49 @@ class PackedCacheDataset(Dataset[PackedSequence]):
                     if shard_key not in shard_paths:
                         shard_paths[shard_key] = sp
                     grp = shard_groups.setdefault(shard_key, {})
-                    grp[sample_idx] = grp.get(sample_idx, 0) + 1
+                    sample_seed = self.seed + self.epoch * 1000003 + sample_idx * 31 + pos_in_bin
+                    grp.setdefault(sample_idx, []).append(sample_seed)
 
             rank_shard_keys = sorted(shard_groups.keys())[r::ws]
 
             def _scan_one_shard(shard_key: str) -> tuple[float, int, dict[str, float], dict[str, int]]:
                 sp = shard_paths[shard_key]
+                seed_map = shard_groups[shard_key]
                 items = [
-                    (sample_idx, records[sample_idx][1], mult)
-                    for sample_idx, mult in shard_groups[shard_key].items()
+                    (sample_idx, records[sample_idx][1], len(seeds))
+                    for sample_idx, seeds in seed_map.items()
                 ]
                 local_w = 0.0
                 local_n = 0
                 local_bw: dict[str, float] = {}
                 local_bn: dict[str, int] = {}
-                for ids, lw_raw, meta, mult in self._read_shard_ids_and_weights_direct(sp, items):
-                    lw = self._apply_sample_loss_scales(ids, lw_raw, meta)
-                    pos_m = lw > 0.0
-                    n_v = int(pos_m.sum().item()) * mult
-                    w_s = (float(lw[pos_m].sum().item()) * mult) if n_v > 0 else 0.0
-                    local_w += w_s
-                    local_n += n_v
-                    b_lbl = str(meta.bucket)
-                    local_bw[b_lbl] = local_bw.get(b_lbl, 0.0) + w_s
-                    local_bn[b_lbl] = local_bn.get(b_lbl, 0) + n_v
+                for (sample_idx, _, _), (ids, lw_raw, meta, mult) in zip(
+                    items, self._read_shard_ids_and_weights_direct(sp, items)
+                ):
+                    if self.think_drop is not None and self.think_drop.applies_to_meta(meta):
+                        for s_seed in seed_map[sample_idx]:
+                            t_ids, t_lw_raw, t_meta = self.think_drop.transform_ids_and_weights(
+                                ids, lw_raw, meta, sample_seed=s_seed
+                            )
+                            lw = self._apply_sample_loss_scales(t_ids, t_lw_raw, t_meta)
+                            pos_m = lw > 0.0
+                            n_v = int(pos_m.sum().item())
+                            w_s = float(lw[pos_m].sum().item()) if n_v > 0 else 0.0
+                            local_w += w_s
+                            local_n += n_v
+                            b_lbl = str(t_meta.bucket)
+                            local_bw[b_lbl] = local_bw.get(b_lbl, 0.0) + w_s
+                            local_bn[b_lbl] = local_bn.get(b_lbl, 0) + n_v
+                    else:
+                        lw = self._apply_sample_loss_scales(ids, lw_raw, meta)
+                        pos_m = lw > 0.0
+                        n_v = int(pos_m.sum().item()) * mult
+                        w_s = (float(lw[pos_m].sum().item()) * mult) if n_v > 0 else 0.0
+                        local_w += w_s
+                        local_n += n_v
+                        b_lbl = str(meta.bucket)
+                        local_bw[b_lbl] = local_bw.get(b_lbl, 0.0) + w_s
+                        local_bn[b_lbl] = local_bn.get(b_lbl, 0) + n_v
                 return local_w, local_n, local_bw, local_bn
 
             n_threads = max(1, min(int(io_workers), len(rank_shard_keys)))
@@ -1493,13 +1648,18 @@ class PackedCacheDataset(Dataset[PackedSequence]):
             for bin_idx in trunc_bins[r::ws]:
                 b = self.bins[bin_idx]
                 used_len = 0
-                for local_idx, planned_len in zip(b.sample_indices, b.lengths):
+                for pos_in_bin, (local_idx, planned_len) in enumerate(zip(b.sample_indices, b.lengths)):
                     sample_idx = (
                         self._selected_indices[local_idx]
                         if self._selected_indices is not None
                         else local_idx
                     )
                     ids, lw_raw, meta = self.reader.get_ids_and_weights(sample_idx)
+                    if self.think_drop is not None and self.think_drop.applies_to_meta(meta):
+                        sample_seed = self.seed + self.epoch * 1000003 + sample_idx * 31 + pos_in_bin
+                        ids, lw_raw, meta = self.think_drop.transform_ids_and_weights(
+                            ids, lw_raw, meta, sample_seed=sample_seed
+                        )
                     lw = self._apply_sample_loss_scales(ids, lw_raw, meta)
                     L = int(ids.shape[0])
                     budget = min(int(planned_len), self.max_seq_len - used_len)
@@ -1521,13 +1681,18 @@ class PackedCacheDataset(Dataset[PackedSequence]):
             b = self.bins[bin_idx]
             if fast_lightweight:
                 used_len = 0
-                for local_idx, planned_len in zip(b.sample_indices, b.lengths):
+                for pos_in_bin, (local_idx, planned_len) in enumerate(zip(b.sample_indices, b.lengths)):
                     sample_idx = (
                         self._selected_indices[local_idx]
                         if self._selected_indices is not None
                         else local_idx
                     )
                     ids, lw_raw, meta = self.reader.get_ids_and_weights(sample_idx)
+                    if self.think_drop is not None and self.think_drop.applies_to_meta(meta):
+                        sample_seed = self.seed + self.epoch * 1000003 + sample_idx * 31 + pos_in_bin
+                        ids, lw_raw, meta = self.think_drop.transform_ids_and_weights(
+                            ids, lw_raw, meta, sample_seed=sample_seed
+                        )
                     lw = self._apply_sample_loss_scales(ids, lw_raw, meta)
                     L = int(ids.shape[0])
                     budget = min(int(planned_len), self.max_seq_len - used_len)

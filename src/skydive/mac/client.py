@@ -201,9 +201,16 @@ class MacDesktopAgent:
         self.permission_status: Optional[PermissionStatus] = None
         self._terminated: bool = False
         self._refused: Optional[str] = None  # refuse("...") reason when the model declined the task
+        self._sleeping: bool = False
+        self._run_t0: float = 0.0
         self._pending_user_input: bool = False
         self._active_zoom_bbox: Optional[Tuple[float, float, float, float]] = None
         self._max_zoom_depth: int = 2
+
+    @property
+    def is_sleeping(self) -> bool:
+        """True while the agent is hibernating at 0 FPS after emitting ``<|sleep|>``."""
+        return self._sleeping
 
     def _token_kwargs(self, fn: Callable[..., Any]) -> Dict[str, Any]:
         """``{"on_token": cb}`` when an observer streams tokens (``on_token(piece, kind)``) and the
@@ -771,12 +778,33 @@ class MacDesktopAgent:
         )
 
     def compute_sleep_interval(self, tel: TickTelemetry) -> float:
-        """Compute adaptive inter-tick sleep honoring ``<|wait|>`` backoff clamped to ``[1/fps, max_wait_s]``."""
+        """Compute adaptive inter-tick sleep honoring ``<|wait|>`` backoff and ``<|sleep|>`` hibernation.
+
+        - ``mode == "sleep"`` -> ``float("inf")`` (0-FPS hibernation; NEVER falls through to ``1/fps``).
+        - ``mode == "say"`` with ``stop_reason == "closed_block"`` -> ``0.0`` so zero-delay
+          ``<|/say|><|sleep|>`` or ``<|/say|><think><|act|>`` continuation runs immediately.
+        - ``mode == "wait"`` -> clamped backoff in ``[1/fps, max_wait_s]``.
+        - Other active ticks -> ``1/fps``.
+        """
+        if tel.mode == "sleep":
+            return float("inf")
+        if tel.mode == "say" and tel.stop_reason == "closed_block":
+            return 0.0
         min_period = 1.0 / max(float(self.config.fps), 1e-3)
         max_wait = max(min_period, float(self.config.max_wait_s))
         if tel.mode == "wait" and tel.next_wait_sec > 0.0:
             return min(max(float(tel.next_wait_sec), min_period), max_wait)
         return min_period
+
+    def _wait_for_wake(self, *, interactive_stdin: bool) -> bool:
+        """Block at 0 FPS / 0 LLM calls while sleeping until new user input arrives or stop is triggered."""
+        while not self.safety_monitor.is_stopped:
+            if interactive_stdin:
+                now_ts = max(0.0, self._clock() - self._run_t0)
+                if self._handle_stdin_command(now_ts):
+                    return True
+            self._sleep(0.05)
+        return False
 
     def run(
         self,
@@ -784,10 +812,18 @@ class MacDesktopAgent:
         *,
         max_ticks: int = 0,
         interactive_stdin: bool = True,
+        hibernate_on_sleep: bool = False,
     ) -> List[TickTelemetry]:
-        """Run the real-time macOS desktop agent loop until completion, ``max_ticks``, or stop."""
+        """Run the real-time macOS desktop agent loop until completion, ``max_ticks``, or stop.
+
+        When the model emits ``<|sleep|>``:
+        - ``hibernate_on_sleep=False`` (default single-shot CLI): ends cleanly with ``end_reason="sleep"``.
+        - ``hibernate_on_sleep=True`` (resident console): stops capturing frames & decoding completely
+          (0 FPS / 0 LLM calls) until a follow-up user prompt wakes the session or stop is requested.
+        """
         self._terminated = False
         self._refused = None
+        self._sleeping = False
         self._active_zoom_bbox = None
         self._pending_user_input = False
         self._preflight()
@@ -813,7 +849,9 @@ class MacDesktopAgent:
 
         history: List[TickTelemetry] = []
         t0 = self._clock()
+        self._run_t0 = t0
         tick_idx = 0
+        wake_force_keyframe = False
         end_reason = "max_ticks"
         self._notify("on_session_start", self, goal)
 
@@ -829,7 +867,9 @@ class MacDesktopAgent:
                     tick_idx,
                     now_ts,
                     interactive_stdin=interactive_stdin,
+                    force_keyframe=wake_force_keyframe,
                 )
+                wake_force_keyframe = False
                 history.append(tel)
                 tick_idx += 1
 
@@ -845,6 +885,31 @@ class MacDesktopAgent:
                     self._log(f"Stopped by HumanSafetyMonitor ({self.safety_monitor.stop_reason}).")
                     end_reason = f"stopped: {self.safety_monitor.stop_reason}"
                     break
+
+                if tel.mode == "sleep":
+                    self._sleeping = True
+                    self._notify("on_sleep", tel)
+                    if not hibernate_on_sleep:
+                        self._log("Agent emitted <|sleep|> — task complete, ending session.")
+                        end_reason = "sleep"
+                        break
+                    if max_ticks > 0 and tick_idx >= max_ticks:
+                        end_reason = "sleep"
+                        break
+                    self._log("Agent emitted <|sleep|> — hibernating at 0 FPS until new user input.")
+                    woke = self._wait_for_wake(interactive_stdin=interactive_stdin)
+                    self._sleeping = False
+                    if not woke or self.safety_monitor.is_stopped:
+                        if self.safety_monitor.is_stopped:
+                            self._log(f"Stopped by HumanSafetyMonitor ({self.safety_monitor.stop_reason}).")
+                            end_reason = f"stopped: {self.safety_monitor.stop_reason}"
+                        else:
+                            end_reason = "sleep"
+                        break
+                    self._notify("on_wake")
+                    wake_force_keyframe = True
+                    continue
+
                 if max_ticks > 0 and tick_idx >= max_ticks:
                     break
 
@@ -858,6 +923,7 @@ class MacDesktopAgent:
             end_reason = f"error: {exc!r}"
             raise
         finally:
+            self._sleeping = False
             self._notify("on_session_end", history, end_reason)
             self.safety_monitor.stop_global_monitor()
             if self._capturer is not None and hasattr(self._capturer, "close"):

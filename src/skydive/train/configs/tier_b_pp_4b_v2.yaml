@@ -27,7 +27,7 @@ bucket_loss_scales:
   full_duplex_chat_pack_v1: 1.0
   tier_b_deep_think_desktop: 2.5
   real_os_streaming_grounding: 6.0
-  real_os_streaming_agentnet: 8.5
+  real_os_streaming_agentnet: 4.5
   b1_gui_narration_pack_v1: 3.5
 
 scenario_loss_scales:
@@ -45,6 +45,7 @@ b2r_wait_weight_scale: 0.12
 b2r_say_open_weight_scale: 1.5
 gui_wait_weight_scale: 0.03
 gui_say_open_weight_scale: 1.0
+gui_sleep_weight_scale: 4.0
 mask_gui_t0_preroll_wait: true
 mask_gui_post_say_wait: true
 normalize_loss_weights_global_mean: true
@@ -56,7 +57,8 @@ min_regular_per_batch: 1
 enforce_mixed_s3_batch: true
 pad_to_multiple_of: 4096
 
-think_drop_prob: 0.0
+think_drop_prob: 0.65
+think_drop_buckets: ["real_os_streaming_agentnet"]
 empty_think_token_ids: [271]
 
 # 16x 80 GB GPUs RDMA DDP (grad_accum=1 -> 262,144 tok/step)

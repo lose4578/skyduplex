@@ -1052,6 +1052,7 @@ class LocalGGUFBackend(MacAgentBackend):
         keep_alive: str = "10m",
         system_prompt: Optional[str] = None,
         model_family: ModelFamily = "qwen3_5",
+        allow_autonomous_sleep: bool = True,
     ) -> None:
         if provider not in ("llama_cpp", "ollama"):
             raise ValueError(f"Unsupported provider {provider!r}; expected 'llama_cpp' or 'ollama'")
@@ -1119,7 +1120,9 @@ class LocalGGUFBackend(MacAgentBackend):
             keyframe_dirty_ratio=keyframe_dirty_ratio,
             tau_target_changed=tau_target_changed,
         )
-        self.silence = DualSilenceController()
+        self.silence = DualSilenceController(
+            allow_autonomous_sleep=bool(allow_autonomous_sleep)
+        )
 
         # Managed subprocess state
         self._proc: Optional[subprocess.Popen[bytes]] = None
@@ -1148,6 +1151,7 @@ class LocalGGUFBackend(MacAgentBackend):
         self._last_image: Optional[Image.Image] = None
         self._last_timestamp_s: float = 0.0
         self._active_zoom_bbox: Optional[Tuple[float, float, float, float]] = None
+        self._just_said: bool = False
 
     @property
     def goal_stack(self) -> List[str]:
@@ -1156,6 +1160,12 @@ class LocalGGUFBackend(MacAgentBackend):
     @goal_stack.setter
     def goal_stack(self, value: List[str]) -> None:
         self.silence.goal_stack = list(value)
+
+    def clear_goals(self) -> None:
+        """Mark all active goals complete and move them into ``completed_goals``."""
+        self.completed_goals.extend(self.silence.goal_stack)
+        self.silence.clear_goals()
+        self.silence.mode = "sleep"
 
     def build_llama_server_command(self) -> List[str]:
         """Build the Apple Silicon Metal ``llama-server`` launch command."""
@@ -1371,6 +1381,7 @@ class LocalGGUFBackend(MacAgentBackend):
         self._last_image = None
         self._last_timestamp_s = 0.0
         self._active_zoom_bbox = None
+        self._just_said = False
 
         self._prompt_history = self._build_initial_prompt()
         self._multimodal_data = []
@@ -1455,23 +1466,25 @@ class LocalGGUFBackend(MacAgentBackend):
         timestamp_s: float,
         *,
         b64_jpeg: Optional[str],
+        append_user_turn: bool = True,
     ) -> Tuple[str, str, int, float]:
-        ts_str = format_timestamp(timestamp_s)
-        if b64_jpeg is not None:
-            self._openai_messages.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": ts_str},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{b64_jpeg}"},
-                        },
-                    ],
-                }
-            )
-        else:
-            self._openai_messages.append({"role": "user", "content": ts_str})
+        if append_user_turn:
+            ts_str = format_timestamp(timestamp_s)
+            if b64_jpeg is not None:
+                self._openai_messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": ts_str},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/jpeg;base64,{b64_jpeg}"},
+                            },
+                        ],
+                    }
+                )
+            else:
+                self._openai_messages.append({"role": "user", "content": ts_str})
 
         payload: Dict[str, Any] = {
             "model": self.ollama_model if self.provider == "ollama" else "skyduplex",
@@ -1563,68 +1576,86 @@ class LocalGGUFBackend(MacAgentBackend):
         force_keyframe: bool = False,
         on_token: Optional[Callable[[str, str], None]] = None,
     ) -> BackendTurn:
-        resized = resize_to_grid(image, target_size=self.target_size)
-        self.grid_hw = (resized.height // 32, resized.width // 32)
-        self._last_image = resized
-        self._last_timestamp_s = float(timestamp_s)
+        just_said_continue = self._just_said and not force_keyframe and self._last_image is not None
+        self._just_said = False
 
-        dense_vis = self.grid_hw[0] * self.grid_hw[1]
-        compacted = self._pending_compacted
-        compaction_ms = self._pending_compaction_ms
-        self._pending_compacted = False
-        self._pending_compaction_ms = 0.0
-        b64_jpeg: Optional[str] = None
-        img_id: Optional[int] = None
-        vis_tokens_fed = 0
-
-        gate_res = self.gate.update(resized, force_keyframe=force_keyframe)
-
-        # Canonical SyncCompactor trigger BEFORE ingesting an incoming keyframe or at hard watermark (95%).
-        should_pre, pre_reason = self.compactor.should_compact(
-            seq_len=self._estimated_tokens,
-            is_safe_point=True,
-            incoming_keyframe=gate_res.is_keyframe,
-            stale_keyframes=self._stale_keyframes,
-            is_qwen4=(self.model_family == "qwen4"),
-        )
-        should_compact_now = should_pre and (
-            gate_res.is_keyframe or pre_reason == "hard_watermark"
-        )
-
-        if should_compact_now:
-            t_comp = time.perf_counter()
-            b64_jpeg, img_id = self._perform_compaction(resized, timestamp_s)
-            compaction_ms += (time.perf_counter() - t_comp) * 1000.0
-            compacted = True
-            vis_tokens_fed = dense_vis
-            self.silence.on_real_event()
+        if just_said_continue:
+            # Zero-delay continuation directly after `<|/say|>`: decode follow-up (`<|sleep|>` or
+            # `<think><|act|>`) without appending a spurious `<t.t seconds>` / visual tick!
+            assert self._last_image is not None
+            resized = self._last_image
+            self._last_timestamp_s = float(timestamp_s)
+            dense_vis = 0
+            compacted = self._pending_compacted
+            compaction_ms = self._pending_compaction_ms
+            self._pending_compacted = False
+            self._pending_compaction_ms = 0.0
+            b64_jpeg = None
+            img_id = None
+            vis_tokens_fed = 0
         else:
-            ts_str = format_timestamp(timestamp_s)
-            if gate_res.is_clean:
-                # Pure text heartbeat: ZERO new media markers -> 100% KV prefix reuse!
-                self._prompt_history += f"{ts_str}"
-                self._estimated_tokens += self._estimate_text_tokens(ts_str) + 1
-                vis_tokens_fed = 0
-            else:
-                b64_jpeg = encode_frame_jpeg_b64(
-                    resized,
-                    target_size=resized.size,
-                    quality=self.jpeg_quality,
-                )
-                if self.provider == "llama_cpp" and self.api_mode == "completion":
-                    img_id = self._next_img_id
-                    self._next_img_id += 1
-                    self._multimodal_data.append(b64_jpeg)
-                    self._prompt_history += f"{ts_str}{self._media_marker}"
-                else:
-                    self._prompt_history += f"{ts_str}"
+            resized = resize_to_grid(image, target_size=self.target_size)
+            self.grid_hw = (resized.height // 32, resized.width // 32)
+            self._last_image = resized
+            self._last_timestamp_s = float(timestamp_s)
+
+            dense_vis = self.grid_hw[0] * self.grid_hw[1]
+            compacted = self._pending_compacted
+            compaction_ms = self._pending_compaction_ms
+            self._pending_compacted = False
+            self._pending_compaction_ms = 0.0
+            b64_jpeg = None
+            img_id = None
+            vis_tokens_fed = 0
+
+            gate_res = self.gate.update(resized, force_keyframe=force_keyframe)
+
+            # Canonical SyncCompactor trigger BEFORE ingesting an incoming keyframe or at hard watermark (95%).
+            should_pre, pre_reason = self.compactor.should_compact(
+                seq_len=self._estimated_tokens,
+                is_safe_point=True,
+                incoming_keyframe=gate_res.is_keyframe,
+                stale_keyframes=self._stale_keyframes,
+                is_qwen4=(self.model_family == "qwen4"),
+            )
+            should_compact_now = should_pre and (
+                gate_res.is_keyframe or pre_reason == "hard_watermark"
+            )
+
+            if should_compact_now:
+                t_comp = time.perf_counter()
+                b64_jpeg, img_id = self._perform_compaction(resized, timestamp_s)
+                compaction_ms += (time.perf_counter() - t_comp) * 1000.0
+                compacted = True
                 vis_tokens_fed = dense_vis
-                self._estimated_tokens += self._estimate_text_tokens(ts_str) + dense_vis
                 self.silence.on_real_event()
-                if gate_res.is_keyframe:
-                    if self._keyframes_since_compact >= 1:
-                        self._stale_keyframes += 1
-                    self._keyframes_since_compact += 1
+            else:
+                ts_str = format_timestamp(timestamp_s)
+                if gate_res.is_clean:
+                    # Pure text heartbeat: ZERO new media markers -> 100% KV prefix reuse!
+                    self._prompt_history += f"{ts_str}"
+                    self._estimated_tokens += self._estimate_text_tokens(ts_str) + 1
+                    vis_tokens_fed = 0
+                else:
+                    b64_jpeg = encode_frame_jpeg_b64(
+                        resized,
+                        target_size=resized.size,
+                        quality=self.jpeg_quality,
+                    )
+                    if self.provider == "llama_cpp" and self.api_mode == "completion":
+                        img_id = self._next_img_id
+                        self._next_img_id += 1
+                        self._multimodal_data.append(b64_jpeg)
+                        self._prompt_history += f"{ts_str}{self._media_marker}"
+                    else:
+                        self._prompt_history += f"{ts_str}"
+                    vis_tokens_fed = dense_vis
+                    self._estimated_tokens += self._estimate_text_tokens(ts_str) + dense_vis
+                    self.silence.on_real_event()
+                    if gate_res.is_keyframe:
+                        if self._keyframes_since_compact >= 1:
+                            self._stale_keyframes += 1
+                        self._keyframes_since_compact += 1
 
         # Invoke local GGUF / Ollama server
         if self.provider == "ollama":
@@ -1636,6 +1667,7 @@ class LocalGGUFBackend(MacAgentBackend):
             content, stopping_word, kv_len, decode_ms = self._infer_openai_chat(
                 timestamp_s,
                 b64_jpeg=b64_jpeg,
+                append_user_turn=not just_said_continue,
             )
         else:
             content, stopping_word, kv_len, decode_ms = self._infer_llama_completion(
@@ -1654,18 +1686,33 @@ class LocalGGUFBackend(MacAgentBackend):
         )
         action, self._active_zoom_bbox = _resolve_zoom_action_step(action, self._active_zoom_bbox)
 
-        # Canonical DualSilenceController (anti-deadlock <|sleep|> -> 30s <|wait|> when goals remain)
+        # Canonical DualSilenceController (autonomous sleep moves active goal_stack -> completed_goals)
         if mode == "wait":
             trans = self.silence.on_wait_emitted()
             mode = trans.effective_mode
             next_wait_sec = float(trans.next_heartbeat_delay_sec or 0.0)
         elif mode == "sleep":
             trans = self.silence.on_sleep_emitted(awaiting_user_reply=False)
+            if trans.completed_goals:
+                self.completed_goals.extend(trans.completed_goals)
             mode = trans.effective_mode
-            next_wait_sec = float(trans.next_heartbeat_delay_sec or 0.0)
+            next_wait_sec = (
+                0.0
+                if trans.next_heartbeat_delay_sec is None
+                else float(trans.next_heartbeat_delay_sec)
+            )
         else:
-            self.silence.on_real_event()
-            next_wait_sec = self.silence.next_wait_delay_sec
+            if action is not None and action.action_type in (
+                ActionType.TERMINATE.value,
+                ActionType.REFUSE.value,
+            ):
+                self.clear_goals()
+                next_wait_sec = 0.0
+            else:
+                self.silence.on_real_event()
+                next_wait_sec = self.silence.next_wait_delay_sec
+
+        self._just_said = (stop_reason == "closed_block" and mode == "say")
 
         if note_text:
             self._progress_note = note_text
@@ -1797,6 +1844,7 @@ class LocalGGUFBackend(MacAgentBackend):
         else:
             self._prompt_history += header
 
+        self._just_said = False
         self._estimated_tokens += incoming_zoom_tokens
         self.silence.on_real_event()
 
@@ -1859,6 +1907,31 @@ class LocalGGUFBackend(MacAgentBackend):
             coord_config=self.coord_config,
         )
         action, self._active_zoom_bbox = _resolve_zoom_action_step(action, self._active_zoom_bbox)
+        if mode == "wait":
+            trans = self.silence.on_wait_emitted()
+            mode = trans.effective_mode
+            z_next_wait_sec = float(trans.next_heartbeat_delay_sec or 0.0)
+        elif mode == "sleep":
+            trans = self.silence.on_sleep_emitted(awaiting_user_reply=False)
+            if trans.completed_goals:
+                self.completed_goals.extend(trans.completed_goals)
+            mode = trans.effective_mode
+            z_next_wait_sec = (
+                0.0
+                if trans.next_heartbeat_delay_sec is None
+                else float(trans.next_heartbeat_delay_sec)
+            )
+        else:
+            if action is not None and action.action_type in (
+                ActionType.TERMINATE.value,
+                ActionType.REFUSE.value,
+            ):
+                self.clear_goals()
+                z_next_wait_sec = 0.0
+            else:
+                self.silence.on_real_event()
+                z_next_wait_sec = float(BACKOFF_SCHEDULE_SEC[0])
+        self._just_said = (stop_reason == "closed_block" and mode == "say")
         if note_text:
             self._progress_note = note_text
         self._record_assistant_say(raw_text, timestamp_s)
@@ -1907,7 +1980,7 @@ class LocalGGUFBackend(MacAgentBackend):
             vis_tokens_dense=zoom_vis_tokens,
             kv_len=int(self._estimated_tokens),
             decode_ms=float(decode_ms),
-            next_wait_sec=float(BACKOFF_SCHEDULE_SEC[0]),
+            next_wait_sec=float(z_next_wait_sec),
             compaction_ms=float(compaction_ms),
         )
 
@@ -1974,6 +2047,7 @@ class LocalGGUFBackend(MacAgentBackend):
         cleaned = str(text).strip()
         if not cleaned:
             return
+        self._just_said = False
         self._last_timestamp_s = float(timestamp_s)
         had_prior_goal = len(self.goal_stack) > 0
         if had_prior_goal and self._last_image is not None:

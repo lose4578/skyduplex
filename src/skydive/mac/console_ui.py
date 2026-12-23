@@ -410,8 +410,10 @@ def status_model(core: "ConsoleCore", *, compose_detail: str, wait_text: str, no
     if st != "running":
         reason = core.last_end_reason or ""
         if reason:
-            return {"terminate": "Done", "refuse": "Refused"}.get(reason, "Stopped"), ("bad" if reason == "refuse" else "muted"), ""
+            return {"terminate": "Done", "sleep": "Done", "refuse": "Refused"}.get(reason, "Stopped"), ("bad" if reason == "refuse" else "muted"), ""
         return "Idle", "muted", ""
+    if getattr(core.agent, "is_sleeping", False):
+        return "Done · Sleeping", "ok", "Task complete — sleeping at 0 FPS. Type a follow-up task to wake, or click Stop."
     gate = core.gate
     if gate.paused and gate.reason == "composing":
         if compose_detail == "draft":
@@ -1911,10 +1913,10 @@ class ConsoleUI:
         def _apply() -> None:
             self._metrics = metrics
             now = time.monotonic()
-            if tel.mode in ("wait", "sleep"):
+            if tel.mode == "wait":
                 if self._wait_since is None:
                     self._wait_since = now
-                self._next_check = now + wait_s
+                self._next_check = now + wait_s if wait_s < 1e9 else None
             else:
                 self._wait_since = self._next_check = None
             self.timeline.tick(rec, thumb=thumb, hold=hold, error=error, zoom_thumb=zoom_thumb)
@@ -1927,7 +1929,7 @@ class ConsoleUI:
 
     def on_session_end(self, history: Sequence["TickTelemetry"], reason: str) -> None:
         n = self.core.task_count
-        nice = {"terminate": "finished", "refuse": "refused", "stopped: console_stop": "stopped by you", "stopped: esc_double_press": "stopped (Esc Esc)",
+        nice = {"terminate": "finished", "sleep": "finished", "refuse": "refused", "stopped: console_stop": "stopped by you", "stopped: esc_double_press": "stopped (Esc Esc)",
                 "stopped: new_task": "replaced by a new task", "stopped: quit": "console closed"}.get(reason, reason)
 
         def _apply() -> None:

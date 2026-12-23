@@ -84,6 +84,8 @@ def orb_state(core_state: str, label: str, key: str, *, acted_ago_s: Optional[fl
         return "stopping"
     if core_state != "running":
         return "idle"
+    if label.startswith("Done"):
+        return "idle"
     if label.startswith("Paused"):
         return "paused"
     if label == "Held · mouse":

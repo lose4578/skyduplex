@@ -322,6 +322,7 @@ def _run_showcase_session(
                 max_uninterrupted_tokens=int(max_uninterrupted_tokens),
                 model_family=fam,
                 reasoning_effort=eff,
+                allow_autonomous_sleep=False,
             ),
         )
 
@@ -1028,6 +1029,7 @@ def _run_zoom_foveation_sessions(
                     max_uninterrupted_tokens=int(max_uninterrupted_tokens),
                     model_family=fam,
                     reasoning_effort=eff,
+                    allow_autonomous_sleep=False,
                 ),
             )
 

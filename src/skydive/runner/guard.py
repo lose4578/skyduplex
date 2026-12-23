@@ -225,15 +225,22 @@ class SilenceTransition:
     effective_mode: str  # "wait" | "sleep" | "active"
     next_heartbeat_delay_sec: Optional[float]  # None iff sleeping
     overridden_sleep_to_wait: bool = False
+    completed_goals: Tuple[str, ...] = ()
 
 
 class DualSilenceController:
-    """Exponential-backoff `<|wait|>` (`250ms->30s`) + goal-stack-guarded `<|sleep|>` controller."""
+    """Exponential-backoff `<|wait|>` (`250ms->30s`) + autonomous or externally-verified `<|sleep|>` controller."""
 
-    def __init__(self, schedule_sec: Sequence[float] = BACKOFF_SCHEDULE_SEC) -> None:
+    def __init__(
+        self,
+        schedule_sec: Sequence[float] = BACKOFF_SCHEDULE_SEC,
+        *,
+        allow_autonomous_sleep: bool = True,
+    ) -> None:
         if not schedule_sec:
             raise ValueError("schedule_sec must be non-empty")
         self.schedule_sec: Tuple[float, ...] = tuple(float(x) for x in schedule_sec)
+        self.allow_autonomous_sleep: bool = bool(allow_autonomous_sleep)
         self._backoff_idx: int = 0
         self.mode: str = "active"  # "active" | "wait" | "sleep"
         self.goal_stack: List[str] = []
@@ -285,11 +292,15 @@ class DualSilenceController:
     def on_sleep_emitted(self, awaiting_user_reply: bool = False) -> SilenceTransition:
         """Handle model emitting `<|sleep|>`.
 
-        Blueprint §4.3 anti-deadlock rule:
-        - Allowed ONLY when external `goal_stack` is empty OR `awaiting_user_reply=True`.
-        - If active goals remain, override to `30s`-capped `<|wait|>`!
+        - Live autonomous mode (`allow_autonomous_sleep=True`, default): genuinely enters
+          zero-KV `"sleep"` (`next_heartbeat_delay_sec=None`); when `not awaiting_user_reply`,
+          moves active `goal_stack` into `completed_goals` and clears `goal_stack` so stale
+          completed goals never pollute subsequent tasks or compaction.
+        - External-verifier harness mode (`allow_autonomous_sleep=False`): keeps the
+          Blueprint §4.3 anti-deadlock override (`<|sleep|>` -> 30s-capped `<|wait|>`) while
+          external `goal_stack` is non-empty and `not awaiting_user_reply`.
         """
-        if self.has_active_goals and not awaiting_user_reply:
+        if (not self.allow_autonomous_sleep) and self.has_active_goals and not awaiting_user_reply:
             self.mode = "wait"
             self._backoff_idx = len(self.schedule_sec) - 1
             return SilenceTransition(
@@ -297,10 +308,15 @@ class DualSilenceController:
                 next_heartbeat_delay_sec=self.schedule_sec[-1],
                 overridden_sleep_to_wait=True,
             )
+        completed: Tuple[str, ...] = ()
+        if self.allow_autonomous_sleep and not awaiting_user_reply and self.has_active_goals:
+            completed = tuple(self.goal_stack)
+            self.goal_stack.clear()
         self.mode = "sleep"
         self._backoff_idx = 0
         return SilenceTransition(
             effective_mode="sleep",
             next_heartbeat_delay_sec=None,
             overridden_sleep_to_wait=False,
+            completed_goals=completed,
         )

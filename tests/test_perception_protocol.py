@@ -810,13 +810,26 @@ def test_fresh_frame_guard_and_dual_silence_controller() -> None:
     assert tr_sleep.effective_mode == "sleep"
     assert tr_sleep.next_heartbeat_delay_sec is None
     assert tr_sleep.overridden_sleep_to_wait is False
+    assert tr_sleep.completed_goals == ()
 
-    # Non-empty goal stack -> <|sleep|> OVERRIDDEN to 30s-capped <|wait|>!
-    sil.push_goal("Watch the CI build until it finishes.")
-    tr_over = sil.on_sleep_emitted()
+    # Default live autonomous mode (`allow_autonomous_sleep=True`): <|sleep|> completes active goals cleanly!
+    sil.push_goal("Open Safari and check docs.")
+    tr_auto = sil.on_sleep_emitted()
+    assert tr_auto.effective_mode == "sleep"
+    assert tr_auto.next_heartbeat_delay_sec is None
+    assert tr_auto.overridden_sleep_to_wait is False
+    assert tr_auto.completed_goals == ("Open Safari and check docs.",)
+    assert sil.has_active_goals is False
+
+    # External-verifier mode (`allow_autonomous_sleep=False`): non-empty goal stack overrides <|sleep|> -> 30s <|wait|>!
+    sil_ext = DualSilenceController(allow_autonomous_sleep=False)
+    sil_ext.push_goal("Watch the CI build until it finishes.")
+    tr_over = sil_ext.on_sleep_emitted()
     assert tr_over.effective_mode == "wait"
     assert tr_over.next_heartbeat_delay_sec == 30.0
     assert tr_over.overridden_sleep_to_wait is True
+    assert tr_over.completed_goals == ()
+    assert sil_ext.has_active_goals is True
 
 
 def test_sync_compactor_watermarks_and_5_section_s0_reset() -> None:

@@ -327,6 +327,7 @@ class StreamSession:
         self._pre_act_embeds: Optional[torch.Tensor] = None
         self._reported_compaction_count: int = 0
         self._reported_compaction_ms: float = 0.0
+        self._just_said: bool = False
 
     def _consume_compaction_delta(self) -> Tuple[bool, float]:
         """Return ``(compacted, compaction_ms)`` for all compactions since the last reported turn."""
@@ -385,11 +386,20 @@ class StreamSession:
         push_goal: bool = True,
     ) -> None:
         """Inject a streaming user message/goal mid-session (or queue it before the first frame)."""
+        self._just_said = False
         if not self._started:
             self._pending_initial_inputs.append((timestamp_sec, text, bool(push_goal)))
             return
         ts = self._resolve_timestamp(timestamp_sec)
         self._runner.ingest_user_input(ts, text, push_goal=bool(push_goal))
+
+    def complete_goal(self, goal: Optional[str] = None) -> Optional[str]:
+        """Pop a completed goal from the active stack and record it in ``completed_goals``."""
+        return self._runner.complete_goal(goal)
+
+    def clear_goals(self) -> None:
+        """Mark all active goals complete and move them into ``completed_goals``."""
+        self._runner.clear_goals()
 
     def step(
         self,
@@ -427,6 +437,7 @@ class StreamSession:
             self._runner.start_session(timestamp_sec=ts, user_goal=initial_goal)
             self._reported_compaction_count = 0
             self._reported_compaction_ms = 0.0
+            self._just_said = False
             self._started = True
 
             gate_decision, _, _ = self._runner.ingest_frame(
@@ -445,10 +456,18 @@ class StreamSession:
                 self._runner.ingest_user_input(ts, user_input)
         else:
             resuming_open_block = self._runner.open_block is not None
-            if resuming_open_block and user_input is None and not force_keyframe:
-                # Resuming an interrupted `<think>`/`<|say|>` turn (max_tokens / clause_yield):
-                # avoid injecting a new frame/heartbeat mid-block, clobbering active_zoom_bbox,
-                # or double-counting visual tokens from the previous tick.
+            just_said_continue = (
+                self._just_said
+                and user_input is None
+                and not force_keyframe
+                and not is_gop_keyframe
+                and not resuming_open_block
+            )
+            self._just_said = False
+            if (resuming_open_block and user_input is None and not force_keyframe) or just_said_continue:
+                # Resuming an interrupted `<think>`/`<|say|>` turn OR immediately continuing right
+                # after `<|/say|>` so zero-delay `<|/say|><|sleep|>` / `<|/say|><think><|act|>`
+                # transitions are NEVER disrupted by a spurious `<t.t seconds>` / visual tick!
                 gate_decision = None
             else:
                 gate_decision, _, _ = self._runner.ingest_frame(
@@ -478,6 +497,7 @@ class StreamSession:
             temperature=self._temperature,
             on_token=on_token,
         )
+        self._just_said = (out.stop_reason == "closed_block" and out.mode == "say")
 
         think, text, action_text = _extract_turn_fields(out, self._runner.config.coord_config)
         delta_compacted, delta_compaction_ms = self._consume_compaction_delta()
@@ -564,6 +584,7 @@ class StreamSession:
                 crop_img.size[0], crop_img.size[1], preset="default", max_pixels=880 * 32 * 32
             )
         zoom_embeds = self._runner.vit.encode_frame(crop_img, target_size=eff_size)
+        self._just_said = False
         self._runner.ingest_zoom_observation(
             zoom_embeds=zoom_embeds,
             bbox=bbox,
@@ -577,6 +598,7 @@ class StreamSession:
             temperature=self._temperature,
             on_token=on_token,
         )
+        self._just_said = (out.stop_reason == "closed_block" and out.mode == "say")
         think, text, action_text = _extract_turn_fields(out, self._runner.config.coord_config)
         resolved_action = out.parsed_action
         if resolved_action is not None and hasattr(self._runner, "resolve_action_to_global"):

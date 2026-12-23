@@ -895,9 +895,9 @@ def test_yaml_configs_and_end_to_end_cpu_sft_loop(tmp_path: Path, monkeypatch: p
     monkeypatch.delenv("SKY_LOG_DIR", raising=False)
     cfg_4b_def = SFTConfig.from_yaml(cfg_dir / "tier_b_pp_4b_v2.yaml")
     assert cfg_4b_def.model_path == "./checkpoints/sft_v2/tier_b_pp_4b_full/final"
-    assert cfg_4b_def.output_dir == "./checkpoints/sft_v2/tier_b_pp_4b_v2"
-    assert cfg_4b_def.live_log_dir == "./logs/live_tier_b_pp_4b_v2"
-    assert cfg_4b_def.training_manifest == "./data/vit_cache_tier_b_pp_corners/tier_b_pp_4b_v2_manifest.json"
+    assert cfg_4b_def.output_dir == "./checkpoints/sft_v2/tier_b_pp_4b_v2_1"
+    assert cfg_4b_def.live_log_dir == "./logs/live_tier_b_pp_4b_v2_1"
+    assert cfg_4b_def.training_manifest == "./data/vit_cache_tier_b_pp_corners/tier_b_pp_4b_v2_1_manifest.json"
     assert cfg_4b_def.force_corner_anchors is True
 
     monkeypatch.setenv("SKY_OSS_CKPT", "/custom/ckpt")

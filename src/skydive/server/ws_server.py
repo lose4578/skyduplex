@@ -1015,6 +1015,7 @@ class SkyDuplexWSServer:
         session: Any = None
         last_start_msg: Optional[SessionStartMessage] = None
         paused: bool = False
+        sleeping: bool = False
         action_seq_counter: int = 0
         pending_actions: Dict[int, Any] = {}
 
@@ -1049,6 +1050,7 @@ class SkyDuplexWSServer:
 
                     last_start_msg = msg
                     paused = False
+                    sleeping = False
                     action_seq_counter = 0
                     pending_actions.clear()
                     self.active_sessions[session_id] = session
@@ -1094,6 +1096,7 @@ class SkyDuplexWSServer:
                         )
                     elif cmd == "resume":
                         paused = False
+                        sleeping = False
                         kv_len, comp_cnt = self._session_metrics(session)
                         await self._send_msg(
                             ws,
@@ -1126,6 +1129,7 @@ class SkyDuplexWSServer:
                         )
                         self.active_sessions[session_id] = session
                         paused = False
+                        sleeping = False
                         action_seq_counter = 0
                         pending_actions.clear()
                         kv_len, comp_cnt = self._session_metrics(session)
@@ -1187,6 +1191,7 @@ class SkyDuplexWSServer:
                             await asyncio.to_thread(
                                 session.push_user_input, msg.text, msg.timestamp_s
                             )
+                        sleeping = False
                         kv_len, comp_cnt = self._session_metrics(session)
                         await self._send_msg(
                             ws,
@@ -1293,6 +1298,34 @@ class SkyDuplexWSServer:
                             ),
                         )
                         continue
+
+                    if sleeping and not msg.force_keyframe:
+                        kv_len, _ = self._session_metrics(session)
+                        await self._send_msg(
+                            ws,
+                            TurnMessage(
+                                seq=msg.seq,
+                                timestamp_s=float(msg.timestamp_s),
+                                mode="sleep",
+                                stop_reason="sleep",
+                                think="",
+                                text="",
+                                raw_text="",
+                                action=None,
+                                action_text=None,
+                                action_seq=None,
+                                needs_fresh_frame=False,
+                                compacted=False,
+                                vis_tokens_fed=0,
+                                vis_tokens_dense=0,
+                                kv_len=kv_len,
+                                decode_ms=0.0,
+                                compaction_ms=0.0,
+                                next_wait_sec=0.0,
+                            ),
+                        )
+                        continue
+                    sleeping = False
 
                     try:
                         img = decode_frame_b64(msg.data_b64, fmt=msg.format)
@@ -1408,6 +1441,13 @@ class SkyDuplexWSServer:
                             if hasattr(action_obj, "to_dict")
                             else dict(action_obj)
                         )
+                    sleeping = (
+                        mode_out == "sleep"
+                        or (
+                            action_obj is not None
+                            and getattr(action_obj, "action_type", None) in ("terminate", "refuse")
+                        )
+                    )
 
                     await self._send_msg(
                         ws,
@@ -1517,6 +1557,13 @@ class SkyDuplexWSServer:
                             if hasattr(z_action, "to_dict")
                             else dict(z_action)
                         )
+                    sleeping = (
+                        str(z_res.mode) == "sleep"
+                        or (
+                            z_action is not None
+                            and getattr(z_action, "action_type", None) in ("terminate", "refuse")
+                        )
+                    )
 
                     await self._send_msg(
                         ws,

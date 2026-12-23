@@ -92,6 +92,7 @@ class RunnerConfig:
     reasoning_effort: Optional[ReasoningEffort] = None
     temperature: float = 0.0  # greedy default for deterministic evals
     pixel_pregate_max_diff: int = 0  # opt-in conservative static-frame ViT skip (0=off; 2=live inference)
+    allow_autonomous_sleep: bool = True  # True on live sessions; False only for external-verifier eval harnesses
 
     def __post_init__(self) -> None:
         if self.mode not in ("gui", "video"):
@@ -454,7 +455,9 @@ class StatefulSessionRunner:
             max_ledger_entries=self.config.compaction_config.max_ledger_entries,
             coord_config=self.config.coord_config,
         )
-        self.silence = DualSilenceController()
+        self.silence = DualSilenceController(
+            allow_autonomous_sleep=self.config.allow_autonomous_sleep
+        )
         self.compactor = SyncCompactor(self.config.compaction_config)
 
         self.past_key_values: Any = None
@@ -1314,6 +1317,8 @@ class StatefulSessionRunner:
                     silence_transition = self.silence.on_sleep_emitted(
                         awaiting_user_reply=awaiting_user_reply
                     )
+                    if silence_transition.completed_goals:
+                        self.completed_goals.extend(silence_transition.completed_goals)
                     stop_reason = "sleep"
                     mode = silence_transition.effective_mode
                     break
@@ -1459,6 +1464,12 @@ class StatefulSessionRunner:
                 )
             except ValueError:
                 parsed_action = None
+            if parsed_action is not None and parsed_action.action_type in (
+                ActionType.TERMINATE.value,
+                ActionType.REFUSE.value,
+            ):
+                self.clear_goals()
+                self.silence.mode = "sleep"
 
         if generated_ids:
             self.compactor.metrics.record_append_tick(len(generated_ids))
