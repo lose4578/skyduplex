@@ -10,6 +10,7 @@ and `skyduplex_config.json`, and verifies zero missing/unexpected/mismatched key
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 from pathlib import Path
@@ -492,6 +493,7 @@ def _stream_merge_safetensors(
 
         save_file(shard_tensors, str(shard_path), metadata={"format": "pt"})
         del shard_tensors
+        gc.collect()
 
     sorted_weight_map = {k: weight_map[k] for k in sorted(weight_map.keys())}
     index_payload = {
@@ -564,6 +566,7 @@ def _merge_and_save_lora(
             total_size += nbytes
         save_file(shard_tensors, str(shard_path), metadata={"format": "pt"})
         del shard_tensors
+        gc.collect()
 
     sorted_weight_map = {k: weight_map[k] for k in sorted(weight_map.keys())}
     index_payload = {
@@ -603,10 +606,21 @@ def _write_clean_config(
 
     # Zero out MTP layers when no mtp.* tensors are exported so loading reports zero missing keys
     if not has_exported_mtp:
-        if "mtp_num_hidden_layers" in cfg:
-            cfg["mtp_num_hidden_layers"] = 0
-        if isinstance(cfg.get("text_config"), dict) and "mtp_num_hidden_layers" in cfg["text_config"]:
-            cfg["text_config"]["mtp_num_hidden_layers"] = 0
+        for obj in (cfg, cfg.get("text_config")):
+            if not isinstance(obj, dict):
+                continue
+            if "mtp_num_hidden_layers" in obj:
+                obj["mtp_num_hidden_layers"] = 0
+            if "num_mtp_layers" in obj:
+                obj["num_mtp_layers"] = 0
+            if "mtp_layer_types" in obj:
+                obj["mtp_layer_types"] = []
+            mtp_block = obj.get("mtp")
+            if isinstance(mtp_block, dict):
+                if "num_hidden_layers" in mtp_block:
+                    mtp_block["num_hidden_layers"] = 0
+                if "layer_types" in mtp_block:
+                    mtp_block["layer_types"] = []
 
     # Strip any local filesystem path leaked in _name_or_path
     for obj in (cfg, cfg.get("text_config"), cfg.get("vision_config")):
@@ -634,15 +648,36 @@ def _write_clean_generation_config(
     out_dir: Path,
     model_family: ModelFamily,
 ) -> Dict[str, Any]:
-    gen_cfg: Dict[str, Any] = {}
-    for cand in (base_dir / "generation_config.json", sft_dir / "generation_config.json"):
-        if cand.is_file():
-            try:
-                loaded = json.loads(cand.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    gen_cfg.update(loaded)
-            except Exception:
-                pass
+    base_gen: Dict[str, Any] = {}
+    sft_gen: Dict[str, Any] = {}
+    base_path = base_dir / "generation_config.json"
+    sft_path = sft_dir / "generation_config.json"
+    if base_path.is_file():
+        try:
+            loaded = json.loads(base_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                base_gen = loaded
+        except Exception:
+            pass
+    if sft_path.is_file():
+        try:
+            loaded = json.loads(sft_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                sft_gen = loaded
+        except Exception:
+            pass
+
+    # HF Trainer saves a stub `generation_config.json` with `_from_model_config: true` that only
+    # copies `model.config.eos_token_id` (scalar 248044), clobbering the base checkpoint's curated
+    # `[248046, 248044]` EOS list and sampling defaults. Preserve `base_gen` when `sft_gen` is a stub.
+    if sft_gen.get("_from_model_config") and base_gen:
+        gen_cfg = dict(base_gen)
+        for key in ("use_cache", "bos_token_id", "pad_token_id", "eos_token_id"):
+            if key not in gen_cfg and key in sft_gen:
+                gen_cfg[key] = sft_gen[key]
+    else:
+        gen_cfg = dict(base_gen)
+        gen_cfg.update(sft_gen)
 
     gen_cfg.pop("_from_model_config", None)
     if model_family == "qwen3_5":
@@ -651,6 +686,10 @@ def _write_clean_generation_config(
         gen_cfg["bos_token_id"] = 248044
         gen_cfg["use_cache"] = True
     else:
+        eos = gen_cfg.get("eos_token_id")
+        eos_list = eos if isinstance(eos, list) else ([eos] if eos is not None else [])
+        if 248044 in eos_list and 248046 not in eos_list:
+            gen_cfg["eos_token_id"] = [248046] + [int(x) for x in eos_list]
         gen_cfg.setdefault("use_cache", True)
 
     (out_dir / "generation_config.json").write_text(
@@ -658,6 +697,64 @@ def _write_clean_generation_config(
         encoding="utf-8",
     )
     return gen_cfg
+
+
+def _sync_protocol_tokens_into_tokenizer_compat(
+    compat_dir: Path,
+    protocol_tokens: Dict[str, int],
+    model_family: ModelFamily,
+) -> None:
+    """Bind SkyDuplex protocol tokens into Qwen4's `tokenizer-compat/` fallback tokenizer files."""
+    if not compat_dir.is_dir() or not protocol_tokens:
+        return
+
+    tok_json_path = compat_dir / "tokenizer.json"
+    if tok_json_path.is_file():
+        data = json.loads(tok_json_path.read_text(encoding="utf-8"))
+        added = list(data.get("added_tokens") or [])
+        existing_ids = {int(item["id"]) for item in added if isinstance(item, dict) and "id" in item}
+        existing_contents = {str(item["content"]) for item in added if isinstance(item, dict) and "content" in item}
+        for tok, tid in sorted(protocol_tokens.items(), key=lambda kv: int(kv[1])):
+            tid_int = int(tid)
+            if tid_int in existing_ids or tok in existing_contents:
+                continue
+            added.append(
+                {
+                    "id": tid_int,
+                    "content": tok,
+                    "single_word": False,
+                    "lstrip": False,
+                    "rstrip": False,
+                    "normalized": False,
+                    "special": True,
+                }
+            )
+            existing_ids.add(tid_int)
+            existing_contents.add(tok)
+        added.sort(key=lambda item: int(item.get("id", 0)) if isinstance(item, dict) else 0)
+        data["added_tokens"] = added
+        tok_json_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    tok_cfg_path = compat_dir / "tokenizer_config.json"
+    if tok_cfg_path.is_file():
+        raw_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+        cleaned_cfg = _sanitize_tokenizer_config(raw_cfg, model_family=model_family)
+        decoder = dict(cleaned_cfg.get("added_tokens_decoder") or {})
+        for tok, tid in sorted(protocol_tokens.items(), key=lambda kv: int(kv[1])):
+            tid_str = str(int(tid))
+            if tid_str not in decoder:
+                decoder[tid_str] = {
+                    "content": tok,
+                    "lstrip": False,
+                    "normalized": False,
+                    "rstrip": False,
+                    "single_word": False,
+                    "special": True,
+                }
+        cleaned_cfg["added_tokens_decoder"] = dict(
+            sorted(decoder.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0)
+        )
+        tok_cfg_path.write_text(json.dumps(cleaned_cfg, indent=2) + "\n", encoding="utf-8")
 
 
 def _render_model_card(
@@ -854,6 +951,12 @@ def export_hf_checkpoint(
 
     clean_base_id = base_model_id if base_model_id is not None else info["base_model_id"]
     protocol_tokens = info["protocol_tokens"] or _extract_protocol_tokens_from_dir(out_dir)
+    if model_family == "qwen4" and (out_dir / "tokenizer-compat").is_dir():
+        _sync_protocol_tokens_into_tokenizer_compat(
+            out_dir / "tokenizer-compat",
+            protocol_tokens,
+            model_family=model_family,
+        )
     effective_corners = (
         bool(info["force_corner_anchors"])
         if force_corner_anchors is None
@@ -1072,8 +1175,8 @@ def verify_exported_checkpoint(
         try:
             gen_cfg = json.loads(gen_cfg_path.read_text(encoding="utf-8"))
             eos = gen_cfg.get("eos_token_id")
+            eos_list = eos if isinstance(eos, list) else ([eos] if eos is not None else [])
             if model_family == "qwen3_5":
-                eos_list = eos if isinstance(eos, list) else ([eos] if eos is not None else [])
                 if 248046 not in eos_list:
                     errors.append(
                         f"generation_config.json eos_token_id={eos!r} missing 248046 (<|im_end|>)"
@@ -1083,6 +1186,10 @@ def verify_exported_checkpoint(
             else:
                 if eos is None:
                     errors.append("generation_config.json missing eos_token_id")
+                elif 248044 in eos_list and 248046 not in eos_list:
+                    errors.append(
+                        f"generation_config.json eos_token_id={eos!r} missing 248046 (<|im_end|>)"
+                    )
                 else:
                     checks["generation_config"] = "ok"
         except Exception as exc:

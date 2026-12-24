@@ -887,6 +887,107 @@ def test_export_qwen4_custom_files_and_cli_entrypoint(tmp_path: Path, capsys: py
     assert "--sft-checkpoint" in proc.stdout and "--base-model" in proc.stdout
 
 
+def test_export_qwen4_preserves_eos_zeroes_all_mtp_and_syncs_tokenizer_compat(tmp_path: Path) -> None:
+    sft_q4, base_q4 = _build_synthetic_sft_and_base(
+        tmp_path / "q4_real",
+        base_dir_name="Qwen4-35B-A3B",
+        qwen4=True,
+        parent_sft_config=False,
+    )
+    # Mirror real Qwen4-35B-A3B SFT outputs:
+    # 1. config.json has Qwen4-specific num_mtp_layers / mtp_layer_types / mtp.num_hidden_layers
+    sft_cfg = json.loads((sft_q4 / "config.json").read_text(encoding="utf-8"))
+    sft_cfg["text_config"].update(
+        {
+            "num_mtp_layers": 1,
+            "mtp_layer_types": ["indexed_attention"],
+            "mtp": {"hybrid": True, "layer_types": ["full_attention"], "num_hidden_layers": 1},
+        }
+    )
+    (sft_q4 / "config.json").write_text(json.dumps(sft_cfg, indent=2), encoding="utf-8")
+
+    # 2. base has curated [248046, 248044] + sampling params; SFT has HF stub _from_model_config: true with scalar 248044
+    (base_q4 / "generation_config.json").write_text(
+        json.dumps(
+            {
+                "bos_token_id": 248044,
+                "do_sample": True,
+                "eos_token_id": [248046, 248044],
+                "pad_token_id": 248044,
+                "temperature": 1.0,
+                "top_k": 20,
+                "top_p": 0.95,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (sft_q4 / "generation_config.json").write_text(
+        json.dumps({"_from_model_config": True, "bos_token_id": 248044, "eos_token_id": 248044}),
+        encoding="utf-8",
+    )
+
+    # 3. base tokenizer-compat lacks SkyDuplex protocol tokens 248077..248084
+    compat_dir = base_q4 / "tokenizer-compat"
+    (compat_dir / "tokenizer.json").write_text(
+        json.dumps({"version": "1.0", "added_tokens": [{"id": 248076, "content": "<|audio_pad|>", "special": True}]}),
+        encoding="utf-8",
+    )
+    (compat_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "tokenizer_class": "TokenizersBackend",
+                "is_local": True,
+                "added_tokens_decoder": {
+                    "248076": {"content": "<|audio_pad|>", "special": True},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_q4 = tmp_path / "q4_real_export"
+    summary = export_hf_checkpoint(
+        sft_q4,
+        base_q4,
+        out_q4,
+        default_reasoning_effort="low",
+        verify=True,
+        verify_load_model=False,
+    )
+    assert summary["verification"]["passed"] is True
+
+    # 1. All Qwen4 MTP fields zeroed cleanly
+    exp_cfg = json.loads((out_q4 / "config.json").read_text(encoding="utf-8"))
+    tc = exp_cfg["text_config"]
+    assert tc["mtp_num_hidden_layers"] == 0
+    assert tc["num_mtp_layers"] == 0
+    assert tc["mtp_layer_types"] == []
+    assert tc["mtp"]["num_hidden_layers"] == 0
+    assert tc["mtp"]["layer_types"] == []
+
+    # 2. Base curated generation_config preserved (not clobbered by _from_model_config stub)
+    exp_gen = json.loads((out_q4 / "generation_config.json").read_text(encoding="utf-8"))
+    assert exp_gen["eos_token_id"] == [248046, 248044]
+    assert exp_gen["temperature"] == 1.0
+    assert exp_gen["top_p"] == 0.95
+    assert "_from_model_config" not in exp_gen
+
+    # 3. tokenizer-compat synced with exact protocol tokens 248077..248084 & sanitized
+    compat_tj = json.loads((out_q4 / "tokenizer-compat" / "tokenizer.json").read_text(encoding="utf-8"))
+    compat_by_id = {int(t["id"]): t["content"] for t in compat_tj["added_tokens"]}
+    for idx, tok in enumerate(PROTOCOL_TOKENS):
+        assert compat_by_id[248077 + idx] == tok
+    compat_tc = json.loads((out_q4 / "tokenizer-compat" / "tokenizer_config.json").read_text(encoding="utf-8"))
+    assert "is_local" not in compat_tc
+    for idx, tok in enumerate(PROTOCOL_TOKENS):
+        assert compat_tc["added_tokens_decoder"][str(248077 + idx)]["content"] == tok
+
+    # 4. Verifier rejects Qwen4 248044-only generation_config missing 248046
+    (out_q4 / "generation_config.json").write_text(json.dumps({"eos_token_id": 248044}), encoding="utf-8")
+    with pytest.raises(ValueError, match="248046"):
+        verify_exported_checkpoint(out_q4, check_tensors=False, load_model_check=False)
+
+
 def test_batch0_eval_proactive_onset_uses_smart_resize_low_res() -> None:
     """Verify `evaluate_proactive_onset_timing(grid_hw=None)` uses `smart_resize_128x32(..., preset='low_res')`."""
     tok = _DummyTokenizer()
