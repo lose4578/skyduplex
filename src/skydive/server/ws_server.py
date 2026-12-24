@@ -19,7 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -847,8 +847,13 @@ class SkyDuplexWSServer:
 
     async def _start_websockets_pkg(self, websockets_mod: Any) -> None:
         # Support both websockets>=13 (`websockets.asyncio.server`) and legacy `websockets.serve`.
-        asyncio_server = getattr(getattr(websockets_mod, "asyncio", None), "server", None)
-        if asyncio_server is not None and hasattr(asyncio_server, "serve"):
+        # The top-level package lazily exposes submodules. Attribute checks on a fresh import
+        # can otherwise select the legacy callback signature for a modern asyncio server.
+        try:
+            from websockets.asyncio import server as asyncio_server
+        except ImportError:
+            asyncio_server = None
+        if asyncio_server is not None:
             def _proc_v13(connection: Any, request: Any) -> Any:
                 hdrs = {k.lower(): v for k, v in request.headers.items()}
                 early = self._process_http_request(request.path, hdrs)
@@ -999,6 +1004,14 @@ class SkyDuplexWSServer:
                 pass
 
     @staticmethod
+    def _supports_action_feedback(session: Any) -> bool:
+        # Legacy SGLang sessions implement a receipt logger but never feed the model.
+        return (
+            getattr(session, "supports_action_feedback", False) is True
+            and callable(getattr(session, "record_action_result", None))
+        )
+
+    @staticmethod
     def _session_metrics(session: Any) -> Tuple[int, int]:
         if session is None:
             return 0, 0
@@ -1017,6 +1030,7 @@ class SkyDuplexWSServer:
         paused: bool = False
         sleeping: bool = False
         action_seq_counter: int = 0
+        last_user_input_seq: int = 0
         pending_actions: Dict[int, Any] = {}
 
         try:
@@ -1052,6 +1066,7 @@ class SkyDuplexWSServer:
                     paused = False
                     sleeping = False
                     action_seq_counter = 0
+                    last_user_input_seq = 0
                     pending_actions.clear()
                     self.active_sessions[session_id] = session
                     rec_size = [int(grid_hw[1]) * 32, int(grid_hw[0]) * 32]
@@ -1064,6 +1079,7 @@ class SkyDuplexWSServer:
                             grid_hw=grid_hw,
                             recommended_size=rec_size,
                             protocol_version=PROTOCOL_VERSION,
+                            action_feedback=self._supports_action_feedback(session),
                         ),
                     )
                     continue
@@ -1131,6 +1147,7 @@ class SkyDuplexWSServer:
                         paused = False
                         sleeping = False
                         action_seq_counter = 0
+                        last_user_input_seq = 0
                         pending_actions.clear()
                         kv_len, comp_cnt = self._session_metrics(session)
                         await self._send_msg(
@@ -1191,6 +1208,8 @@ class SkyDuplexWSServer:
                             await asyncio.to_thread(
                                 session.push_user_input, msg.text, msg.timestamp_s
                             )
+                        # A fresh frame for a previous goal may still be in flight.
+                        last_user_input_seq = action_seq_counter
                         sleeping = False
                         kv_len, comp_cnt = self._session_metrics(session)
                         await self._send_msg(
@@ -1210,19 +1229,35 @@ class SkyDuplexWSServer:
 
                 # 5. action_result -> status
                 if isinstance(msg, ActionResultMessage):
-                    if hasattr(session, "record_action_result") and callable(session.record_action_result):
-                        session.record_action_result(
-                            msg.action_seq,
-                            msg.timestamp_s,
-                            msg.dispatched,
-                            msg.error,
-                        )
+                    record = getattr(session, "record_action_result", None)
+                    supported = self._supports_action_feedback(session)
+                    queued = False
+                    if callable(record):
+                        extra = {"feedback": msg.feedback} if supported else {}
+                        lock = self._inference_lock if self.config.engine == "transformers" else nullcontext()
+                        try:
+                            async with lock:
+                                queued = await asyncio.to_thread(
+                                    record, msg.action_seq, msg.timestamp_s, msg.dispatched, msg.error, **extra
+                                )
+                        except Exception:
+                            await self._send_msg(
+                                ws, ErrorMessage(code="action_result_error", message="Action receipt failed.")
+                            )
+                            continue
+                    if not supported:
+                        outcome = "Model feedback unsupported"
+                    elif queued:
+                        outcome = "Model feedback queued"
+                        sleeping = False
+                    else:
+                        outcome = "No model feedback queued"
                     kv_len, comp_cnt = self._session_metrics(session)
                     await self._send_msg(
                         ws,
                         StatusMessage(
                             state="paused" if paused else "running",
-                            message=f"Action result recorded for action_seq={msg.action_seq}.",
+                            message=f"{outcome} for action_seq={msg.action_seq}.",
                             kv_len=kv_len,
                             compaction_count=comp_cnt,
                         ),
@@ -1248,22 +1283,16 @@ class SkyDuplexWSServer:
                         continue
 
                     try:
-                        if self.config.engine == "transformers":
-                            async with self._inference_lock:
-                                gdec = await asyncio.to_thread(
-                                    session.verify_and_ack,
-                                    action,
-                                    fresh_img,
-                                    msg.timestamp_s,
-                                    user_input_pending=msg.user_input_pending,
-                                )
-                        else:
+                        options = {"action_seq": msg.action_seq} if self._supports_action_feedback(session) else {}
+                        lock = self._inference_lock if self.config.engine == "transformers" else nullcontext()
+                        async with lock:
                             gdec = await asyncio.to_thread(
                                 session.verify_and_ack,
                                 action,
                                 fresh_img,
                                 msg.timestamp_s,
-                                user_input_pending=msg.user_input_pending,
+                                user_input_pending=msg.user_input_pending or msg.action_seq <= last_user_input_seq,
+                                **options,
                             )
                         status_str = (
                             gdec.status.value if hasattr(gdec.status, "value") else str(gdec.status)
@@ -1430,6 +1459,7 @@ class SkyDuplexWSServer:
                     action_seq: Optional[int] = None
                     needs_fresh_frame = False
                     if action_obj is not None:
+                        pending_actions.clear()
                         action_seq_counter += 1
                         action_seq = action_seq_counter
                         atype = getattr(action_obj, "action_type", None)
@@ -1546,6 +1576,7 @@ class SkyDuplexWSServer:
                     z_action_seq: Optional[int] = None
                     z_needs_fresh = False
                     if z_action is not None:
+                        pending_actions.clear()
                         action_seq_counter += 1
                         z_action_seq = action_seq_counter
                         z_atype = getattr(z_action, "action_type", None)

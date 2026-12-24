@@ -11,7 +11,10 @@ import base64
 from dataclasses import dataclass, field, fields
 import io
 import json
+import math
 from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple, Type, Union
+
+from skydive.protocol.feedback import format_action_feedback, sanitize_action_error, sanitize_action_feedback
 
 PROTOCOL_VERSION: int = 1
 
@@ -142,13 +145,23 @@ class ActionResultMessage(_BaseMessage):
     timestamp_s: float
     dispatched: bool
     error: Optional[str] = None
+    feedback: Optional[Dict[str, str]] = None
 
     def __post_init__(self) -> None:
-        self.action_seq = int(self.action_seq)
+        if type(self.action_seq) is not int or not 0 < self.action_seq < 2**63:
+            raise ProtocolError("Expected a positive integer action sequence")
         self.timestamp_s = float(self.timestamp_s)
-        self.dispatched = bool(self.dispatched)
-        if self.error is not None:
-            self.error = str(self.error)
+        if not math.isfinite(self.timestamp_s) or self.timestamp_s < 0:
+            raise ProtocolError("Expected a non-negative, finite receipt timestamp")
+        if not isinstance(self.dispatched, bool):
+            raise ProtocolError("Expected a boolean dispatched field")
+        self.error = sanitize_action_error(self.error)
+        if self.feedback is not None:
+            self.feedback = sanitize_action_feedback(self.feedback)
+            if self.feedback is None or not format_action_feedback(
+                self.action_seq, self.dispatched, self.error, self.feedback
+            ):
+                raise ProtocolError("Invalid action feedback kind, fields or cell address")
 
 
 @dataclass
@@ -219,6 +232,7 @@ class SessionReadyMessage(_BaseMessage):
     grid_hw: List[int]
     recommended_size: List[int]
     protocol_version: int = PROTOCOL_VERSION
+    action_feedback: bool = False
 
     def __post_init__(self) -> None:
         self.session_id = str(self.session_id)
@@ -227,6 +241,7 @@ class SessionReadyMessage(_BaseMessage):
         self.grid_hw = [int(self.grid_hw[0]), int(self.grid_hw[1])]
         self.recommended_size = [int(self.recommended_size[0]), int(self.recommended_size[1])]
         self.protocol_version = int(self.protocol_version)
+        self.action_feedback = self.action_feedback is True
 
 
 @dataclass

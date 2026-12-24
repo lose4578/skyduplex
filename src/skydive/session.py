@@ -28,6 +28,7 @@ from skydive.protocol.effort import (
     normalize_reasoning_effort,
     validate_effort_for_model_family,
 )
+from skydive.protocol.feedback import ActionFeedbackState
 from skydive.protocol.ir import ActionStep, ActionType
 from skydive.protocol.tokens import (
     ACT_END,
@@ -300,6 +301,8 @@ def _iter_video_frames(
 class StreamSession:
     """Context-managed stateful full-duplex streaming session wrapping :class:`StatefulSessionRunner`."""
 
+    supports_action_feedback = True
+
     def __init__(
         self,
         runner: StatefulSessionRunner,
@@ -320,6 +323,7 @@ class StreamSession:
         self._start_monotonic: Optional[float] = None
         self._last_timestamp_sec: float = 0.0
         self._pending_initial_inputs: List[Tuple[Optional[float], str, bool]] = []
+        self._action_feedback = ActionFeedbackState()
 
         self.cum_vis_fed: int = 0
         self.cum_vis_dense: int = 0
@@ -387,18 +391,42 @@ class StreamSession:
     ) -> None:
         """Inject a streaming user message/goal mid-session (or queue it before the first frame)."""
         self._just_said = False
+        self._action_feedback.invalidate()
         if not self._started:
             self._pending_initial_inputs.append((timestamp_sec, text, bool(push_goal)))
             return
         ts = self._resolve_timestamp(timestamp_sec)
         self._runner.ingest_user_input(ts, text, push_goal=bool(push_goal))
 
+    def record_action_result(
+        self,
+        action_seq: int,
+        timestamp_s: float,
+        dispatched: bool,
+        error: Optional[str] = None,
+        feedback: Optional[dict[str, str]] = None,
+    ) -> bool:
+        """Return whether a verified receipt queued an observation for the next decode."""
+        if not self._started or self._closed:
+            return False
+        return self._action_feedback.record(action_seq, timestamp_s, dispatched, error, feedback)
+
+    def _flush_action_feedback(self, timestamp_sec: float) -> None:
+        # Frame ingestion may compact the prefix. Append observations after that rebuild.
+        for text in self._action_feedback.pending:
+            self._runner.ingest_action_feedback(timestamp_sec, text)
+        self._action_feedback.pending.clear()
+
     def complete_goal(self, goal: Optional[str] = None) -> Optional[str]:
         """Pop a completed goal from the active stack and record it in ``completed_goals``."""
-        return self._runner.complete_goal(goal)
+        completed = self._runner.complete_goal(goal)
+        if completed is not None:
+            self._action_feedback.invalidate()
+        return completed
 
     def clear_goals(self) -> None:
         """Mark all active goals complete and move them into ``completed_goals``."""
+        self._action_feedback.invalidate()
         self._runner.clear_goals()
 
     def step(
@@ -416,6 +444,8 @@ class StreamSession:
         """Ingest one frame, optional user input, and decode one full-duplex micro-turn."""
         img = _normalize_image_input(frame)
         ts = self._resolve_timestamp(timestamp_sec)
+        if user_input is not None:
+            self._action_feedback.invalidate()
 
         gate_decision: Optional[GateDecision] = None
 
@@ -492,12 +522,15 @@ class StreamSession:
         else:
             self._pre_act_embeds = None
 
+        self._flush_action_feedback(ts)
         out = self._runner.decode_micro_turn(
             external_event_pending=external_event_pending,
             temperature=self._temperature,
             on_token=on_token,
         )
         self._just_said = (out.stop_reason == "closed_block" and out.mode == "say")
+        if out.mode in ("act", "sleep") or out.parsed_action is not None:
+            self._action_feedback.invalidate()
         if out.mode == "act" and out.parsed_action is None:
             self._runner.reject_invalid_action(out, ts)
 
@@ -596,12 +629,15 @@ class StreamSession:
         )
         self.cum_vis_fed += int(zoom_embeds.shape[0] * zoom_embeds.shape[1])
 
+        self._flush_action_feedback(ts)
         out = self._runner.decode_micro_turn(
             external_event_pending=external_event_pending,
             temperature=self._temperature,
             on_token=on_token,
         )
         self._just_said = (out.stop_reason == "closed_block" and out.mode == "say")
+        if out.mode in ("act", "sleep") or out.parsed_action is not None:
+            self._action_feedback.invalidate()
         if out.mode == "act" and out.parsed_action is None:
             self._runner.reject_invalid_action(out, ts)
         think, text, action_text = _extract_turn_fields(out, self._runner.config.coord_config)
@@ -658,6 +694,7 @@ class StreamSession:
         *,
         user_input_pending: bool = False,
         pixel_changed_override: Optional[bool] = None,
+        action_seq: Optional[int] = None,
     ) -> GuardDecision:
         """Run the ``+16.7ms`` fresh-frame dispatch guard using auto-captured ``pre_act_embeds`` and ingest the ack."""
         img = _normalize_image_input(fresh_frame)
@@ -673,6 +710,9 @@ class StreamSession:
         if fresh_gate is not None:
             self._last_gate_decision = fresh_gate
             self._record_vis_accounting(fresh_gate)
+        self._action_feedback.on_guard(
+            gdec.ack_id if action_seq is None else action_seq, ts, gdec.dispatched
+        )
         return gdec
 
     def compact(self, *, reason: str = "manual_compact") -> bool:

@@ -321,6 +321,7 @@ class SessionRecorder:
             "text": tel.text,
             "raw_text": turn.raw_text,
             "action_text": tel.action_text,
+            "action_seq": (getattr(turn, "action_seq", None) or tel.tick + 1) if turn.action else None,
             "action_parse_failed": bool(tel.action_text and turn.action is None),
             "action": action,
             "outcome": outcome,
@@ -349,6 +350,8 @@ class SessionRecorder:
             "frame": frame_rel,
             "frame_size": model_size,
         }
+        if getattr(event, "verification", None):
+            record["verification"] = event.verification
         zbbox = getattr(event, "zoom_bbox", None)
         zcrop = getattr(event, "zoom_crop", None)
         if zbbox is not None or zcrop is not None:
@@ -745,7 +748,7 @@ details summary { cursor:pointer; color:var(--muted); }
       act.append(el("pre", { textContent: t.action_text || "" }));
       const tb = el("table", { className: "kv" }); const a = t.action || {};
       kvRows(tb, [
-        ["type", a.type], ["label", a.label], ["normalized", a.norm ? a.norm.map((v) => v.toFixed(4)).join(", ") : null],
+        ["action #", t.action_seq], ["type", a.type], ["label", a.label], ["normalized", a.norm ? a.norm.map((v) => v.toFixed(4)).join(", ") : null],
         ["screen point (pt)", fmtPt(a.logical_point)], ["screen end (pt)", fmtPt(a.logical_end_point)],
         ["frame point (px)", fmtPt(a.frame_point)], ["guard", t.guard_status], ["guard cos dist", t.guard ? t.guard.max_target_cos_dist : null],
         ["zoom region", a.norm_bbox ? a.norm_bbox.map((v) => Math.round(v * 1000)).join(", ") : null],
@@ -753,6 +756,17 @@ details summary { cursor:pointer; color:var(--muted); }
         ["dispatched", t.dispatched], ["dry run", t.dry_run], ["error", t.execution_error], ["parse failed", t.action_parse_failed ? "yes (action text not parseable)" : null],
       ]); act.append(tb);
     } else act.append(el("span", { className: "meta", textContent: "no action this tick" }));
+    if (t.verification) {
+      const v = t.verification, tb = el("table", { className: "kv" });
+      const describe = (o) => o && [o.kind, o.current && "current " + o.current, o.target && "target " + o.target].filter(Boolean).join(" · ");
+      kvRows(tb, [
+        ["previous action #", v.source_action_seq], ["observation", describe(v.observation)],
+        ["feedback sent", v.sent], ["full frame requested", v.force_keyframe],
+        ["before input", describe(v.pre_input)], ["editor verified", v.editor_verified],
+        ["blocked", v.blocked], ["failure", v.failure],
+      ]);
+      act.append(tb);
+    }
 
     const out = $("output"); out.replaceChildren();
     if (t.think) out.append(el("div", { className: "meta", textContent: "think" }), el("pre", { textContent: t.think }));

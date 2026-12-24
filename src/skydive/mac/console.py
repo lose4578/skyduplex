@@ -321,9 +321,7 @@ class GatedController(MacInputController):
     Keyboard actions while the console is the active app: :meth:`pre_dispatch_block_reason`
     (called by the agent *before* the fresh-frame guard) first hands focus back to the app the
     agent works in (``reclaim_focus``); if the console still has focus, the action is held via the
-    guard, so the model gets ``rejected: user_input_pending`` instead of ``dispatched`` followed
-    by a silent last-moment block (the llama.cpp / PyTorch backends drop ``report_action_result``
-    errors).
+    guard, so the model gets ``rejected: user_input_pending`` before any attempt to type.
     """
 
     def __init__(self, *args: Any, gate: DispatchGate, **kw: Any) -> None:
@@ -612,8 +610,8 @@ class TaskScopedBackend(MacAgentBackend):
     fresh-frame encode (~1-1.5 s on Apple GPUs) is deferred: :meth:`verify_action` returns
     "dispatched" at once, the click goes out, and the real ``verify_action`` (encode + ack into
     the model's context) runs on the next backend call -- in the console that is
-    :meth:`ConsoleAgent.run_tick`, right before the next capture (``report_action_result`` only
-    flushes, as a forced reject, when the action was *not* dispatched) -- so the model's context
+    :meth:`ConsoleAgent.run_tick`, right before the next capture. Feedback-aware sessions receive
+    the guard decision before the OS receipt, even on failure, so the model's context
     gets the same ack and fresh frame before the next frame, just after the click (and after the
     tick event that draws it) instead of before it."""
 
@@ -622,6 +620,7 @@ class TaskScopedBackend(MacAgentBackend):
     def __init__(self, inner: MacAgentBackend) -> None:
         self.wrapped_backend = inner
         self._pending_guard: Optional[Tuple[ActionStep, int, Optional[Image.Image], Image.Image, float]] = None
+        self._pending_success: Optional[float] = None
         self.deferred_guards = 0
 
     @property
@@ -642,6 +641,7 @@ class TaskScopedBackend(MacAgentBackend):
     def flush_guard(self, *, force_reject: bool = False) -> None:
         """Run a deferred guard (encode the fresh frame, ingest the ack into model context)."""
         pending, self._pending_guard = self._pending_guard, None
+        success_ts, self._pending_success = self._pending_success, None
         if pending is None:
             return
         action, seq, pre, fresh, ts = pending
@@ -656,9 +656,12 @@ class TaskScopedBackend(MacAgentBackend):
             )
         finally:
             guard.tau_target_changed = saved
+        if success_ts is not None:
+            self.wrapped_backend.report_action_result(seq, success_ts, dispatched=True)
 
     def connect(self, goal: Optional[str], mode: str = "gui", screen_info: Optional[Dict[str, Any]] = None, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
         self._pending_guard = None  # a new session: the old ack has nowhere to go
+        self._pending_success = None
         return self.wrapped_backend.connect(goal, mode=mode, screen_info=screen_info, reasoning_effort=reasoning_effort)
 
     def step_frame(self, image: Image.Image, timestamp_s: float, *, force_keyframe: bool = False, on_token: Optional[Callable[[str, str], None]] = None) -> BackendTurn:
@@ -718,9 +721,27 @@ class TaskScopedBackend(MacAgentBackend):
         # A dispatched click keeps its deferred guard pending: it is flushed by the next backend
         # call or, in the console, right before the next capture (ConsoleAgent.run_tick), so the
         # ~1 s re-encode no longer delays the tick event that draws the click on screen.
-        if not dispatched:
+        pending = self._pending_guard
+        if pending is not None and pending[1] != action_seq:
+            return  # A stale receipt must not flush or cancel another action.
+        session = getattr(self.wrapped_backend, "_session", None)
+        if pending is not None and getattr(session, "supports_action_feedback", False) is True:
+            if self._pending_success is not None:
+                return
+            if dispatched:
+                self._pending_success = timestamp_s
+                return
+            # Approval at the decision boundary and failure at the OS are separate facts.
+            # A dry run or a safety stop, however, must not be encoded as a real action.
+            self.flush_guard(force_reject=not error or error.startswith("rejected:") or error == "dispatched")
+        elif not dispatched:
             self.flush_guard(force_reject=True)
         self.wrapped_backend.report_action_result(action_seq, timestamp_s, dispatched=dispatched, error=error)
+
+    def report_feedback(self, action_seq: int, timestamp_s: float, feedback: Dict[str, Any]) -> bool:
+        self.flush_guard()
+        report = getattr(self.wrapped_backend, "report_feedback", None)
+        return bool(report and report(action_seq, timestamp_s, feedback))
 
     def compact(self) -> None:
         self.flush_guard()
@@ -780,6 +801,7 @@ class ConsoleAgent(MacDesktopAgent):
                 continue
             self._log(f"[USER t={timestamp_s:.1f}s] {text}")
             self._notify("on_user_input", text, timestamp_s)
+            self.verifier.reset(text)
             self.backend.send_user_input(text, timestamp_s)
         return super().run_tick(tick_idx, timestamp_s, interactive_stdin=interactive_stdin, force_keyframe=force_keyframe)
 
@@ -966,6 +988,7 @@ class ConsoleCore:
         try:
             history = self.agent.run(
                 goal=goal_with_hint(goal, self.task_hint),
+                verification_goal=goal,
                 max_ticks=self.max_ticks,
                 interactive_stdin=False,
                 hibernate_on_sleep=True,

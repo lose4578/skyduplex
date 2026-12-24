@@ -514,6 +514,9 @@ class MacInputController:
         self.safety_monitor = safety_monitor
         self.drag_steps = max(2, int(drag_steps))
         self.event_delay_s = max(0.0, float(event_delay_s))
+        # Bound only while the agent is dispatching a real action. Run after any console
+        # approvals/delays and again between the two halves of click-and-type.
+        self.input_guard: Optional[Callable[[ActionStep], Optional[str]]] = None
         # Human-like click timing: let the target see the pointer arrive (hover / tracking areas)
         # before the press, and keep the button down briefly. Chromium/Electron apps (e.g. DingTalk)
         # can drop a move+down+up burst posted in the same instant.
@@ -617,6 +620,12 @@ class MacInputController:
         keyboard focus to the target (and not onto its own input box). Raising aborts the keys."""
         return None
 
+    def _check_input(self, step: ActionStep) -> None:
+        if self.input_guard is not None:
+            reason = self.input_guard(step)
+            if reason:
+                raise RuntimeError(f"blocked: {reason}")
+
     def _execute_quartz(
         self,
         step: ActionStep,
@@ -714,6 +723,7 @@ class MacInputController:
             self._quartz_mouse_event(ev_ldown, pt[0], pt[1], btn_left, click_state=1)
             self._quartz_mouse_event(ev_lup, pt[0], pt[1], btn_left, click_state=1)
             self.after_click_before_keys(step)
+            self._check_input(step)
             # macOS select-all is Cmd+A, then Backspace, then Unicode text
             self._quartz_key_event(MACOS_KEYCODES["a"], flags=_FLAG_COMMAND)
             self._quartz_key_event(MACOS_KEYCODES["backspace"])
@@ -726,6 +736,7 @@ class MacInputController:
             self._quartz_mouse_event(ev_ldown, pt[0], pt[1], btn_left, click_state=1)
             self._quartz_mouse_event(ev_lup, pt[0], pt[1], btn_left, click_state=1)
             self.after_click_before_keys(step)
+            self._check_input(step)
             val = str(step.params.get("value", step.params.get("text", "")))
             if val:
                 self._quartz_type_unicode(val)
@@ -804,6 +815,7 @@ class MacInputController:
             assert pt is not None
             pg.click(*_rec(pt))
             self.after_click_before_keys(step)
+            self._check_input(step)
             select_all_mod = "command" if self._platform == "darwin" else "ctrl"
             pg.hotkey(select_all_mod, "a")
             pg.press("backspace")
@@ -814,6 +826,7 @@ class MacInputController:
             assert pt is not None
             pg.click(*_rec(pt))
             self.after_click_before_keys(step)
+            self._check_input(step)
             val = str(step.params.get("value", step.params.get("text", "")))
             if val:
                 pg.write(val, interval=0.01)
@@ -856,6 +869,7 @@ class MacInputController:
             )
 
         try:
+            self._check_input(step)
             if self.uses_quartz:
                 self._execute_quartz(step, pt, end_pt)
             else:
@@ -868,7 +882,7 @@ class MacInputController:
                 logical_point=pt,
                 logical_end_point=end_pt,
                 description=desc,
-                error=str(exc),
+                error=str(exc) or "execution_failed",
             )
 
         return ActionExecutionResult(

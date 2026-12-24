@@ -51,6 +51,12 @@ from skydive.protocol.effort import (
     normalize_reasoning_effort,
     validate_effort_for_model_family,
 )
+from skydive.protocol.feedback import (
+    ActionFeedbackState,
+    format_action_feedback,
+    sanitize_action_error,
+    sanitize_action_feedback,
+)
 from skydive.protocol.ir import ActionStep, ActionType, CoordConfig, map_zoom_to_global, parse_action_text
 from skydive.protocol.rendering import (
     DEFAULT_GUI_SYSTEM_PROMPT,
@@ -344,6 +350,10 @@ class MacAgentBackend(ABC):
         error: Optional[str] = None,
     ) -> None:
         """Report local OS execution result back to the session backend."""
+
+    def report_feedback(self, action_seq: int, timestamp_s: float, feedback: Dict[str, Any]) -> bool:
+        """Report a later observation about a dispatched action if this backend supports it."""
+        return False
 
     def step_zoom(
         self,
@@ -651,6 +661,7 @@ class WebSocketBackend(MacAgentBackend):
     ) -> Dict[str, Any]:
         self.close()
         self._seq = 0
+        self.session_info = {}
         self._ws = self._open_socket()
 
         if reasoning_effort is not None:
@@ -894,9 +905,26 @@ class WebSocketBackend(MacAgentBackend):
                 "action_seq": int(action_seq),
                 "timestamp_s": float(timestamp_s),
                 "dispatched": bool(dispatched),
-                "error": error,
+                "error": sanitize_action_error(error) if not dispatched else None,
             }
         )
+
+    def report_feedback(self, action_seq: int, timestamp_s: float, feedback: Dict[str, Any]) -> bool:
+        if self._ws is None or self.session_info.get("action_feedback") is not True:
+            return False
+        clean = sanitize_action_feedback(feedback)
+        if not clean or not format_action_feedback(action_seq, True, feedback=clean):
+            return False
+        self._send_json(
+            {
+                "type": "action_result",
+                "action_seq": int(action_seq),
+                "timestamp_s": float(timestamp_s),
+                "dispatched": True,
+                "feedback": clean,
+            }
+        )
+        return True
 
     def send_control(self, cmd: Literal["pause", "resume", "stop", "reset", "compact"]) -> None:
         self._send_json({"type": "control", "cmd": cmd})
@@ -1145,6 +1173,7 @@ class LocalGGUFBackend(MacAgentBackend):
         self._next_img_id: int = 1
         self._next_action_seq: int = 1
         self._next_ack_id: int = 1
+        self._action_feedback = ActionFeedbackState()
         self._estimated_tokens: int = 0
         self._stale_keyframes: int = 0
         self._keyframes_since_compact: int = 0
@@ -1167,6 +1196,7 @@ class LocalGGUFBackend(MacAgentBackend):
 
     def clear_goals(self) -> None:
         """Mark all active goals complete and move them into ``completed_goals``."""
+        self._action_feedback.invalidate()
         self.completed_goals.extend(self.silence.goal_stack)
         self.silence.clear_goals()
         self.silence.mode = "sleep"
@@ -1377,6 +1407,7 @@ class LocalGGUFBackend(MacAgentBackend):
         self._next_img_id = 1
         self._next_action_seq = 1
         self._next_ack_id = 1
+        self._action_feedback = ActionFeedbackState()
         self._stale_keyframes = 0
         self._keyframes_since_compact = 0
         self.compaction_count = 0
@@ -1694,6 +1725,7 @@ class LocalGGUFBackend(MacAgentBackend):
                             self._stale_keyframes += 1
                         self._keyframes_since_compact += 1
 
+        self._flush_feedback(timestamp_s)
         # Invoke local GGUF / Ollama server
         if self.provider == "ollama":
             content, stopping_word, kv_len, decode_ms = self._infer_ollama_generate(
@@ -1795,6 +1827,8 @@ class LocalGGUFBackend(MacAgentBackend):
         if mode == "act" and action is None:
             self._reject_invalid_action(raw_text, action_text or "", timestamp_s)
 
+        if mode in ("act", "sleep") or action is not None:
+            self._action_feedback.invalidate()
         action_seq: Optional[int] = None
         if action is not None:
             action_seq = self._next_action_seq
@@ -1897,6 +1931,7 @@ class LocalGGUFBackend(MacAgentBackend):
         self._just_said = False
         self._estimated_tokens += incoming_zoom_tokens
         self.silence.on_real_event()
+        self._flush_feedback(timestamp_s)
 
         if self.provider == "ollama":
             content, stopping_word, kv_len, decode_ms = self._infer_ollama_generate(
@@ -2021,6 +2056,8 @@ class LocalGGUFBackend(MacAgentBackend):
         if mode == "act" and action is None:
             self._reject_invalid_action(raw_text, action_text or "", timestamp_s)
 
+        if mode in ("act", "sleep") or action is not None:
+            self._action_feedback.invalidate()
         action_seq: Optional[int] = None
         if action is not None:
             action_seq = self._next_action_seq
@@ -2086,7 +2123,6 @@ class LocalGGUFBackend(MacAgentBackend):
         *,
         user_input_pending: bool = False,
     ) -> BackendGuardResult:
-        del action_seq
         ack_id = self._next_ack_id
         self._next_ack_id += 1
 
@@ -2109,6 +2145,7 @@ class LocalGGUFBackend(MacAgentBackend):
 
         action_text = action.render_action_text(self.coord_config, wrap_tags=False)
         self._append_ack(ack_id, status, action_text, timestamp_s)
+        self._action_feedback.on_guard(action_seq, timestamp_s, status == AckStatus.DISPATCHED)
 
         if status == AckStatus.REJECTED_TARGET_CHANGED:
             # Update gate reference to fresh screen so next turn sees post-shift state cleanly
@@ -2125,6 +2162,7 @@ class LocalGGUFBackend(MacAgentBackend):
         cleaned = str(text).strip()
         if not cleaned:
             return
+        self._action_feedback.invalidate()
         self._just_said = False
         self._awaiting_user_reply_after_say = False
         self._last_timestamp_s = float(timestamp_s)
@@ -2161,17 +2199,29 @@ class LocalGGUFBackend(MacAgentBackend):
         dispatched: bool,
         error: Optional[str] = None,
     ) -> None:
-        del action_seq
-        if error and not dispatched:
-            note_line = f"{format_timestamp(timestamp_s)}[exec_error: {error}]\n"
-            self._prompt_history += note_line
-            self._estimated_tokens += self._estimate_text_tokens(note_line)
+        self._action_feedback.record(action_seq, timestamp_s, dispatched, error=error)
+
+    def report_feedback(self, action_seq: int, timestamp_s: float, feedback: Dict[str, Any]) -> bool:
+        return self._action_feedback.record(action_seq, timestamp_s, True, feedback=feedback)
+
+    def _flush_feedback(self, timestamp_s: float) -> None:
+        """Ingest receipts after any compaction so they reach the next decode exactly once."""
+        for note in self._action_feedback.pending:
+            line = f"{format_timestamp(timestamp_s)}{note}\n"
+            self._prompt_history += line
+            self._estimated_tokens += self._estimate_text_tokens(line)
+            if self.api_mode == "openai":
+                # Match the ACK envelope. Receipts stay out of dialogue_history and goal_stack.
+                self._openai_messages.append({"role": "user", "content": line.strip()})
+            self.silence.on_real_event()
+        self._action_feedback.pending.clear()
 
     def compact(self) -> None:
         """Immediately rebuild the deterministic 5-section prefix around the latest screen."""
         self._perform_compaction(self._last_image, self._last_timestamp_s)
 
     def close(self) -> None:
+        self._action_feedback.invalidate()
         if self._proc is not None:
             proc = self._proc
             self._proc = None
@@ -2431,13 +2481,19 @@ class LocalPyTorchBackend(MacAgentBackend):
         del pre_image
         if self._session is None:
             raise RuntimeError("LocalPyTorchBackend is not connected; call connect() first.")
+        # Zoom and inline rejections can make the session's ACK number differ from action_seq.
+        guard_options = {}
+        if getattr(self._session, "supports_action_feedback", False) is True:
+            guard_options["action_seq"] = int(action_seq)
         gdec = self._session.verify_and_ack(
             action,
             fresh_image,
             timestamp_sec=float(timestamp_s),
             user_input_pending=user_input_pending,
             pixel_changed_override=pixel_changed_override,
+            **guard_options,
         )
+        self._last_guard_dispatched.clear()
         self._last_guard_dispatched[int(action_seq)] = bool(gdec.dispatched)
         return BackendGuardResult(
             ack_id=int(gdec.ack_id),
@@ -2459,16 +2515,29 @@ class LocalPyTorchBackend(MacAgentBackend):
         error: Optional[str] = None,
     ) -> None:
         was_guard_dispatched = self._last_guard_dispatched.pop(int(action_seq), False)
-        if not dispatched and was_guard_dispatched and self._session is not None:
-            reason = str(error or "action_not_dispatched")
-            try:
-                self._session.push_user_input(
-                    f"[action #{int(action_seq)} aborted before OS dispatch: {reason}]",
-                    timestamp_sec=float(timestamp_s),
-                    push_goal=False,
-                )
-            except Exception:
-                pass
+        if self._session is None:
+            return
+        record = getattr(self._session, "record_action_result", None)
+        clean_error = sanitize_action_error(error) if not dispatched else None
+        if callable(record):
+            record(int(action_seq), float(timestamp_s), dispatched=dispatched, error=clean_error)
+        elif not dispatched and was_guard_dispatched:
+            # Older sessions understand abort receipts only via their non-goal text path.
+            note = format_action_feedback(action_seq, False, error=clean_error)
+            if note:
+                try:
+                    self._session.push_user_input(note, timestamp_sec=float(timestamp_s), push_goal=False)
+                except (AttributeError, TypeError):
+                    pass
+
+    def report_feedback(self, action_seq: int, timestamp_s: float, feedback: Dict[str, Any]) -> bool:
+        record = getattr(self._session, "record_action_result", None)
+        if not callable(record):
+            return False
+        clean = sanitize_action_feedback(feedback)
+        if not clean:
+            return False
+        return bool(record(int(action_seq), float(timestamp_s), dispatched=True, feedback=clean))
 
     def compact(self) -> None:
         if self._session is None:

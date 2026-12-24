@@ -1184,6 +1184,16 @@ class StatefulSessionRunner:
         self.ingest_tick(tick)
         return tick
 
+    def ingest_action_feedback(self, timestamp_sec: float, text: str) -> TickSegment:
+        """Append a timestamped environment observation without changing goals or dialogue."""
+        self.last_timestamp_sec = float(timestamp_sec)
+        self.silence.on_real_event()
+        # Reuse the escaped text encoding and trailing newline, bypassing user-input bookkeeping.
+        tick = build_user_input_tick(timestamp_sec, text, self.tokenizer)
+        tick.tick_type = "action_feedback"
+        self.ingest_tick(tick)
+        return tick
+
     def ingest_action_ack(
         self,
         timestamp_sec: float,

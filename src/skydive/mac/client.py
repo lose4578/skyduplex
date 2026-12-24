@@ -38,6 +38,8 @@ from skydive.mac.permissions import (
     check_macos_permissions,
     format_doctor_report,
 )
+from skydive.mac.verification import ActionVerifier
+from skydive.protocol.feedback import sanitize_action_error
 from skydive.protocol.ir import ActionStep, ActionType, map_zoom_to_global
 from skydive.protocol.ticks import AckStatus
 
@@ -124,6 +126,7 @@ class TickEvent:
     timings_ms: Dict[str, float] = field(default_factory=dict)
     zoom_crop: Any = None
     zoom_bbox: Optional[Tuple[float, float, float, float]] = None
+    verification: Dict[str, Any] = field(default_factory=dict)
 
 
 def _fallback_display() -> DisplayInfo:
@@ -207,6 +210,7 @@ class MacDesktopAgent:
         self._pending_user_input: bool = False
         self._active_zoom_bbox: Optional[Tuple[float, float, float, float]] = None
         self._max_zoom_depth: int = 2
+        self.verifier = ActionVerifier()
 
     @property
     def is_sleeping(self) -> bool:
@@ -377,6 +381,7 @@ class MacDesktopAgent:
             return False
         self._log(f"[USER t={timestamp_s:.1f}s] {line}")
         self._notify("on_user_input", line, timestamp_s)
+        self.verifier.reset(line)
         self.backend.send_user_input(line, timestamp_s)
         self._pending_user_input = True
         return True
@@ -444,6 +449,28 @@ class MacDesktopAgent:
         raw_img = getattr(self._capturer, "last_raw_image", None)
         src = raw_img if raw_img is not None else fallback_frame
         return crop_norm_bbox(src, bbox, target_size=DEFAULT_ZOOM_SIZE)
+
+    def _dispatch(self, action: ActionStep) -> ActionExecutionResult:
+        """Keep the final input check inside the controller's confirmation boundary."""
+        controller = self._controller
+        assert controller is not None
+        if controller.dry_run:
+            return controller.execute(action)
+        if not isinstance(controller, MacInputController):
+            reason = self.verifier.block_reason(action)
+            if reason:
+                return ActionExecutionResult(False, False, action.action_type, error=f"blocked: {reason}")
+            return controller.execute(action)
+        prior = controller.input_guard
+
+        def check(step: ActionStep) -> Optional[str]:
+            return (prior(step) if prior is not None else None) or self.verifier.block_reason(step)
+
+        controller.input_guard = check
+        try:
+            return controller.execute(action)
+        finally:
+            controller.input_guard = prior
 
     def _process_turn(
         self,
@@ -564,7 +591,7 @@ class MacDesktopAgent:
                             and getattr(self.backend, "target_guard", "pixel") != "off"
                         )
                         if not use_guard:
-                            return self._controller.execute(act)
+                            return self._dispatch(act)
 
                         def _post_wait_check(step_to_run: ActionStep) -> Optional[str]:
                             post_img = (
@@ -581,9 +608,18 @@ class MacDesktopAgent:
                         prev_hook = getattr(self._controller, "post_wait_guard", None)
                         self._controller.post_wait_guard = _post_wait_check
                         try:
-                            return self._controller.execute(act)
+                            return self._dispatch(act)
                         finally:
                             self._controller.post_wait_guard = prev_hook
+
+                    def _report_execution(result: ActionExecutionResult) -> None:
+                        error = None if result.dry_run else result.error
+                        if (action.action_type in {"click", "double_click"}
+                                and sanitize_action_error(error) == "execution_failed"):
+                            error = "click_failed"
+                        self.backend.report_action_result(
+                            action_seq, fresh_ts, dispatched=result.dispatched, error=error,
+                        )
 
                     if (
                         not self._controller.dry_run
@@ -630,24 +666,14 @@ class MacDesktopAgent:
                                 logical_pt = exec_res.logical_point or logical_pt
                                 if not exec_res.dispatched and exec_res.error and "target_changed" in exec_res.error:
                                     guard_status = "rejected_target_changed"
-                                self.backend.report_action_result(
-                                    action_seq,
-                                    fresh_ts,
-                                    dispatched=exec_res.dispatched,
-                                    error=exec_res.error,
-                                )
+                                _report_execution(exec_res)
                     else:
                         exec_res = _execute_with_post_wait_guard(action)
                         dispatched = exec_res.dispatched
                         logical_pt = exec_res.logical_point or logical_pt
                         if not exec_res.dispatched and exec_res.error and "target_changed" in exec_res.error:
                             guard_status = "rejected_target_changed"
-                        self.backend.report_action_result(
-                            action_seq,
-                            fresh_ts,
-                            dispatched=exec_res.dispatched,
-                            error=exec_res.error,
-                        )
+                        _report_execution(exec_res)
                 else:
                     self.backend.report_action_result(
                         action_seq,
@@ -655,6 +681,14 @@ class MacDesktopAgent:
                         dispatched=False,
                         error=guard_res.status,
                     )
+
+                if not dry_run_flag and not (exec_res and exec_res.dry_run):
+                    error = exec_res.error if exec_res else None
+                    self.verifier.completed(action, action_seq, dispatched, error)
+                    if self.verifier.evidence.get("blocked"):
+                        guard_status = "blocked: " + self.verifier.evidence["blocked"]
+                        if self.verifier.holds >= 3:
+                            self.safety_monitor.trigger_stop("input_unverified")
 
         elif turn.mode == "act":
             # Cut off or unparseable: nothing ran. The session already told the model; tell the user.
@@ -701,6 +735,7 @@ class MacDesktopAgent:
                     timings_ms=timings,
                     zoom_crop=zoom_crop,
                     zoom_bbox=zoom_bbox,
+                    verification=dict(self.verifier.evidence),
                 ),
             )
 
@@ -718,6 +753,8 @@ class MacDesktopAgent:
                     **self._token_kwargs(self.backend.step_zoom),
                 )
                 t_zstep = time.perf_counter()
+                # The full-frame observation already belongs to the zoom request's record.
+                self.verifier.evidence = {}
                 return self._process_turn(
                     tick_idx,
                     zoom_ts,
@@ -758,6 +795,10 @@ class MacDesktopAgent:
             self.safety_monitor.poll_cursor_override()
 
         t_start = time.perf_counter()
+        if self._controller.dry_run:
+            self.verifier.evidence = {}
+        elif self.verifier.prepare(self.backend, timestamp_s):
+            force_keyframe = True
         pre_image = (
             self._capturer.capture_frame(target_size=self.config.target_size)
             if self.config.target_size is not None
@@ -819,6 +860,7 @@ class MacDesktopAgent:
         max_ticks: int = 0,
         interactive_stdin: bool = True,
         hibernate_on_sleep: bool = False,
+        verification_goal: Optional[str] = None,
     ) -> List[TickTelemetry]:
         """Run the real-time macOS desktop agent loop until completion, ``max_ticks``, or stop.
 
@@ -832,6 +874,7 @@ class MacDesktopAgent:
         self._sleeping = False
         self._active_zoom_bbox = None
         self._pending_user_input = False
+        self.verifier.reset(goal if verification_goal is None else verification_goal)
         self._preflight()
 
         self.backend.connect(

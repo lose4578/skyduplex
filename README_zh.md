@@ -194,6 +194,8 @@ skyduplex sandbox --model Traly/SkyDuplex-Qwen3.5-4B --app code_review    # 需�
 
 ### 2. 统一 macOS 桌面客户端（远端 GPU WebSocket / SGLang 或本地 GGUF / Ollama）
 
+[动作回执与选区核验](docs/mac-action-feedback.md)介绍了执行失败后的处理、LibreOffice Calc 的误写保护、旧服务兼容方式和离线复查步骤。
+
 macOS 客户端（`skydive.mac`）**100% 零 PyTorch 依赖**（~30 MB 安装），原生适配 macOS 14/15 Sequoia `ScreenCaptureKit` 截屏、`Quartz` `CGEvent` Retina 逻辑点坐标控键鼠（支持中文 Unicode 原生输入），并内置类 Skydive 安全护栏（默认 `--dry-run`、全局 `Esc+Esc` 急停、物理鼠标移动即时接管）。
 
 ```bash

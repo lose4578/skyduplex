@@ -275,6 +275,16 @@ def test_local_gguf_backend_zoom_preserves_gate_and_remaps_click() -> None:
         def do_POST(self):
             n = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(n).decode("utf-8"))
+            if self.path == "/tokenize":
+                # The sleep-token lookup is not a model turn.
+                raw = json.dumps({"tokens": [123]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            assert self.path == "/completion"
             calls.append(payload)
             if len(calls) == 1:
                 content, stop = "<|act|>zoom(200,400,600,800)", "<|/act|>"

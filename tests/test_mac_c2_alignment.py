@@ -945,15 +945,29 @@ def test_mac_align_audit_88_fixes() -> None:
     assert sess_pin._runner.config.grid_hw == (22, 40)
 
     # 3. Declined/aborted action feedback via report_action_result must NOT pollute goal_stack!
+    from skydive.protocol.ir import parse_action_text
+
     sess_dyn._runner.start_session(timestamp_sec=0.0, user_goal="open notes")
     sess_dyn._started = True
     assert list(sess_dyn._runner.silence.goal_stack) == ["open notes"]
     be = LocalPyTorchBackend(agent=agent)
     be._session = sess_dyn
-    be._last_guard_dispatched[1] = True
+    dialogue = list(sess_dyn._runner.dialogue_history)
+    guard = be.verify_action(
+        parse_action_text("click(500,500)"), 1, None, Image.new("RGB", (1280, 800)), 0.8,
+        pixel_changed_override=False,
+    )
+    assert guard.dispatched
     be.report_action_result(1, timestamp_s=1.0, dispatched=False, error="user_declined")
     assert list(sess_dyn._runner.silence.goal_stack) == ["open notes"]
-    assert any("aborted before OS dispatch: user_declined" in d for d in sess_dyn._runner.dialogue_history)
+    assert sess_dyn._runner.dialogue_history == dialogue
+    assert any("aborted before OS dispatch: user_declined" in d for d in sess_dyn._action_feedback.pending)
+    before = sess_dyn._runner.seq_len
+    sess_dyn._flush_action_feedback(1.1)
+    assert sess_dyn._runner.seq_len > before
+    assert not sess_dyn._action_feedback.pending
+    assert list(sess_dyn._runner.silence.goal_stack) == ["open notes"]
+    assert sess_dyn._runner.dialogue_history == dialogue
 
     # 4. console_menubar.py defaults target_guard to "pixel" (not "off")
     menubar_src = (

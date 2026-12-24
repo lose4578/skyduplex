@@ -46,6 +46,7 @@ from skydive.protocol.effort import (
     normalize_reasoning_effort,
     validate_effort_for_model_family,
 )
+from skydive.protocol.feedback import ActionFeedbackState, sanitize_action_error
 from skydive.protocol.ir import ActionStep, CoordConfig, parse_action_text
 from skydive.protocol.rendering import (
     DEFAULT_GUI_SYSTEM_PROMPT,
@@ -506,6 +507,8 @@ class SGLangSessionEngine:
       Stage B SGLang kernel forks.
     """
 
+    supports_action_feedback = True
+
     def __init__(self, config: Optional[SGLangConfig] = None) -> None:
         self.config = config or SGLangConfig()
         self._http = _SimpleHTTPClient(
@@ -564,6 +567,7 @@ class SGLangSessionEngine:
         self._latest_frame_rgb: Optional[np.ndarray] = None
         self._latest_frame_b64: Optional[str] = None
         self._last_action_results: List[Dict[str, Any]] = []
+        self._action_feedback = ActionFeedbackState()
 
     def __enter__(self) -> "SGLangSessionEngine":
         return self
@@ -581,6 +585,7 @@ class SGLangSessionEngine:
 
     def clear_goals(self) -> None:
         """Mark all active goals complete and move them into ``completed_goals``."""
+        self._action_feedback.invalidate()
         self.completed_goals.extend(self.silence.goal_stack)
         self.silence.clear_goals()
         self.silence.mode = "sleep"
@@ -679,6 +684,7 @@ class SGLangSessionEngine:
         self._latest_frame_rgb = None
         self._latest_frame_b64 = None
         self._last_action_results.clear()
+        self._action_feedback = ActionFeedbackState()
 
         sys_prefix = render_system_prefix(
             self.config.system_prompt or GUI_SYSTEM_PROMPT,
@@ -705,6 +711,7 @@ class SGLangSessionEngine:
     def push_user_input(self, text: str, timestamp_s: Optional[float] = None) -> None:
         """Append a streaming user input onto the verbatim goal stack and session history."""
         self._just_said = False
+        self._action_feedback.invalidate()
         self._awaiting_user_reply_after_say = False
         ts = self.last_timestamp_s if timestamp_s is None else max(float(timestamp_s), self.last_timestamp_s)
         self.last_timestamp_s = ts
@@ -736,16 +743,19 @@ class SGLangSessionEngine:
         timestamp_s: float,
         dispatched: bool,
         error: Optional[str] = None,
-    ) -> None:
-        """Record a client-side OS execution receipt."""
+        feedback: Optional[Dict[str, str]] = None,
+    ) -> bool:
+        """Keep bounded receipt diagnostics and queue verified feedback for the next inference."""
         self._last_action_results.append(
             {
                 "action_seq": int(action_seq),
                 "timestamp_s": float(timestamp_s),
                 "dispatched": bool(dispatched),
-                "error": error,
+                "error": sanitize_action_error(error),
             }
         )
+        del self._last_action_results[:-max(1, self.config.max_ledger_entries)]
+        return self._action_feedback.record(action_seq, timestamp_s, dispatched, error, feedback)
 
     def _estimate_tokens(self) -> int:
         grid_tokens = self.grid_hw[0] * self.grid_hw[1]
@@ -1014,7 +1024,9 @@ class SGLangSessionEngine:
         self.last_timestamp_s = ts
 
         dense_tokens = self.grid_hw[0] * self.grid_hw[1]
-        just_said_continue = self._just_said and not force_keyframe and not is_gop_keyframe
+        just_said_continue = (
+            self._just_said and not force_keyframe and not is_gop_keyframe and not self._action_feedback.pending
+        )
         self._just_said = False
 
         compacted = self._pending_compacted
@@ -1093,6 +1105,18 @@ class SGLangSessionEngine:
 
         self.cum_vis_dense += 0 if just_said_continue else dense_tokens
         self.cum_vis_fed += vis_tokens_fed
+
+        # Attach to the visual/heartbeat observation after any prefix rebuild. This is not dialogue.
+        for text in self._action_feedback.pending:
+            line = f"{format_timestamp(ts)}{text}\n"
+            self._prompt_text += line
+            observation = self._chat_messages[-1]
+            if isinstance(observation["content"], list):
+                observation["content"].append({"type": "text", "text": line})
+            else:
+                observation["content"] += line
+            self.silence.on_real_event()
+        self._action_feedback.pending.clear()
 
         eff_temp = self.config.temperature if temperature is None else float(temperature)
         t_dec = time.perf_counter()
@@ -1173,6 +1197,8 @@ class SGLangSessionEngine:
             self._awaiting_user_reply_after_say = False
 
         self.kv_len = reported_tokens if reported_tokens is not None else self._estimate_tokens()
+        if mode in ("act", "sleep") or action is not None:
+            self._action_feedback.invalidate()
         if mode == "act" and action is None:
             self._reject_invalid_action(full_raw, action_text or "", ts)
 
@@ -1244,6 +1270,7 @@ class SGLangSessionEngine:
         timestamp_s: Optional[float] = None,
         *,
         user_input_pending: bool = False,
+        action_seq: Optional[int] = None,
     ) -> SGLangGuardDecision:
         """Run `+16.7ms` pixel-patch `FreshFrameGuard` on target `3x3` grid neighborhood and ingest ack."""
         ts = self.last_timestamp_s if timestamp_s is None else max(float(timestamp_s), self.last_timestamp_s)
@@ -1294,6 +1321,7 @@ class SGLangSessionEngine:
         ack_text = format_ack_text(ack_id, status)
         dispatched = status == AckStatus.DISPATCHED
         self._record_ack(ack_id, status, action_text, ts)
+        self._action_feedback.on_guard(ack_id if action_seq is None else action_seq, ts, dispatched)
 
         self.silence.on_real_event()
         ts_str = format_timestamp(ts)
