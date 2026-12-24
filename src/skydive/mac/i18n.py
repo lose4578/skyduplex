@@ -269,6 +269,8 @@ ZH: Dict[str, str] = {
     "llama.cpp in-process (native, matches training; recommended)": "llama.cpp 进程内原生（与训练一致，推荐）",
     "llama-server — compat mode (input differs from training; not recommended)": "llama-server 兼容模式（与训练输入不一致，不推荐）",
     "PyTorch (local)": "PyTorch（本地）",
+    "WebSocket server": "WebSocket 推理服务",
+    "Uses the server address supplied by the app launcher or --ws-url.": "使用应用启动器或 --ws-url 指定的推理服务地址。",
     "GGUF model": "GGUF 模型",
     "mmproj": "mmproj 视觉投影",
     "llama-server URL": "llama-server 地址",

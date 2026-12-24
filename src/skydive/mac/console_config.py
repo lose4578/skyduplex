@@ -46,7 +46,7 @@ FIELDS: Tuple[Field, ...] = (
           (("auto", "Auto"), ("split", "Two windows (split)"), ("overlay", "Single screen (overlay)"))),
     Field("lang", "lang", "choice", "auto", "Language", (("auto", "Auto (system)"), ("zh", "中文"), ("en", "English")), hot=True),
     Field("backend", "backend", "choice", "llamacpp", "Backend",
-          (("llamacpp", "llama.cpp in-process (native, matches training; recommended)"), ("gguf", "llama-server — compat mode (input differs from training; not recommended)"), ("local", "PyTorch (local)")),
+          (("llamacpp", "llama.cpp in-process (native, matches training; recommended)"), ("gguf", "llama-server — compat mode (input differs from training; not recommended)"), ("local", "PyTorch (local)"), ("ws", "WebSocket server")),
           section="model"),
     Field("gguf", "gguf", "path", "", "GGUF model", section="model", description="Language model weights (.gguf)"),
     Field("mmproj", "mmproj", "path", "", "mmproj", section="model", description="Vision projector (.gguf)"),

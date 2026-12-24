@@ -240,6 +240,8 @@ skyduplex mac --backend ollama --ollama-model skyduplex-qwen3.5-4b --goal "Open 
 
 **Resident console.** `skyduplex console` (= `skyduplex mac --console`) keeps a console running to type goals and live hints, pause or stop, and switch between Dry-run and Execute. The first run opens a settings window. Settings are saved to `~/.config/skyduplex/console.json`; command-line flags override them.
 
+For a Spotlight launcher with its own settings, run `./scripts/mac/install-app.sh` from a checkout with a Mac-ready `.venv`. See the [Mac app setup guide (Chinese)](docs/mac-app.md) for SSH forwarding and optional WSS fallback.
+
 - **Backend.** The default is the in-process llama.cpp backend (`--backend llamacpp --gguf … --mmproj …`), which feeds the model the same input format it was trained on. `llama-server` is only a compatibility mode, because its input differs from training.
 - **Layout.** `--ui split` puts a full timeline window on a second display. `--ui overlay` is single-screen: actions are drawn on the page, with a floating input bar and status/toasts in the top right.
 - **Language.** Set it with `--lang auto|zh|en`. The menu bar can also switch it live.

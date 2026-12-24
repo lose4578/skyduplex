@@ -54,6 +54,7 @@ def test_model_page_shows_only_what_the_backend_needs() -> None:
     assert _model({"backend": "gguf", "llama_url": "http://127.0.0.1:8080"}) == ["backend", "llama_url"]
     assert _model({"backend": "gguf", "llama_url": ""}) == ["backend", "llama_url", "gguf", "mmproj"]  # server started from files
     assert _model({"backend": "local"}) == ["backend", "model"]
+    assert _model({"backend": "ws"}) == ["backend"]
     assert [b[0] for b in cs.BACKENDS] == [v for v, _ in next(f for f in FIELDS if f.key == "backend").choices]
 
 

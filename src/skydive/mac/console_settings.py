@@ -112,6 +112,8 @@ BACKENDS: Tuple[Tuple[str, str, str, str, str], ...] = (
      "Talks to llama-server over HTTP. Its input differs from training, so results can be worse."),
     ("local", "PyTorch (local)", "", "",
      "Loads a PyTorch checkpoint (folder or Hugging Face repo id). Slow on a Mac; mainly for development."),
+    ("ws", "WebSocket server", "", "",
+     "Uses the server address supplied by the app launcher or --ws-url."),
 )
 # Second half of the path chip: (field kind, path_state) -> note.
 PATH_NOTES: Dict[Tuple[str, str], str] = {
@@ -904,7 +906,7 @@ class SettingsWindow:
         return head_h + 30.0 + 8.0
 
     def _backend_rows(self, card: Any, y: float, cw: float) -> float:
-        """The three backends as radio rows with a tag and a one-line explanation."""
+        """Backend radio rows with a tag and a one-line explanation."""
         AppKit = self.c["AppKit"]
         idx = FIELDS.index(FIELD_BY_KEY["backend"])
         cur = self.values.get("backend")

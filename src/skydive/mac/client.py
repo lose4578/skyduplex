@@ -248,9 +248,20 @@ class MacDesktopAgent:
     @staticmethod
     def _build_backend(cfg: MacClientConfig) -> MacAgentBackend:
         if cfg.backend == "ws":
+            import os
+            from urllib.parse import urlsplit
+
+            api_key = cfg.api_key
+            if api_key is None:
+                endpoint = urlsplit(cfg.ws_url)
+                # Never attach an inherited credential to a plaintext WebSocket.
+                if endpoint.scheme == "wss" and endpoint.hostname:
+                    api_key = os.getenv("SKYDUPLEX_API_KEY") or None
+                    if api_key and (not api_key.isascii() or not api_key.isprintable() or " " in api_key):
+                        raise ValueError("SKYDUPLEX_API_KEY must be a single visible ASCII token")
             return WebSocketBackend(
                 url=cfg.ws_url,
-                api_key=cfg.api_key,
+                api_key=api_key,
                 target_size=cfg.target_size,
                 jpeg_quality=cfg.jpeg_quality,
                 temperature=cfg.temperature,
