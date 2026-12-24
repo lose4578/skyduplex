@@ -1040,6 +1040,52 @@ class _MockBackend(MacAgentBackend):
         self.closed = True
 
 
+@pytest.mark.parametrize("step", [
+    ActionStep(action_type=ActionType.TYPE, params={"text": "复仇者联盟"}),
+    ActionStep(action_type=ActionType.KEY, params={"key": "enter"}),
+    ActionStep(action_type=ActionType.CLICK, x=0.5, y=0.5),
+    ActionStep(action_type=ActionType.SCROLL, x=0.5, y=0.5, params={"dy": -300}),
+])
+def test_command_does_not_stick_to_the_actions_after_a_hotkey(step: ActionStep) -> None:
+    """macOS creates new events with the modifiers of the last posted one, so after cmd+space plain
+    text used to go out as Cmd+text and was dropped."""
+
+    class Event:
+        def __init__(self, flags: int) -> None:
+            self.flags = flags
+
+    class StickyQuartz:
+        def __init__(self) -> None:
+            self.state = 0
+            self.posted: List[int] = []
+
+        def _new(self, *_a: Any) -> Event:
+            return Event(self.state)
+
+        CGEventCreateKeyboardEvent = CGEventCreateMouseEvent = CGEventCreateScrollWheelEvent = _new
+
+        def CGEventSetFlags(self, ev: Event, flags: int) -> None:
+            ev.flags = flags
+
+        def CGEventKeyboardSetUnicodeString(self, *_a: Any) -> None:
+            pass
+
+        CGEventSetIntegerValueField = CGEventKeyboardSetUnicodeString
+
+        def CGEventPost(self, _tap: int, ev: Event) -> None:
+            self.state = ev.flags
+            self.posted.append(ev.flags)
+
+    q = StickyQuartz()
+    ctrl = MacInputController(dry_run=False, quartz_module=q)
+    ctrl.execute(ActionStep(action_type=ActionType.HOTKEY, params={"keys": ["cmd", "space"]}))
+    assert q.posted == [MACOS_MODIFIER_FLAGS["cmd"]] * 2
+    q.posted.clear()
+    res = ctrl.execute(step)
+    assert res.dispatched, res.error
+    assert q.posted and set(q.posted) == {0}
+
+
 def test_mac_desktop_agent_end_to_end_loop() -> None:
     display = DisplayInfo(
         display_id=1,
