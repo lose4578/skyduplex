@@ -693,6 +693,17 @@ def _copy_if_present(filename: str, primary_dir: Path, fallback_dir: Path, out_d
     return False
 
 
+def _copy_tree_data_only(src_dir: Path, dst_dir: Path) -> None:
+    """Recursively copy file contents without `copystat` (safe on FUSE/OSS mounts)."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for item in sorted(src_dir.iterdir()):
+        target = dst_dir / item.name
+        if item.is_dir():
+            _copy_tree_data_only(item, target)
+        elif item.is_file():
+            shutil.copyfile(item, target)
+
+
 def _write_clean_generation_config(
     sft_dir: Path,
     base_dir: Path,
@@ -946,7 +957,7 @@ def export_hf_checkpoint(
         for compat_parent in (sft_dir, base_dir):
             compat_src = compat_parent / "tokenizer-compat"
             if compat_src.is_dir():
-                shutil.copytree(compat_src, out_dir / "tokenizer-compat", dirs_exist_ok=True)
+                _copy_tree_data_only(compat_src, out_dir / "tokenizer-compat")
                 break
 
     # 4. Tokenizer artifacts + tokenizer_config.json sanitization
