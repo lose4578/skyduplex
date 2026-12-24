@@ -211,6 +211,7 @@ class MacDesktopAgent:
         self._active_zoom_bbox: Optional[Tuple[float, float, float, float]] = None
         self._max_zoom_depth: int = 2
         self.verifier = ActionVerifier()
+        self._unstable_target: Optional[ActionStep] = None
 
     @property
     def is_sleeping(self) -> bool:
@@ -381,7 +382,7 @@ class MacDesktopAgent:
             return False
         self._log(f"[USER t={timestamp_s:.1f}s] {line}")
         self._notify("on_user_input", line, timestamp_s)
-        self.verifier.reset(line)
+        self._reset_verification(line)
         self.backend.send_user_input(line, timestamp_s)
         self._pending_user_input = True
         return True
@@ -450,6 +451,12 @@ class MacDesktopAgent:
         src = raw_img if raw_img is not None else fallback_frame
         return crop_norm_bbox(src, bbox, target_size=DEFAULT_ZOOM_SIZE)
 
+    def _reset_verification(self, goal: str) -> None:
+        self._unstable_target = None
+        self.verifier.reset(goal)
+        if isinstance(self._controller, MacInputController):
+            self._controller.reset_native_actions()
+
     def _dispatch(self, action: ActionStep) -> ActionExecutionResult:
         """Keep the final input check inside the controller's confirmation boundary."""
         controller = self._controller
@@ -503,6 +510,8 @@ class MacDesktopAgent:
             if action is not turn.action:
                 turn.action = action
             action_seq = int(turn.action_seq if turn.action_seq is not None else tick_idx + 1)
+            if isinstance(self._controller, MacInputController):
+                self._controller.note_write_intent(action)
             if action.has_point:
                 assert action.x is not None and action.y is not None
                 logical_pt = self._controller.display.norm_to_logical_point(action.x, action.y)
@@ -548,6 +557,7 @@ class MacDesktopAgent:
                     if self.config.target_size is not None
                     else self._capturer.capture_frame()
                 )
+                captured_fresh_at = time.perf_counter()
 
                 if interactive_stdin:
                     self._handle_stdin_command(fresh_ts)
@@ -580,6 +590,12 @@ class MacDesktopAgent:
                 )
                 t_guarded = time.perf_counter()
                 guard_status = guard_res.status
+                info = getattr(self.backend, "last_guard_diagnostics", None)
+                if isinstance(info, dict) and info.get("action_seq") == action_seq:
+                    self.verifier.evidence["guard"] = {
+                        **info,
+                        "frame_interval_ms": round((captured_fresh_at - t_captured) * 1000, 1),
+                    }
 
                 if guard_res.dispatched and not self.safety_monitor.is_stopped:
                     def _execute_with_post_wait_guard(act: ActionStep) -> ActionExecutionResult:
@@ -679,11 +695,20 @@ class MacDesktopAgent:
                         action_seq,
                         fresh_ts,
                         dispatched=False,
-                        error=guard_res.status,
+                        error=None if dry_run_flag else guard_res.status,
                     )
 
                 if not dry_run_flag and not (exec_res and exec_res.dry_run):
                     error = exec_res.error if exec_res else None
+                    if action.has_point and guard_status in {
+                        AckStatus.REJECTED_TARGET_CHANGED.value, "blocked: local_target_changed",
+                        "rejected_target_changed",
+                    }:
+                        # A previously rejected action is never retried. Its region
+                        # is only used to choose a better next observation.
+                        self._unstable_target = action
+                    if exec_res and getattr(exec_res, "native", None):
+                        self.verifier.evidence["native"] = dict(exec_res.native)
                     self.verifier.completed(action, action_seq, dispatched, error)
                     if self.verifier.evidence.get("blocked"):
                         guard_status = "blocked: " + self.verifier.evidence["blocked"]
@@ -799,11 +824,26 @@ class MacDesktopAgent:
             self.verifier.evidence = {}
         elif self.verifier.prepare(self.backend, timestamp_s):
             force_keyframe = True
-        pre_image = (
-            self._capturer.capture_frame(target_size=self.config.target_size)
-            if self.config.target_size is not None
-            else self._capturer.capture_frame()
-        )
+        capture_options = {"target_size": self.config.target_size} if self.config.target_size else {}
+        pre_image = self._capturer.capture_frame(**capture_options)
+        previous, self._unstable_target = self._unstable_target, None
+        if previous is not None and not self._controller.dry_run:
+            from skydive.mac.console import target_pixels_changed
+
+            for sample in range(1, 3):
+                if self.safety_monitor.is_stopped or self._pending_user_input:
+                    break
+                self._sleep(.06)
+                if self.safety_monitor.is_stopped:
+                    break
+                latest = self._capturer.capture_frame(**capture_options)
+                stable = not target_pixels_changed(previous, pre_image, latest)
+                pre_image = latest
+                self.verifier.evidence.update(settle_samples=sample, target_stable=stable)
+                if stable:
+                    break
+            force_keyframe = True
+            self.verifier.evidence["force_keyframe"] = True
         t_captured = time.perf_counter()
         turn: BackendTurn = self.backend.step_frame(
             pre_image,
@@ -874,7 +914,7 @@ class MacDesktopAgent:
         self._sleeping = False
         self._active_zoom_bbox = None
         self._pending_user_input = False
-        self.verifier.reset(goal if verification_goal is None else verification_goal)
+        self._reset_verification(goal if verification_goal is None else verification_goal)
         self._preflight()
 
         self.backend.connect(

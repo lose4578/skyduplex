@@ -3,8 +3,8 @@
 Zero ``torch`` / ``transformers`` imports:
 - :class:`MacInputController` dispatches all SkyDuplex :class:`ActionType` actions in
   macOS Quartz **logical points** via :meth:`DisplayInfo.norm_to_logical_point`
-  (immune to Retina 2x physical-pixel overshoot), uses ``CGEventKeyboardSetUnicodeString``
-  safely chunked to ``<= 20`` UTF-16 code units for flawless CJK/Emoji typing, and
+  (immune to Retina 2x physical-pixel overshoot), prefers verified Accessibility input
+  and falls back to bounded Unicode key events for compatible targets. Execution
   defaults strictly to ``dry_run=True`` so no OS input fires unless explicitly enabled.
 - :class:`HumanSafetyMonitor` provides ``Esc+Esc`` emergency stop (within 1.0s),
   physical mouse-movement override detection (``> 48 pt``), and high-risk hotkey gating.
@@ -12,7 +12,7 @@ Zero ``torch`` / ``transformers`` imports:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import sys
 import threading
@@ -470,6 +470,7 @@ class ActionExecutionResult:
     logical_end_point: Optional[Tuple[float, float]] = None
     description: str = ""
     error: Optional[str] = None
+    native: Dict[str, Any] = field(default_factory=dict)
 
 
 def _default_display() -> DisplayInfo:
@@ -505,12 +506,18 @@ class MacInputController:
         drag_steps: int = 8,
         event_delay_s: float = 0.0,
         log_fn: Optional[Callable[[str], None]] = None,
+        native_actions: Optional[Any] = None,
     ) -> None:
         self.display: DisplayInfo = display or _default_display()
         self.dry_run: bool = bool(dry_run)
         self._platform: str = platform_override or sys.platform
         self._quartz: Optional[Any] = quartz_module
         self._pyautogui: Optional[Any] = pyautogui_module
+        # Injected input modules are often recording/test devices. Never escape
+        # their sandbox by sending real AX actions alongside them.
+        self.native_actions = native_actions
+        self._auto_native = (quartz_module is None and pyautogui_module is None
+                             and self._platform == "darwin" and sys.platform == "darwin")
         self.safety_monitor = safety_monitor
         self.drag_steps = max(2, int(drag_steps))
         self.event_delay_s = max(0.0, float(event_delay_s))
@@ -524,7 +531,7 @@ class MacInputController:
         self.click_hold_s = 0.04
         self._log_fn = log_fn
 
-        if self._quartz is None and self._platform == "darwin":
+        if self._quartz is None and self._pyautogui is None and self._platform == "darwin":
             try:
                 import Quartz as _quartz  # type: ignore[import-not-found]
 
@@ -625,6 +632,45 @@ class MacInputController:
             reason = self.input_guard(step)
             if reason:
                 raise RuntimeError(f"blocked: {reason}")
+
+    def reset_native_actions(self) -> None:
+        if self.native_actions is not None:
+            self.native_actions.reset()
+
+    def note_write_intent(self, step: ActionStep) -> None:
+        # A later guard/confirmation can veto the edit before execute() runs.
+        if (not self.dry_run and self.native_actions is not None
+                and step.action_type in ("type", "click_and_type", "select")):
+            self.native_actions.write_failed = True
+
+    def _can_dispatch_native(self) -> bool:
+        monitor = self.safety_monitor
+        return not self.dry_run and not (monitor and (monitor.is_stopped or monitor.user_override_detected))
+
+    def _execute_native(self, step: ActionStep, pt: Optional[Tuple[float, float]],
+                        end_pt: Optional[Tuple[float, float]]) -> None:
+        def check_active() -> None:
+            if self.dry_run:
+                raise RuntimeError("blocked: dry_run")
+            if not self._can_dispatch_native():
+                raise RuntimeError("blocked: user_override")
+
+        def dispatch(action: ActionStep) -> None:
+            check_active()
+            self._execute_quartz(action, pt, end_pt)
+
+        def after_focus() -> None:
+            self.after_click_before_keys(step)
+            check_active()
+            self._check_input(step)
+
+        def type_unicode(value: str) -> None:
+            check_active()
+            self._quartz_type_unicode(value)
+
+        check_active()
+        self.native_actions.execute(step, pt, dispatch=dispatch, after_focus=after_focus,
+                                    type_unicode=type_unicode, can_dispatch=self._can_dispatch_native)
 
     def _execute_quartz(
         self,
@@ -838,6 +884,7 @@ class MacInputController:
 
     def execute(self, step: ActionStep) -> ActionExecutionResult:
         """Execute ``step`` (or log its exact logical coordinates when ``dry_run=True``)."""
+        self.note_write_intent(step)
         pt: Optional[Tuple[float, float]] = None
         end_pt: Optional[Tuple[float, float]] = None
 
@@ -868,9 +915,17 @@ class MacInputController:
                 description=desc,
             )
 
+        native = None
         try:
             self._check_input(step)
-            if self.uses_quartz:
+            if self.uses_quartz and self._auto_native and self.native_actions is None:
+                from skydive.mac.native_actions import NativeActions
+
+                self.native_actions = NativeActions()
+            if self.uses_quartz and self.native_actions is not None:
+                native = self.native_actions
+                self._execute_native(step, pt, end_pt)
+            elif self.uses_quartz:
                 self._execute_quartz(step, pt, end_pt)
             else:
                 self._execute_pyautogui(step, pt, end_pt)
@@ -883,6 +938,7 @@ class MacInputController:
                 logical_end_point=end_pt,
                 description=desc,
                 error=str(exc) or "execution_failed",
+                native=dict(native.evidence) if native is not None else {},
             )
 
         return ActionExecutionResult(
@@ -892,6 +948,7 @@ class MacInputController:
             logical_point=pt,
             logical_end_point=end_pt,
             description=desc,
+            native=dict(native.evidence) if native is not None else {},
         )
 
 

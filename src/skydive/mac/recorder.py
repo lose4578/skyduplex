@@ -763,6 +763,13 @@ details summary { cursor:pointer; color:var(--muted); }
         ["previous action #", v.source_action_seq], ["observation", describe(v.observation)],
         ["feedback sent", v.sent], ["full frame requested", v.force_keyframe],
         ["before input", describe(v.pre_input)], ["editor verified", v.editor_verified],
+        ["input method", v.native?.method], ["focus method", v.native?.focus],
+        ["text verified", v.native?.text_verified], ["text error", v.native?.text_error],
+        ["draft verified", v.native?.draft_verified], ["after submit", v.native?.after_submit],
+        ["remote guard", v.guard?.remote_status],
+        ["local target changed", v.guard?.local_changed], ["local block", v.guard?.local_block],
+        ["changed pixels", v.guard?.changed_pixels], ["frame interval (ms)", v.guard?.frame_interval_ms],
+        ["extra samples", v.settle_samples], ["target stable", v.target_stable],
         ["blocked", v.blocked], ["failure", v.failure],
       ]);
       act.append(tb);

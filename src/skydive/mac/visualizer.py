@@ -337,6 +337,7 @@ def tick_summary(event: "TickEvent") -> Dict[str, Any]:
             exec_res.error if exec_res is not None else None,
         ),
         "guard_status": tel.guard_status,
+        "verification": dict(getattr(event, "verification", None) or {}),
         "kv_len": tel.kv_len,
         "decode_ms": tel.decode_ms,
         "compacted": tel.compacted,

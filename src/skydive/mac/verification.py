@@ -200,9 +200,13 @@ class ActionVerifier:
         if not dispatched:
             if kind in _POINT | _COMBINED or error:
                 self.force_frame = True
-                if error in {"blocked: input_blocked", "blocked: selection_mismatch", "blocked: selection_unknown"}:
+                if self.evidence.get("native", {}).get("blocked") or error in {
+                    "blocked: input_blocked", "blocked: selection_mismatch", "blocked: selection_unknown",
+                }:
                     self.holds += 1
-                    self.evidence["blocked"] = error.removeprefix("blocked: ")
+                    self.evidence["blocked"] = self.evidence.get("native", {}).get("blocked") or (
+                        error or "input_blocked"
+                    ).removeprefix("blocked: ")
                 else:
                     self.failed = True
                     self.evidence["failure"] = "execution_failed" if error else "guard_rejected"
@@ -217,7 +221,7 @@ class ActionVerifier:
             self._editing = False
             self._committed = False
             self._pending = seq if self._watch else None
-        if kind == "type":
+        if kind in {"type", "click_and_type", "select"}:
             self.holds = 0
             self._editing = self._seen_sheet
             self._committed = False

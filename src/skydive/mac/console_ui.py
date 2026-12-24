@@ -20,7 +20,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from skydive.mac.console_stats import LiveStats
+from skydive.mac.console_stats import LiveStats, guard_chip, native_detail
 from skydive.mac.fonts import ui_font
 from skydive.mac.i18n import tr
 
@@ -96,6 +96,8 @@ def outcome_badge(outcome: Optional[str], guard: Optional[str], error: Optional[
     if g == "rejected: user_input_pending":
         why = HOLD_TEXT.get(hold or "", "")
         return (f"Held · {why}" if why else "Held"), "held"
+    if g.startswith("blocked: ") and guard_chip(g)[1] == "held":
+        return guard_chip(g)
     if error and error.startswith("blocked: "):
         reason = error[len("blocked: "):]
         if reason.startswith("paused"):
@@ -256,6 +258,8 @@ class Timeline:
                 if a.get("norm_bbox"):
                     data["bbox_norm"] = [float(v) for v in a["norm_bbox"]]
             meta = [f"#{n}"]
+            if detail := native_detail(rec):
+                meta.append(detail)
             if a.get("after_zoom"):
                 meta.append("after zoom")
             if rec.get("decode_ms"):

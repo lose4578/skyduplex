@@ -27,7 +27,7 @@ def sanitize_action_error(error: object) -> str | None:
         return None
     if error == "blocked: cancelled by you":
         return "user_declined"
-    if error == "blocked: target_changed_during_wait":
+    if error in {"blocked: target_changed_during_wait", "blocked: local_target_changed", "blocked: ax_target_changed"}:
         return "target_changed_during_wait"
     if error in _KNOWN_ERRORS:
         return error

@@ -408,7 +408,15 @@ class GatedController(MacInputController):
             return self._hold("target under the console window")
         return self.focus_block_reason(step)
 
+    def _can_dispatch_native(self) -> bool:
+        # The user can pause or queue a new instruction during an AX lookup.
+        if self.gate.paused or not super()._can_dispatch_native():
+            return False
+        monitor = self.safety_monitor
+        return not (isinstance(monitor, ConsoleSafetyMonitor) and monitor.extra_pending())
+
     def execute(self, step: ActionStep) -> ActionExecutionResult:
+        self.note_write_intent(step)
         reason = self.block_reason(step)
         if reason is None:
             pts = step_points(self.display, step) if not self.dry_run else []
@@ -541,12 +549,22 @@ TARGET_PIXEL_MIN = 6  # this many changed pixels in the target neighbourhood = t
 KEYBOARD_SCREEN_CHANGE_RATIO = 0.15  # >=15% screen shift during wait/confirm = true modal/window change
 
 
-def target_pixels_changed(action: ActionStep, pre_image: Optional[Image.Image], fresh_image: Optional[Image.Image], *, cell: int = 32) -> bool:
+def target_pixels_changed(
+    action: ActionStep,
+    pre_image: Optional[Image.Image],
+    fresh_image: Optional[Image.Image],
+    *,
+    cell: int = 32,
+    diagnostics: Optional[Dict[str, Any]] = None,
+) -> bool:
     """Did the pixels around the action target really change between the decision frame and the
     fresh frame? Uses full RGB max-channel diff (catching isoluminant red->green shifts), checks
     both endpoints of ``drag`` actions, and detects >=15% true modal/window shifts for keyboard
     actions (avoiding false blocks on 2-4% background animations/spinners).
-    Missing images count as changed (fail-closed)."""
+    Missing images count as changed (fail-closed). Diagnostics count pixels in the
+    tested region, using the larger count for the two endpoints of a drag."""
+    if diagnostics is not None:
+        diagnostics["changed_pixels"] = None
     if pre_image is None or fresh_image is None:
         return True
     import numpy as np
@@ -560,23 +578,28 @@ def target_pixels_changed(action: ActionStep, pre_image: Optional[Image.Image], 
     diff = np.abs(a - b).max(axis=-1)
     rows, cols = max(1, h // cell), max(1, w // cell)
 
+    def _count(region: Any) -> int:
+        count = int(np.count_nonzero(region > TARGET_PIXEL_DIFF))
+        if diagnostics is not None:
+            diagnostics["changed_pixels"] = max(count, diagnostics.get("changed_pixels") or 0)
+        return count
+
     def _point_changed(nx: float, ny: float) -> bool:
         cr = min(rows - 1, max(0, int(ny * rows)))
         cc = min(cols - 1, max(0, int(nx * cols)))
         r0, r1 = max(0, cr - 1), min(rows - 1, cr + 1)
         c0, c1 = max(0, cc - 1), min(cols - 1, cc + 1)
         region = (slice(r0 * cell, (r1 + 1) * cell), slice(c0 * cell, (c1 + 1) * cell))
-        return int((diff[region] > TARGET_PIXEL_DIFF).sum()) >= TARGET_PIXEL_MIN
+        return _count(diff[region]) >= TARGET_PIXEL_MIN
 
     if action.bbox is not None:
         x1, y1, x2, y2 = action.bbox
         r0, r1 = int(y1 * rows), min(rows - 1, int(y2 * rows))
         c0, c1 = int(x1 * cols), min(cols - 1, int(x2 * cols))
         region = (slice(r0 * cell, (r1 + 1) * cell), slice(c0 * cell, (c1 + 1) * cell))
-        return int((diff[region] > TARGET_PIXEL_DIFF).sum()) >= TARGET_PIXEL_MIN
+        return _count(diff[region]) >= TARGET_PIXEL_MIN
     if action.x is not None and action.y is not None:
-        if _point_changed(float(action.x), float(action.y)):
-            return True
+        changed = _point_changed(float(action.x), float(action.y))
         params = action.params or {}
         end_x = getattr(action, "end_x", None)
         if end_x is None:
@@ -590,23 +613,23 @@ def target_pixels_changed(action: ActionStep, pre_image: Optional[Image.Image], 
                 ex, ey = ex / 1000.0, ey / 1000.0
             if _point_changed(ex, ey):
                 return True
-        return False
+        return changed
     # Non-coordinate keyboard actions (`type`, `key`, `hotkey`): ignore blinking carets and small
     # 2-4% background animations; reject only when a true modal / window switch shifts >= 15% of screen pixels.
-    changed_ratio = float((diff > TARGET_PIXEL_DIFF).mean())
+    changed_ratio = _count(diff) / diff.size
     return changed_ratio >= KEYBOARD_SCREEN_CHANGE_RATIO
 
 
 class TaskScopedBackend(MacAgentBackend):
     """Delegating backend whose ``close()`` only ends the task's session (see :func:`end_task_session`).
 
-    ``target_guard`` relaxes the fresh-frame guard's "target changed" rejection (user input
-    pending still rejects): ``"off"`` never rejects for a changed target, ``"pixel"`` rejects only
-    when the target's pixels really changed (the ViT-feature check alone also fires on global
-    artefacts: a change far away can move a background cell next to the target), ``"strict"`` is
-    the model's own check. Only backends that expose the runner's guard can be relaxed.
+    Only local backends exposing a runner guard can relax its ViT check. They use
+    ``"strict"`` for the model's own check, ``"pixel"`` for target pixel changes, and
+    ``"off"`` to disable target change detection. Pending user input always rejects.
+    WebSocket always runs the remote guard. In pixel mode the console additionally
+    blocks changed targets locally, reporting a failed dispatch after a remote approval.
 
-    In ``"off"`` / ``"pixel"`` mode the decision to click needs no ViT features, so the guard's
+    On local runners in ``"off"`` / ``"pixel"`` mode the decision needs no ViT features, so the guard's
     fresh-frame encode (~1-1.5 s on Apple GPUs) is deferred: :meth:`verify_action` returns
     "dispatched" at once, the click goes out, and the real ``verify_action`` (encode + ack into
     the model's context) runs on the next backend call -- in the console that is
@@ -622,6 +645,7 @@ class TaskScopedBackend(MacAgentBackend):
         self._pending_guard: Optional[Tuple[ActionStep, int, Optional[Image.Image], Image.Image, float]] = None
         self._pending_success: Optional[float] = None
         self.deferred_guards = 0
+        self.last_guard_diagnostics: Dict[str, Any] = {}
 
     @property
     def external_event_pending(self) -> Optional[Callable[[], bool]]:
@@ -662,6 +686,7 @@ class TaskScopedBackend(MacAgentBackend):
     def connect(self, goal: Optional[str], mode: str = "gui", screen_info: Optional[Dict[str, Any]] = None, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
         self._pending_guard = None  # a new session: the old ack has nowhere to go
         self._pending_success = None
+        self.last_guard_diagnostics = {}
         return self.wrapped_backend.connect(goal, mode=mode, screen_info=screen_info, reasoning_effort=reasoning_effort)
 
     def step_frame(self, image: Image.Image, timestamp_s: float, *, force_keyframe: bool = False, on_token: Optional[Callable[[str, str], None]] = None) -> BackendTurn:
@@ -671,6 +696,32 @@ class TaskScopedBackend(MacAgentBackend):
     def verify_action(self, action: ActionStep, action_seq: int, pre_image: Optional[Image.Image], fresh_image: Image.Image, timestamp_s: float, *, user_input_pending: bool = False) -> BackendGuardResult:
         self.flush_guard()
         mode = self.target_guard if self.target_guard in TARGET_GUARD_MODES else "strict"
+        self.last_guard_diagnostics = {}
+        if isinstance(self.wrapped_backend, WebSocketBackend):
+            # Preserve the real fresh frame and the server's ACK, even for a local veto.
+            info = self.last_guard_diagnostics
+            info.update(action_seq=action_seq, mode=mode, changed_pixels=None)
+            changed = (
+                target_pixels_changed(action, pre_image, fresh_image, diagnostics=info) if mode == "pixel" else None
+            )
+            remote = self.wrapped_backend.verify_action(
+                action, action_seq, pre_image, fresh_image, timestamp_s, user_input_pending=user_input_pending,
+            )
+            block = remote.dispatched and bool(user_input_pending or changed)
+            info.update(
+                remote_status=remote.status, remote_dispatched=remote.dispatched,
+                local_changed=changed, local_block=block,
+            )
+            if not block:
+                return remote
+            # This is an OS-side hold, never a fabricated server rejection. The caller
+            # sends the normal failed action_result for this action_seq exactly once.
+            return BackendGuardResult(
+                ack_id=remote.ack_id,
+                status="blocked: local_user_input_pending" if user_input_pending else "blocked: local_target_changed",
+                dispatched=False,
+                max_target_cos_dist=remote.max_target_cos_dist,
+            )
         guard = self._runner_guard() if mode != "strict" else None
         px_changed = mode == "pixel" and target_pixels_changed(action, pre_image, fresh_image)
         if guard is None or user_input_pending or px_changed:
@@ -801,7 +852,7 @@ class ConsoleAgent(MacDesktopAgent):
                 continue
             self._log(f"[USER t={timestamp_s:.1f}s] {text}")
             self._notify("on_user_input", text, timestamp_s)
-            self.verifier.reset(text)
+            self._reset_verification(text)
             self.backend.send_user_input(text, timestamp_s)
         return super().run_tick(tick_idx, timestamp_s, interactive_stdin=interactive_stdin, force_keyframe=force_keyframe)
 
@@ -1093,6 +1144,7 @@ class ConsoleCore:
         self.controller.dry_run = bool(dry)
         self.cfg.dry_run = bool(dry)
         if dry:
+            self.controller.reset_native_actions()
             self.safety_monitor.rebaseline(dispatching=False)
         else:
             self.safety_monitor.rebaseline(dispatching=True)
@@ -1122,6 +1174,7 @@ def _short_info(info: Any) -> str:
 
 def format_tick_lines(rec: Dict[str, Any]) -> List[Tuple[str, str]]:
     """``(text, color_key)`` lines for one tick summary (see :func:`skydive.mac.visualizer.tick_summary`)."""
+    from skydive.mac.console_stats import native_detail
     from skydive.mac.visualizer import OUTCOME_TEXT
 
     n = rec.get("tick", 0)
@@ -1142,6 +1195,8 @@ def format_tick_lines(rec: Dict[str, Any]) -> List[Tuple[str, str]]:
         tag = OUTCOME_TEXT.get(outcome or "", outcome or "-")
         if outcome == "blocked" and guard and guard != "dispatched":
             tag += f" ({guard})"
+        if detail := native_detail(rec):
+            tag += f" · {detail}"
         out.append((f"#{n:<4} act    {txt}{where}  → {tag}", outcome or "act"))
     elif mode in ("wait", "sleep"):
         w = rec.get("next_wait_sec")

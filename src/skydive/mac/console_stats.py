@@ -200,6 +200,21 @@ _GUARD_CHIPS: Dict[str, Tuple[str, str]] = {
     "dispatched": ("Guard passed", "ok"),
     "rejected: target_changed": ("Screen changed", "held"),
     "rejected_target_changed": ("Screen changed", "held"),
+    "blocked: local_target_changed": ("Local target changed", "held"),
+    "blocked: local_user_input_pending": ("User input", "held"),
+    "blocked: text_unverified": ("Text not verified", "held"),
+    "blocked: draft_unverified": ("Check draft", "held"),
+    "blocked: draft_protected": ("Existing draft", "held"),
+    "blocked: draft_changed": ("Draft changed", "held"),
+    "blocked: duplicate_draft": ("Duplicate message", "held"),
+    "blocked: ax_target_changed": ("Control changed", "held"),
+    "blocked: ax_unverified": ("Control not verified", "held"),
+    "blocked: ax_action_failed": ("Control action failed", "held"),
+    "blocked: ax_focus_unverified": ("Focus not verified", "held"),
+    "blocked: unsafe_submit": ("Unsafe submit", "held"),
+    "blocked: user_override": ("User control", "held"),
+    "blocked: ax_disabled": ("Control disabled", "held"),
+    "blocked: secure": ("Protected field", "held"),
     "rejected: user_input_pending": ("User input", "held"),
     "rejected: invalid_action": ("Not executed", "bad"),
     "declined_risky": ("Declined", "bad"),
@@ -209,6 +224,19 @@ _GUARD_CHIPS: Dict[str, Tuple[str, str]] = {
     "invalid_zoom_bbox": ("Invalid zoom", "held"),
     "zoom_depth_limit": ("Zoom limit", "held"),
 }
+
+
+def native_detail(rec: Dict[str, Any]) -> str:
+    """Short execution details shared by the timeline and text log."""
+    native = (rec.get("verification") or {}).get("native") or {}
+    parts = []
+    if native.get("method") and native["method"] != "none":
+        parts.append(native["method"])
+    if native.get("text_verified"):
+        parts.append("text verified")
+    if native.get("after_submit"):
+        parts.append(f"field {native['after_submit']}")
+    return " · ".join(parts)
 
 
 def guard_chip(status: str) -> Tuple[str, str]:
