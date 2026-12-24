@@ -1774,6 +1774,7 @@ def run_packed_isolation_self_check(
 
     was_training = model.training
     model.eval()
+    keep_s2_logits = L2 if (L1 + L2) > 1024 else None
     try:
         with torch.no_grad():
             out_a, _ = forward_with_offline_visual_hooks(
@@ -1781,27 +1782,33 @@ def run_packed_isolation_self_check(
                 _make_batch(torch.cat([s1_a, s2], dim=1), pos_pack, cu_pack, seq_idx_pack, max(L1, L2)),
                 position_hook=hooks.position_hook,
                 skip_loss=True,
+                logits_to_keep=keep_s2_logits,
             )
-            la = (out_a.logits if hasattr(out_a, "logits") else out_a["logits"])[:, L1:, :].float().cpu()
-            del out_a
+            la_raw = out_a.logits if hasattr(out_a, "logits") else out_a["logits"]
+            la = la_raw[:, -L2:, :].float().cpu()
+            del out_a, la_raw
 
             out_b, _ = forward_with_offline_visual_hooks(
                 model,
                 _make_batch(torch.cat([s1_b, s2], dim=1), pos_pack, cu_pack, seq_idx_pack, max(L1, L2)),
                 position_hook=hooks.position_hook,
                 skip_loss=True,
+                logits_to_keep=keep_s2_logits,
             )
-            lb = (out_b.logits if hasattr(out_b, "logits") else out_b["logits"])[:, L1:, :].float().cpu()
-            del out_b
+            lb_raw = out_b.logits if hasattr(out_b, "logits") else out_b["logits"]
+            lb = lb_raw[:, -L2:, :].float().cpu()
+            del out_b, lb_raw
 
             out_solo, _ = forward_with_offline_visual_hooks(
                 model,
                 _make_batch(s2, pos_solo, torch.tensor([0, L2], dtype=torch.int32), torch.zeros((1, L2), dtype=torch.int32), L2),
                 position_hook=hooks.position_hook,
                 skip_loss=True,
+                logits_to_keep=keep_s2_logits,
             )
-            ls = (out_solo.logits if hasattr(out_solo, "logits") else out_solo["logits"]).float().cpu()
-            del out_solo
+            ls_raw = out_solo.logits if hasattr(out_solo, "logits") else out_solo["logits"]
+            ls = ls_raw[:, -L2:, :].float().cpu()
+            del out_solo, ls_raw
 
         perturb_diff = float((la - lb).abs().max().item())
         solo_diff = float((la - ls).abs().max().item())
@@ -1909,6 +1916,7 @@ def forward_with_offline_visual_hooks(
     return_loss_details: bool = False,
     skip_loss: bool = False,
     output_router_logits: bool = False,
+    logits_to_keep: int | torch.Tensor | None = None,
 ) -> tuple[Any, torch.Tensor | WeightedLossOutput | None]:
     """Execute one training forward + Hook 3 weighted loss step using offline visual embeds.
 
@@ -2130,6 +2138,13 @@ def forward_with_offline_visual_hooks(
                 valid_src_mask[0, 0] = True
             fwd_kwargs["logits_to_keep"] = valid_src_mask
             sparse_valid_mask = valid_src_mask
+    elif skip_loss and logits_to_keep is not None:
+        base_l = _unwrap_peft_and_ddp(model)
+        import inspect
+
+        l_params = inspect.signature(base_l.forward).parameters
+        if "logits_to_keep" in l_params:
+            fwd_kwargs["logits_to_keep"] = logits_to_keep
 
     ctx = (
         position_hook.bind_position_ids(

@@ -899,6 +899,7 @@ class SFTConfig:
     init_distinct_protocol_embeddings: bool = True
     enforce_packed_isolation_check: bool = True
     packed_isolation_sample_len: int = 64
+    packed_isolation_sample1_len: int | None = None
     packed_isolation_check_backward: bool = False
     enforce_weight_update_check: bool = True
     weight_check_step: int = 10
@@ -1605,6 +1606,7 @@ def run_torch_sft_loop(
                     hooks,
                     dev,
                     sample_len=cfg.packed_isolation_sample_len,
+                    sample1_len=cfg.packed_isolation_sample1_len,
                     check_s2_backward_zero_grad=cfg.packed_isolation_check_backward,
                 )
                 if rank == 0:
@@ -1617,6 +1619,7 @@ def run_torch_sft_loop(
                         hooks,
                         dev,
                         sample_len=cfg.packed_isolation_sample_len,
+                        sample1_len=cfg.packed_isolation_sample1_len,
                         check_s2_backward_zero_grad=cfg.packed_isolation_check_backward,
                     )
                     logger.info("P0-2/P0-13 packed isolation self-check PASS: %s", json.dumps(isolation_report))
@@ -2567,6 +2570,22 @@ def _load_model_for_fsdp2(
 
     model = apply_fsdp2_sharding(model, cfg, device=device)
     model.to_empty(device=device)
+    # PyTorch nn.Module.to_empty() unties shared meta parameters across submodules (e.g. Qwen3.5-4B
+    # tie_word_embeddings=True where lm_head.weight shares embed_tokens.weight inside root fully_shard).
+    # Re-tie immediately after to_empty() so embed_tokens & lm_head share the exact same FSDP2 DTensor!
+    is_tied_emb = bool(
+        getattr(hf_cfg, "tie_word_embeddings", False)
+        or getattr(getattr(hf_cfg, "text_config", None), "tie_word_embeddings", False)
+    )
+    if is_tied_emb:
+        if hasattr(model, "tie_weights"):
+            model.tie_weights()
+        inp_emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+        out_emb = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+        if inp_emb is not None and out_emb is not None and out_emb.weight is not inp_emb.weight:
+            out_emb.weight = inp_emb.weight
+        if inp_emb is not None and out_emb is not None and out_emb.weight is not inp_emb.weight:
+            raise RuntimeError("FSDP2 tie_word_embeddings failed: lm_head.weight is not tied to embed_tokens.weight")
     _reinit_non_persistent_buffers(model, device)
 
     # Build shard -> keys plan (skipping dropped visual/MTP and already-mmapped PLE shards!)
