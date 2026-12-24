@@ -712,6 +712,10 @@ class MacDesktopAgent:
                         self._unstable_target = action
                     if exec_res and getattr(exec_res, "native", None):
                         self.verifier.evidence["native"] = dict(exec_res.native)
+                        if dispatched and exec_res.native.get("spotlight_query") is True:
+                            # Only the screen-wide keyboard target matters here. Do not retain
+                            # the query or the coordinates of a compound click-and-type.
+                            self._unstable_target = ActionStep(action_type=ActionType.TYPE.value)
                     self.verifier.completed(action, action_seq, dispatched, error)
                     if self.verifier.evidence.get("blocked"):
                         guard_status = "blocked: " + self.verifier.evidence["blocked"]
@@ -805,6 +809,16 @@ class MacDesktopAgent:
 
         return tel
 
+    def _settle_interrupted(self) -> bool:
+        """Check for takeover without consuming the override needed by the dispatch guard."""
+        hold_reason = getattr(self.safety_monitor, "hold_reason", None)
+        return bool(
+            self.safety_monitor.is_stopped or self._pending_user_input
+            or getattr(self, "inbox", None) or getattr(self.safety_monitor, "user_override_detected", False)
+            or (callable(hold_reason) and hold_reason())
+            or (self._controller is not None and self._controller.dry_run)
+        )
+
     def run_tick(
         self,
         tick_idx: int,
@@ -833,17 +847,24 @@ class MacDesktopAgent:
         if previous is not None and not self._controller.dry_run:
             from skydive.mac.console import target_pixels_changed
 
-            for sample in range(1, 3):
-                if self.safety_monitor.is_stopped or self._pending_user_input:
+            spotlight = previous.action_type == ActionType.TYPE.value
+            # A caret can stay steady for several frames before Spotlight opens its results.
+            # Wait at least 450 ms, then stop after a quiet frame following a screen change.
+            changed = False
+            for sample in range(1, 6 if spotlight else 3):
+                if self._settle_interrupted():
                     break
-                self._sleep(.06)
-                if self.safety_monitor.is_stopped:
+                self._sleep(.15 if spotlight else .06)
+                if spotlight and interactive_stdin and not self.safety_monitor.is_stopped:
+                    self._handle_stdin_command(timestamp_s)
+                if self._settle_interrupted():
                     break
                 latest = self._capturer.capture_frame(**capture_options)
                 stable = not target_pixels_changed(previous, pre_image, latest)
+                changed |= not stable
                 pre_image = latest
                 self.verifier.evidence.update(settle_samples=sample, target_stable=stable)
-                if stable:
+                if stable and (not spotlight or (sample >= 3 and changed)):
                     break
             force_keyframe = True
             self.verifier.evidence["force_keyframe"] = True

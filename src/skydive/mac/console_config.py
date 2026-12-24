@@ -21,7 +21,8 @@ ENV_PREFER = "SKYDUPLEX_CONSOLE_PREFER_CONFIG"
 # model rarely thinks of Spotlight for apps that are not on screen (probe: hotkey first on 0/6
 # open-app goals without it, 5/6 with it; 0/4 misfires when the app is already visible).
 DEFAULT_TASK_HINT = (
-    "提示：要打开屏幕上看不到的应用时，按 hotkey(\"cmd+space\") 打开聚焦搜索，输入应用名后按 key(\"enter\")。"
+    "提示：要打开屏幕上看不到的应用时，按 hotkey(\"cmd+space\") 打开聚焦搜索并输入应用名。"
+    "聚焦搜索里单击只选中，确认选中的是目标应用后按 key(\"enter\") 打开。"
     "屏幕上已有的应用直接操作。"
 )
 

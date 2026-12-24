@@ -574,6 +574,19 @@ class MacInputController:
         if self.safety_monitor is not None:
             self.safety_monitor.record_synthetic_cursor(x_pt, y_pt)
         self._post_quartz(ev)
+        # Only record completed CGEventPost calls. App receipt is a separate observation.
+        if self.native_actions is not None:
+            name = {
+                _K_CG_EVENT_MOUSE_MOVED: "move",
+                _K_CG_EVENT_LEFT_MOUSE_DOWN: "leftDown",
+                _K_CG_EVENT_LEFT_MOUSE_UP: "leftUp",
+                _K_CG_EVENT_RIGHT_MOUSE_DOWN: "rightDown",
+                _K_CG_EVENT_RIGHT_MOUSE_UP: "rightUp",
+                _K_CG_EVENT_OTHER_MOUSE_DOWN: "otherDown",
+                _K_CG_EVENT_OTHER_MOUSE_UP: "otherUp",
+            }.get(ev_type)
+            if name:
+                self.native_actions.evidence.setdefault("mouse_posted", []).append(name)
         if ev_type == self._qconst("kCGEventMouseMoved", _K_CG_EVENT_MOUSE_MOVED):
             if self.click_hover_s > 0.0:
                 time.sleep(self.click_hover_s)

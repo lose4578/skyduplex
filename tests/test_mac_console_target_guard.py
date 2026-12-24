@@ -270,3 +270,112 @@ def test_changed_target_waits_for_bounded_local_samples_then_replans(extra, stab
     assert ticks[-1].verification["settle_samples"] == len(extra)
     assert ticks[-1].verification["target_stable"] is stable
     assert len(b.reports) == 1 and not b.reports[0]["dispatched"]
+
+
+def _spotlight_agent(monkeypatch, *, spotlight=True, dry=False, success=True, next_action=None):
+    from skydive.mac.input_control import ActionExecutionResult
+    from tests.test_mac_verification import Turns, make_agent
+
+    turns = Turns('type("钉钉")', next_action, None)
+    ticks = []
+    agent, quartz = make_agent(turns, lambda: None, dry=dry, observers=[SimpleNamespace(on_tick=ticks.append)])
+    delays = []
+    agent._sleep = delays.append
+    writes = []
+
+    def execute(action):
+        writes.append(action.action_type)
+        return ActionExecutionResult(
+            success and not dry, dry, action.action_type, error=None if success else "execution_failed",
+            native={"text_verified": success, "spotlight_query": spotlight},
+        )
+
+    monkeypatch.setattr(agent._controller, "execute", execute)
+    assert agent.run_tick(0, 0.0).dispatched is (success and not dry)
+    assert writes == ["type"] and not delays and not quartz.posted
+    return agent, turns, ticks, delays, writes
+
+
+@pytest.mark.parametrize("samples,stable", [
+    ([160, 160, 161], True),            # Early expansion still gets at least 450 ms.
+    ([0, 0, 160, 161], True),           # The first two stable samples only show the query.
+    ([0, 0, 0, 160, 161], True),        # Confirm stability on the last available sample.
+    ([0, 0, 0, 0, 0], True),            # Never expanded, bounded wait.
+    ([0, 100, 0, 100, 0], False),       # No stable frame, still replan from the newest one.
+])
+def test_spotlight_waits_for_results_then_decodes_latest_full_frame(monkeypatch, samples, stable):
+    agent, turns, ticks, delays, writes = _spotlight_agent(monkeypatch)
+    base = Image.new("RGB", (256, 128))
+    # A change covering ~19% of the screen, away from the centre, exercises the keyboard rule.
+    frames = [base] + [_patched(base, (0, 0, 48, 128), value=v) for v in samples]
+    source = iter([*frames, base])
+    agent._capturer = SimpleNamespace(capture_frame=lambda **kw: next(source))
+    assert agent.run_tick(1, 0.5).mode == "wait"
+    assert ticks[-1].frame is frames[-1]
+    assert ticks[-1].verification["force_keyframe"]
+    assert ticks[-1].verification["settle_samples"] == len(samples)
+    assert ticks[-1].verification["target_stable"] is stable
+    agent.run_tick(2, 1.5)
+    assert delays == [.15] * len(samples)
+    assert turns.frames == [False, True, False]
+    assert writes == ["type"] and len(turns.reports) == 1
+
+
+@pytest.mark.parametrize("case", ["dry_run", "ordinary", "failed", "new_task", "follow_up", "switch_to_dry_run"])
+def test_spotlight_sampling_is_scoped_to_one_verified_live_query(monkeypatch, case):
+    agent, turns, _, delays, writes = _spotlight_agent(
+        monkeypatch, spotlight=case != "ordinary", dry=case == "dry_run", success=case != "failed",
+    )
+    if case == "new_task":
+        agent._reset_verification("new task")
+    elif case == "follow_up":
+        agent.inbox.append(("input", "stop searching"))
+    elif case == "switch_to_dry_run":
+        agent._controller.dry_run = True
+    agent.run_tick(1, .5)
+    assert not delays and writes == ["type"]
+    # Existing failure and user-input recovery still force their own full frame.
+    assert turns.frames == [False, case in ("failed", "follow_up")]
+
+
+@pytest.mark.parametrize("interrupt", ["stop", "pending", "inbox"])
+def test_spotlight_wait_interrupts_before_next_capture(monkeypatch, interrupt):
+    agent, turns, _, delays, writes = _spotlight_agent(monkeypatch)
+    initial = Image.new("RGB", (256, 128))
+    frames = iter([initial])
+    agent._capturer = SimpleNamespace(capture_frame=lambda **kw: next(frames))
+
+    def interrupt_wait(seconds):
+        delays.append(seconds)
+        if interrupt == "stop":
+            agent.safety_monitor.trigger_stop("user_stop")
+        elif interrupt == "pending":
+            agent._pending_user_input = True
+        else:
+            agent.inbox.append(("input", "stop searching"))
+
+    agent._sleep = interrupt_wait
+    agent.run_tick(1, .5)
+    assert delays == [.15] and writes == ["type"]
+    assert len(turns.reports) == 1
+
+
+def test_spotlight_settling_does_not_skip_the_next_enter_guard(monkeypatch):
+    agent, turns, _, delays, writes = _spotlight_agent(monkeypatch, next_action='key("enter")')
+    before = Image.new("RGB", (256, 128))
+    expanded = _patched(before, (0, 0, 48, 128))
+    frames = iter([before, expanded, expanded, expanded, before])
+    agent._capturer = SimpleNamespace(capture_frame=lambda **kw: next(frames))
+
+    def guard(action, seq, pre, fresh, ts, **kwargs):
+        from skydive.mac.backends import BackendGuardResult
+
+        assert action.action_type == "key" and seq == 2
+        assert pre is expanded and fresh is before and target_pixels_changed(action, pre, fresh)
+        return BackendGuardResult(seq, "rejected: target_changed", False, .2)
+
+    monkeypatch.setattr(turns, "verify_action", guard)
+    tick = agent.run_tick(1, .5)
+    assert not tick.dispatched and tick.guard_status == "rejected: target_changed"
+    assert delays == [.15] * 3 and writes == ["type"]
+    assert not turns.reports[-1]["dispatched"]

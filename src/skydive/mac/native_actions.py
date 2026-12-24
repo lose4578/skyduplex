@@ -169,6 +169,8 @@ class NativeActions:
         self.write_failed = False
         self.submitted = None
         self.draft = result.snapshot
+        if self.draft.is_spotlight_query:
+            self.evidence["spotlight_query"] = True
 
     def execute(
         self, step: ActionStep, point: tuple[float, float] | None, *,

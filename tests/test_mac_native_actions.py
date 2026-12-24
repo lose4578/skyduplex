@@ -102,6 +102,27 @@ def test_compound_focus_and_repeated_type_are_idempotent(field):
     assert not field.quartz.posted
 
 
+@pytest.mark.parametrize("app,expected", [
+    ("com.apple.Spotlight", True), ("com.apple.campo", True), (DING, False),
+])
+def test_only_verified_spotlight_search_requests_settling(field, app, expected):
+    field.app, field.role, field.subrole = app, "AXTextField", "AXSearchField"
+    assert field.run(TYPE).native.get("spotlight_query", False) is expected
+    field.failure = True
+    assert "spotlight_query" not in field.run(TYPE).native
+
+
+def test_pointer_evidence_reports_only_events_actually_posted(field):
+    assert field.run(CLICK).native["mouse_posted"] == ["move", "leftDown", "leftUp"]
+    assert field.run("move(500,500)").native["mouse_posted"] == ["move"]
+    def fail_on_press(tap, event):
+        if event[1] == 1:
+            raise RuntimeError("press failed")
+    field.quartz.CGEventPost = fail_on_press
+    failed = field.run(CLICK)
+    assert not failed.dispatched and failed.native["mouse_posted"] == ["move"]
+
+
 @pytest.mark.parametrize("missing", ["unknown", "secure", "disabled", "different", "lost_focus"])
 def test_never_clear_or_type_into_previous_field(field, missing):
     if missing == "unknown":
@@ -233,7 +254,9 @@ def test_single_send_consumes_consent_even_if_ui_clears_quickly(field):
         field.value = ""
     field.quartz.CGEventPost = post
     sent = field.run(CLICK)
-    assert sent.dispatched and sent.native == {"draft_verified": True, "after_submit": "empty"}
+    assert sent.dispatched and sent.native == {
+        "draft_verified": True, "after_submit": "empty", "mouse_posted": ["move", "leftDown", "leftUp"],
+    }
     assert not field.run(CLICK).dispatched
     assert not field.run(TYPE).dispatched
     assert not field.run('key("enter")').dispatched
@@ -311,7 +334,9 @@ def test_console_follow_up_after_newline_allows_one_verified_send_click(field, m
     agent.inbox.append(("input", "没法送啊，发送"))
     assert agent.run_tick(12, 12.0).dispatched
     assert backend.inputs == ["没法送啊，发送"] and backend.frames[-1]
-    assert agent.verifier.evidence["native"] == {"draft_verified": True, "after_submit": "empty"}
+    assert agent.verifier.evidence["native"] == {
+        "draft_verified": True, "after_submit": "empty", "mouse_posted": ["move", "leftDown", "leftUp"],
+    }
     assert field.value == "" and field.writes == 1
     assert not agent.run_tick(13, 13.0).dispatched
     assert [ev[:2] for ev in quartz.posted[2:]] == [("mouse", 5), ("mouse", 1), ("mouse", 2)]

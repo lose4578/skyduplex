@@ -764,6 +764,8 @@ details summary { cursor:pointer; color:var(--muted); }
         ["feedback sent", v.sent], ["full frame requested", v.force_keyframe],
         ["before input", describe(v.pre_input)], ["editor verified", v.editor_verified],
         ["input method", v.native?.method], ["focus method", v.native?.focus],
+        ["mouse events posted", v.native?.mouse_posted?.join(" → ")],
+        ["Spotlight input", v.native?.spotlight_query],
         ["text verified", v.native?.text_verified], ["text error", v.native?.text_error],
         ["draft verified", v.native?.draft_verified], ["after submit", v.native?.after_submit],
         ["remote guard", v.guard?.remote_status],

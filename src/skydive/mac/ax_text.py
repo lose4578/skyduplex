@@ -37,6 +37,10 @@ class TextSnapshot:
     empty: bool
     digest: bytes = field(repr=False)
 
+    @property
+    def is_spotlight_query(self) -> bool:
+        return self.app in _SPOTLIGHT and self.role in ("AXTextField", "AXSearchField")
+
     def submission_key(self, value: str | None = None) -> tuple[str, int, int, bytes]:
         """A chat may replace its editor after submitting. Scope deduplication to its window."""
         return self.app, self.pid, self.window, self.digest if value is None else _digest(value)
