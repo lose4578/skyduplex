@@ -505,7 +505,8 @@ class ConsoleExtras:
                 q = self.prefs
                 return providers_from_env(str(q.get("voice_provider") or "dashscope"), str(q.get("voice_fallback") or "gemini"),
                                           dashscope_model=str(q.get("voice_dashscope_model") or ""),
-                                          gemini_model=str(q.get("voice_gemini_model") or ""))
+                                          gemini_model=str(q.get("voice_gemini_model") or ""),
+                                          hotwords=str(q.get("voice_hotwords") or ""))
 
             ui.voice = VoiceInput(providers=providers, sink=ui, set_hold=self.core.set_dictating,
                                   post=lambda fn: AppHelper.callAfter(fn), log=self.log)

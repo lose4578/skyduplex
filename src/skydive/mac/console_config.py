@@ -95,15 +95,18 @@ FIELDS: Tuple[Field, ...] = (
     Field("voice_fallback", "voice_fallback", "choice", "gemini", "Fallback speech service",
           (("gemini", "Google Gemini Live"), ("dashscope", "Alibaba Cloud Model Studio (DashScope)"), ("none", "None")), hot=True,
           section="shortcuts", description="Gets the same recording if the first service fails."),
-    Field("voice_dashscope_model", "voice_dashscope_model", "text", "paraformer-realtime-v2", "DashScope model", hot=True,
-          section="shortcuts", help="paraformer-realtime-v2, fun-asr-realtime, …"),
+    Field("voice_hotwords", "voice_hotwords", "text", "SkyDuplex", "Hot words", hot=True, section="shortcuts",
+          help="names, apps, terms; comma-separated",
+          description="Names and terms the Alibaba Cloud service should spell exactly like this."),
+    Field("voice_dashscope_model", "voice_dashscope_model", "text", "qwen-audio-3.1-asr-flash", "DashScope model", hot=True,
+          section="shortcuts", help="qwen-audio-3.1-asr-flash, fun-asr-realtime, …"),
     Field("voice_gemini_model", "voice_gemini_model", "text", "gemini-transcribe-live-1", "Gemini model", hot=True, section="shortcuts"),
 )
 
 FIELD_BY_KEY: Dict[str, Field] = {f.key: f for f in FIELDS}
 # keys with no command-line flag: always taken from the file (or the default)
 CONFIG_ONLY = ("action_speed", "target_guard", "start_mode", "allow_execute", "record", "confirm_mode", "confirm_seconds", "hotkey_focus", "hotkey_pause", "notify", "notify_sound", "task_hint",
-               "voice_hotkey", "voice_mode", "voice_provider", "voice_fallback", "voice_dashscope_model", "voice_gemini_model")
+               "voice_hotkey", "voice_mode", "voice_provider", "voice_fallback", "voice_hotwords", "voice_dashscope_model", "voice_gemini_model")
 
 
 def config_path() -> Path:

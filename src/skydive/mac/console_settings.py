@@ -61,7 +61,7 @@ PAGE_GROUPS: Dict[str, Tuple[Tuple[str, Tuple[str, ...]], ...]] = {
     "safety": (("Confirmation", ("confirm_mode", "confirm_seconds")), ("Before clicking", ("target_guard",)),
                ("Pace & limits", ("action_speed", "max_ticks"))),
     "shortcuts": (("Keyboard shortcuts", ("hotkey_focus", "hotkey_pause")),
-                  ("Voice input", ("voice_hotkey", "voice_mode", "voice_provider", "voice_fallback", "voice_dashscope_model", "voice_gemini_model")),
+                  ("Voice input", ("voice_hotkey", "voice_mode", "voice_provider", "voice_fallback", "voice_hotwords", "voice_dashscope_model", "voice_gemini_model")),
                   ("Notifications", ("notify", "notify_sound")),
                   ("App icon", ("dock_icon",))),
     "recording": (("Task recordings", ("record", "runs_dir")),),

@@ -34,6 +34,9 @@ class RecQuartz:
     def CGEventSetIntegerValueField(self, *_a: Any) -> None:
         return None
 
+    def CGEventSetFlags(self, *_a: Any) -> None:
+        return None
+
     def CGEventPost(self, _tap: int, ev: Any) -> None:
         self.posted.append(ev)
 

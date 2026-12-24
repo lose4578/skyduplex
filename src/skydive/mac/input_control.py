@@ -547,8 +547,11 @@ class MacInputController:
         assert self._quartz is not None
         return int(getattr(self._quartz, name, default))
 
-    def _post_quartz(self, event: Any) -> None:
+    def _post_quartz(self, event: Any, *, flags: int = 0) -> None:
         assert self._quartz is not None
+        # Always set the modifiers: a new event starts with those of the last posted one, so after
+        # cmd+space or cmd+a plain text would go out as Cmd+text and be dropped.
+        self._quartz.CGEventSetFlags(event, int(flags))
         tap = self._qconst("kCGHIDEventTap", _K_CG_HID_EVENT_TAP)
         self._quartz.CGEventPost(tap, event)
         if self.event_delay_s > 0.0:
@@ -586,9 +589,7 @@ class MacInputController:
         assert self._quartz is not None
         for is_down in (True, False):
             ev = self._quartz.CGEventCreateKeyboardEvent(None, int(keycode), is_down)
-            if flags:
-                self._quartz.CGEventSetFlags(ev, int(flags))
-            self._post_quartz(ev)
+            self._post_quartz(ev, flags=flags)
 
     def _quartz_type_unicode(self, text: str) -> None:
         assert self._quartz is not None

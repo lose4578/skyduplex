@@ -1458,6 +1458,7 @@ def run_console(
             "voice_mode": getattr(args, "voice_mode", None) or "hold",
             "voice_provider": getattr(args, "voice_provider", None) or "dashscope",
             "voice_fallback": getattr(args, "voice_fallback", None) or "gemini",
+            "voice_hotwords": getattr(args, "voice_hotwords", None) or "",
             "voice_dashscope_model": getattr(args, "voice_dashscope_model", None) or "",
             "voice_gemini_model": getattr(args, "voice_gemini_model", None) or "",
             "notify": getattr(args, "notify", True),

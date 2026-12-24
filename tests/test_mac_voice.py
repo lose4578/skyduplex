@@ -480,25 +480,103 @@ def test_dashscope_provider_streams_and_joins_sentences() -> None:
 
         return SimpleNamespace(audio=SimpleNamespace(asr=SimpleNamespace(recognize=recognize)))
 
-    p = V.DashScopeProvider("sk-x", workspace="ws-1", region="cn-beijing", client_factory=factory)
+    p = V.DashScopeProvider("sk-x", model="paraformer-realtime-v2", workspace="ws-1", region="cn-beijing", client_factory=factory)
     partials: List[str] = []
     out = p.transcribe(iter([b"a" * 3200, b"b" * 3200]), partials.append)
     assert out == "打开浏览器。搜索天气。"
     assert partials == ["打开", "打开浏览器。", "打开浏览器。搜索", "打开浏览器。搜索天气。"]
     assert rec.frames == [b"a" * 3200, b"b" * 3200] and rec.calls == ["start", "stop", "close"]
-    assert seen["workspace"] == "ws-1" and seen["recognize"]["model"] == V.DEFAULT_DASHSCOPE_MODEL
+    assert seen["workspace"] == "ws-1" and seen["recognize"]["model"] == "paraformer-realtime-v2"
+    assert "parameters" not in seen["recognize"]  # this model takes no instant hot words
     assert seen["recognize"]["sample_rate"] == 16000 and seen["recognize"]["format"] == "pcm"
 
 
 def test_dashscope_provider_keeps_an_unfinished_tail_and_raises_send_errors() -> None:
     rec = FakeRecognition([("打开浏览器。", True), ("搜", False)])
     fac = lambda **_k: SimpleNamespace(audio=SimpleNamespace(asr=SimpleNamespace(recognize=lambda **_r: rec)))  # noqa: E731
-    assert V.DashScopeProvider("k", client_factory=fac).transcribe(iter([b"a"]), lambda _t: None) == "打开浏览器。搜"
+    assert V.DashScopeProvider("k", model="fun-asr-realtime", client_factory=fac).transcribe(iter([b"a"]), lambda _t: None) == "打开浏览器。搜"
     bad = FakeRecognition([], send_error=ConnectionError("socket closed"))
     fac2 = lambda **_k: SimpleNamespace(audio=SimpleNamespace(asr=SimpleNamespace(recognize=lambda **_r: bad)))  # noqa: E731
     with pytest.raises(V.VoiceError, match="socket closed"):
-        V.DashScopeProvider("k", client_factory=fac2).transcribe(iter([b"a"]), lambda _t: None)
+        V.DashScopeProvider("k", model="fun-asr-realtime", client_factory=fac2).transcribe(iter([b"a"]), lambda _t: None)
     assert "stop" in bad.calls and "close" in bad.calls
+
+
+def _two_pass(rec: Any, answer: Any, **kw: Any) -> Tuple[V.DashScopeProvider, Dict[str, Any]]:
+    """Provider on its default (whole-recording) model; ``answer`` is that model's text or error."""
+    seen: Dict[str, Any] = {}
+
+    def recognize(**rk: Any) -> Any:
+        seen["recognize"] = rk
+        if isinstance(rec, Exception):
+            raise rec
+        return rec
+
+    def create(**ck: Any) -> Any:
+        seen["create"] = ck
+        if isinstance(answer, Exception):
+            raise answer
+        return SimpleNamespace(json=lambda: {"output": {"text": answer}})
+
+    client = SimpleNamespace(audio=SimpleNamespace(asr=SimpleNamespace(recognize=recognize)),
+                             multimodal=SimpleNamespace(chat=SimpleNamespace(create=create)))
+    return V.DashScopeProvider("k", client_factory=lambda **_k: client, **kw), seen
+
+
+def test_dashscope_sends_the_whole_recording_for_the_final_text() -> None:
+    import base64
+    import io
+    import wave
+
+    p, seen = _two_pass(FakeRecognition([("打开流览器。", True)]), "打开浏览器。", hotwords=["SkyDuplex", "张小满"])
+    assert p.transcribe(iter([b"a" * 3200, b"b" * 3200]), lambda _t: None) == "打开浏览器。"
+    audio = seen["create"]["messages"][0]["content"][0]["input_audio"]
+    with wave.open(io.BytesIO(base64.b64decode(audio["data"]))) as w:
+        assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (16000, 1, 2)
+        assert w.readframes(w.getnframes()) == b"a" * 3200 + b"b" * 3200
+    assert seen["create"]["model"] == V.DEFAULT_DASHSCOPE_MODEL
+    vocabulary = {"SkyDuplex": 50, "张小满": 50}
+    assert seen["create"]["parameters"]["vocabulary"] == vocabulary
+    assert seen["recognize"]["parameters"]["vocabulary"] == vocabulary
+
+
+def test_dashscope_shows_live_text_while_speaking() -> None:
+    rec = FakeRecognition([("打开", False)])
+    rec._stopped.set()  # answer at once, like the service, not only after the end of the audio
+    p, _seen = _two_pass(rec, "打开浏览器。")
+    shown = threading.Event()
+
+    def speech() -> Any:
+        yield b"a" * 3200
+        assert shown.wait(2.0), "no live text before the end of the audio"
+
+    assert p.transcribe(speech(), lambda t: shown.set() if t == "打开" else None) == "打开浏览器。"
+
+
+def test_dashscope_live_text_failure_does_not_lose_the_utterance() -> None:
+    p, _seen = _two_pass(ConnectionError("timed out"), "打开浏览器。")
+    assert p.transcribe(iter([b"a" * 3200]), lambda _t: None) == "打开浏览器。"
+
+
+def test_dashscope_uses_the_live_text_when_the_final_request_fails() -> None:
+    p, _seen = _two_pass(FakeRecognition([("打开浏览器。", True)]), TimeoutError("slow"))
+    assert p.transcribe(iter([b"a" * 3200]), lambda _t: None) == "打开浏览器。"
+    p, _seen = _two_pass(ConnectionError("no network"), TimeoutError("slow"))
+    with pytest.raises(TimeoutError, match="slow"):
+        p.transcribe(iter([b"a" * 3200]), lambda _t: None)
+
+
+def test_dashscope_does_not_send_an_empty_recording() -> None:
+    p, seen = _two_pass(FakeRecognition([]), "x")
+    assert p.transcribe(iter([]), lambda _t: None) == ""
+    assert "create" not in seen
+
+
+def test_hotwords_are_split_and_kept_within_the_service_limits() -> None:
+    assert V.parse_hotwords(" SkyDuplex，张小满、pull request;飞书\n飞书, ") == ["SkyDuplex", "张小满", "pull request", "飞书"]
+    assert V.parse_hotwords("长" * 16 + "," + "a b c d e f g h") == []  # rejected by the service
+    weights = V.hotword_weights([f"w{i}" for i in range(60)])
+    assert list(weights.values()) == [50] * 50 + [5] * 10  # at most 50 words may have weight 50
 
 
 class FakeLiveSession:
@@ -578,7 +656,7 @@ def test_providers_from_env_order_and_missing_keys() -> None:
     env = {"DASHSCOPE_API_KEY": "sk-1", "DASHSCOPE_WORKSPACE": "ws-1", "GEMINI_API_KEY": "g-1"}
     ps = V.providers_from_env("dashscope", "gemini", env=env)
     assert [p.name for p in ps] == ["dashscope", "gemini"]
-    assert ps[0].workspace == "ws-1" and ps[0].model == "paraformer-realtime-v2"
+    assert ps[0].workspace == "ws-1" and ps[0].model == "qwen-audio-3.1-asr-flash"
     assert [p.name for p in V.providers_from_env("gemini", "dashscope", env=env)] == ["gemini", "dashscope"]
     assert [p.name for p in V.providers_from_env("dashscope", "none", env=env)] == ["dashscope"]
     assert [p.name for p in V.providers_from_env("dashscope", "dashscope", env=env)] == ["dashscope"]
@@ -586,6 +664,7 @@ def test_providers_from_env_order_and_missing_keys() -> None:
     assert V.providers_from_env("dashscope", "gemini", env={}) == []
     m = V.providers_from_env("dashscope", "gemini", env=env, dashscope_model="fun-asr-realtime", gemini_model="g-x")
     assert m[0].model == "fun-asr-realtime" and m[1].model == "g-x"
+    assert V.providers_from_env("dashscope", "none", env=env, hotwords="张小满, 飞书")[0].hotwords == ["张小满", "飞书"]
 
 
 def test_short_error_drops_dumped_headers() -> None:
@@ -679,7 +758,7 @@ def test_config_fields_and_settings_page() -> None:
     from skydive.mac import console_config as cc
     from skydive.mac import console_settings as cs
 
-    keys = ("voice_hotkey", "voice_mode", "voice_provider", "voice_fallback", "voice_dashscope_model", "voice_gemini_model")
+    keys = ("voice_hotkey", "voice_mode", "voice_provider", "voice_fallback", "voice_hotwords", "voice_dashscope_model", "voice_gemini_model")
     for k in keys:
         f = cc.FIELD_BY_KEY[k]
         assert f.hot and f.section == "shortcuts" and k in cc.CONFIG_ONLY

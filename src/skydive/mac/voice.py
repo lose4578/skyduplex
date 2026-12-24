@@ -15,8 +15,9 @@ guess when the user stopped speaking.
 
 Providers stream 16 kHz mono PCM16 and run on a worker thread:
 
-* :class:`DashScopeProvider` -- Alibaba Cloud Model Studio (百炼) realtime ASR via the ``dashscope``
-  SDK (``paraformer-realtime-v2`` by default). Env: ``DASHSCOPE_API_KEY``, ``DASHSCOPE_WORKSPACE``
+* :class:`DashScopeProvider` -- Alibaba Cloud Model Studio (百炼) via the ``dashscope`` SDK. By default a
+  streaming model shows live text while you speak, and the whole recording goes to
+  ``qwen-audio-3.1-asr-flash`` on release for the (more accurate) text that is sent. Env: ``DASHSCOPE_API_KEY``, ``DASHSCOPE_WORKSPACE``
   (``ws-...``, needed for workspace keys), ``DASHSCOPE_REGION`` (default ``cn-beijing``).
 * :class:`GeminiLiveProvider` -- Gemini Live API transcription via ``google-genai``
   (``gemini-transcribe-live-1``), push-to-talk with manual activity start / end. Env:
@@ -30,16 +31,22 @@ Install: ``pip install -e '.[mac,voice]'``. Imports of AVFoundation / the SDKs a
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
+import io
 import os
+import re
 import threading
 import time
+import wave
 from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Sequence
 
 SAMPLE_RATE = 16000
 FRAME_BYTES = 3200  # 100 ms of 16 kHz mono int16
 
-DEFAULT_DASHSCOPE_MODEL = "paraformer-realtime-v2"
+DEFAULT_DASHSCOPE_MODEL = "qwen-audio-3.1-asr-flash"
+DASHSCOPE_LIVE_MODEL = "qwen-audio-3.1-asr-flash-streaming"  # live text for the whole-recording models
+DASHSCOPE_RECORDING_MODELS = ("qwen-audio-3.1-asr-flash", "qwen-audio-3.0-asr-flash")
 DEFAULT_GEMINI_MODEL = "gemini-transcribe-live-1"
 
 
@@ -52,6 +59,18 @@ def short_error(exc: BaseException, limit: int = 160) -> str:
     msg = str(exc) or type(exc).__name__
     msg = msg.split(" -+-+- ")[0].strip().splitlines()[0] if msg.strip() else type(exc).__name__
     return msg if len(msg) <= limit else msg[: limit - 1] + "…"
+
+
+def parse_hotwords(text: str) -> List[str]:
+    """Split the hot-word setting (commas, 、, semicolons or new lines), dropping what the service
+    rejects: over 15 characters, or over 7 words for plain ASCII."""
+    words = [" ".join(w.split()) for w in re.split(r"[,，、;；\n]", text or "")]
+    return [w for w in dict.fromkeys(words) if w and (len(w.split()) <= 7 if w.isascii() else len(w) <= 15)]
+
+
+def hotword_weights(words: Sequence[str]) -> Dict[str, int]:
+    """Weight 50 is the only one that reliably fixes made-up names; the service allows 50 of those."""
+    return {w: 50 if i < 50 else 5 for i, w in enumerate(words[:2000])}
 
 
 # ---------------------------------------------------------------------------
@@ -455,14 +474,22 @@ class Provider(Protocol):
 
 
 class DashScopeProvider:
-    """Alibaba Cloud Model Studio (百炼) realtime ASR (``dashscope`` SDK, WebSocket)."""
+    """Alibaba Cloud Model Studio (百炼) speech recognition (``dashscope`` SDK).
+
+    With one of :data:`DASHSCOPE_RECORDING_MODELS` the final text comes from the whole recording, and a
+    streaming model only provides the live text (also used if the final request fails). Any other
+    model is a streaming one and provides both."""
 
     name = "dashscope"
 
     def __init__(self, api_key: str, *, model: str = DEFAULT_DASHSCOPE_MODEL, workspace: Optional[str] = None,
-                 region: Optional[str] = None, timeout_s: float = 30.0, client_factory: Optional[Callable[..., Any]] = None) -> None:
+                 region: Optional[str] = None, timeout_s: float = 30.0, final_timeout_s: float = 7.0,
+                 hotwords: Sequence[str] = (), client_factory: Optional[Callable[..., Any]] = None) -> None:
         self.api_key = api_key
         self.model = model or DEFAULT_DASHSCOPE_MODEL
+        self.hotwords = list(hotwords)
+        # below VoiceInput.provider_timeout_s, so a slow final request still leaves time for the live text
+        self.final_timeout_s = float(final_timeout_s)
         self.workspace = workspace or None
         self.region = region or None
         self.timeout_s = float(timeout_s)
@@ -483,8 +510,62 @@ class DashScopeProvider:
         return dashscope.Client(**kw)
 
     def transcribe(self, chunks: Iterator[bytes], on_partial: Callable[[str], None]) -> str:
+        if self.model not in DASHSCOPE_RECORDING_MODELS:
+            return self._stream(self.model, chunks, on_partial)
+        tape = AudioTape()  # own copy: a slow or failed live connection must not hold up the recording
+        live: Dict[str, str] = {}
+
+        def run_live() -> None:
+            try:
+                live["text"] = self._stream(DASHSCOPE_LIVE_MODEL, tape.reader(), on_partial)
+            except Exception:
+                pass  # only the live text is lost
+
+        worker = threading.Thread(target=run_live, name="voice-dashscope-live", daemon=True)
+        worker.start()
+        pcm = bytearray()
+        try:
+            for chunk in chunks:
+                pcm += chunk
+                tape.append(chunk)
+        finally:
+            tape.close()
+        if not pcm:
+            return ""
+        try:
+            return self._recognize_recording(bytes(pcm))
+        except Exception:
+            worker.join(timeout=1.0)
+            if live.get("text"):
+                return live["text"]
+            raise
+
+    def _vocabulary(self, model: str) -> Dict[str, Any]:
+        # instant hot words: Qwen-Audio models only (the others need a list created in advance)
+        return {"vocabulary": hotword_weights(self.hotwords)} if self.hotwords and model.startswith("qwen-audio-") else {}
+
+    def _recognize_recording(self, pcm: bytes) -> str:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SAMPLE_RATE)
+            w.writeframes(pcm)
+        audio = {"data": base64.b64encode(buf.getvalue()).decode("ascii"), "format": "wav"}
+        resp = self._client().multimodal.chat.create(
+            model=self.model,
+            messages=[{"role": "user", "content": [{"type": "input_audio", "input_audio": audio}]}],
+            parameters={"format": "wav", "sample_rate": SAMPLE_RATE, **self._vocabulary(self.model)},
+            timeout=self.final_timeout_s, max_retries=0,
+            raw=True,  # the SDK's parsed reply is a chat completion, which has no field for the transcript
+        )
+        return str(resp.json()["output"]["text"] or "")
+
+    def _stream(self, model: str, chunks: Iterator[bytes], on_partial: Callable[[str], None]) -> str:
+        extra = self._vocabulary(model)
         # ``timeout`` is the socket's idle timeout per receive (not a cap on the utterance length)
-        rec = self._client().audio.asr.recognize(model=self.model, format="pcm", sample_rate=SAMPLE_RATE, timeout=self.timeout_s)
+        rec = self._client().audio.asr.recognize(model=model, format="pcm", sample_rate=SAMPLE_RATE, timeout=self.timeout_s,
+                                                 **({"parameters": extra} if extra else {}))
         rec.start()
         send_err: List[BaseException] = []
 
@@ -620,7 +701,7 @@ class GeminiLiveProvider:
 
 
 def providers_from_env(primary: str = "dashscope", fallback: str = "gemini", *, dashscope_model: str = "",
-                       gemini_model: str = "", env: Optional[Dict[str, str]] = None) -> List[Provider]:
+                       gemini_model: str = "", hotwords: str = "", env: Optional[Dict[str, str]] = None) -> List[Provider]:
     """Providers in the order to try them, skipping the ones without credentials."""
     e = os.environ if env is None else env
     out: List[Provider] = []
@@ -630,7 +711,7 @@ def providers_from_env(primary: str = "dashscope", fallback: str = "gemini", *, 
         if name == "dashscope" and e.get("DASHSCOPE_API_KEY"):
             out.append(DashScopeProvider(e["DASHSCOPE_API_KEY"], model=dashscope_model or DEFAULT_DASHSCOPE_MODEL,
                                          workspace=e.get("DASHSCOPE_WORKSPACE") or None,
-                                         region=e.get("DASHSCOPE_REGION") or None))
+                                         region=e.get("DASHSCOPE_REGION") or None, hotwords=parse_hotwords(hotwords)))
         elif name == "gemini" and (e.get("GEMINI_API_KEY") or e.get("GOOGLE_API_KEY")):
             out.append(GeminiLiveProvider(e.get("GEMINI_API_KEY") or e.get("GOOGLE_API_KEY") or "",
                                           model=gemini_model or DEFAULT_GEMINI_MODEL))
