@@ -204,6 +204,7 @@ _GUARD_CHIPS: Dict[str, Tuple[str, str]] = {
     "blocked: local_user_input_pending": ("User input", "held"),
     "blocked: text_unverified": ("Text not verified", "held"),
     "blocked: draft_unverified": ("Check draft", "held"),
+    "blocked: use_send_button": ("Return added a line. Use Send", "held"),
     "blocked: draft_protected": ("Existing draft", "held"),
     "blocked: draft_changed": ("Draft changed", "held"),
     "blocked: duplicate_draft": ("Duplicate message", "held"),
@@ -234,7 +235,9 @@ def native_detail(rec: Dict[str, Any]) -> str:
         parts.append(native["method"])
     if native.get("text_verified"):
         parts.append("text verified")
-    if native.get("after_submit"):
+    if native.get("after_submit") == "newline":
+        parts.append("Return added a line · draft still present")
+    elif native.get("after_submit"):
         parts.append(f"field {native['after_submit']}")
     return " · ".join(parts)
 

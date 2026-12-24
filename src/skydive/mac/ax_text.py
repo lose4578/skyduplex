@@ -332,6 +332,26 @@ def verify_text_snapshot(snapshot: TextSnapshot) -> bool:
     return snapshot is not None and read_text_snapshot(snapshot) == snapshot
 
 
+def is_newline_edit(before: TextSnapshot, after: TextSnapshot | None) -> bool:
+    """Confirm that the same focused editor only appended one line ending."""
+    if before is None or after is None or before.empty or after.empty:
+        return False
+    if (before.app, before.pid, before.window, before.element, before.role, before.subrole) != (
+        after.app, after.pid, after.window, after.element, after.role, after.subrole
+    ):
+        return False
+    try:
+        field = _Field()
+        field.connect(after)
+        value = field.read()
+        if field.snapshot(value) != after or value.isspace():
+            return False
+        return any(value.endswith(ending) and matches_text(before, value[:-len(ending)])
+                   for ending in ("\r\n", "\n", "\r"))
+    except Exception:
+        return False
+
+
 def write_text(text: str, *, replace: bool = False,
                fallback: Callable[[], object] | None = None,
                expected: TextSnapshot | None = None,

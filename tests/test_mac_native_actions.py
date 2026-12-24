@@ -248,6 +248,99 @@ def test_press_enter_sent_once_even_when_no_ui_update(field):
     assert len(field.quartz.posted) == 2
 
 
+def test_send_hint_before_enter_can_use_same_verified_draft(field):
+    assert field.run(TYPE).dispatched
+    field.ctl.native_actions.follow_up("点击发送")
+    field.hit = field.control(send=True)
+    assert field.run(CLICK).dispatched
+    assert not field.run(CLICK).dispatched
+    assert len(field.quartz.posted) == 3
+
+
+def test_default_dingtalk_hint_respects_custom_and_disabled_hints():
+    from skydive.mac.console import DEFAULT_TASK_HINT, goal_with_hint
+
+    goal = "用钉钉发条测试消息"
+    assert "发送按钮" in goal_with_hint(goal, DEFAULT_TASK_HINT)
+    assert "拼音" in goal_with_hint(goal, DEFAULT_TASK_HINT)
+    assert goal_with_hint(goal, "") == goal
+    assert goal_with_hint(goal, "custom") == goal + " custom"
+    assert goal_with_hint("打开计算器", DEFAULT_TASK_HINT) == "打开计算器 " + DEFAULT_TASK_HINT
+
+
+def _draft_after_enter(field, monkeypatch, *, edit="\n", next_action=CLICK):
+    """Replay ticks 9–11 using the real ConsoleAgent and GatedController."""
+    class DraftTurns(Turns):
+        def step_frame(self, *args, **kwargs):
+            turn = super().step_frame(*args, **kwargs)
+            return turn if turn.action else replace(turn, mode="sleep", stop_reason="sleep")
+
+    backend = DraftTurns(TYPE, 'key("enter")', None, next_action, CLICK)
+    agent, quartz = make_agent(backend, lambda: None)
+    agent._controller.native_actions = NativeActions()
+    post = quartz.CGEventPost
+
+    def edit_on_release(tap, event):
+        post(tap, event)
+        if event == ("key", 0x24, False):
+            field.value += edit
+        elif event[:2] == ("mouse", 2):  # Send clears the editor on left mouse up.
+            field.value = ""
+
+    def is_newline_edit(before, after):
+        return (before == typed and after == field.read() and field.value.endswith("\n")
+                and ax_text.matches_text(before, field.value[:-1]))
+
+    monkeypatch.setattr(quartz, "CGEventPost", edit_on_release)
+    monkeypatch.setattr(ax_text, "is_newline_edit", is_newline_edit)
+    assert agent.run_tick(9, 9.0).dispatched
+    typed = field.read()
+    assert field.value == "你好🚀" and field.writes == 1 and not quartz.posted
+    assert agent.run_tick(10, 10.0).dispatched
+    assert agent.verifier.evidence["native"]["after_submit"] == ("newline" if edit == "\n" else "changed")
+    assert agent.run_tick(11, 11.0).mode == "sleep"
+    assert backend.frames == [False, False, True]
+    assert quartz.posted == [("key", 0x24, True), ("key", 0x24, False)]
+    field.hit = field.control(send=True)
+    return agent, backend, quartz
+
+
+def test_console_follow_up_after_newline_allows_one_verified_send_click(field, monkeypatch):
+    agent, backend, quartz = _draft_after_enter(field, monkeypatch)
+    assert field.value == "你好🚀\n"
+    agent.inbox.append(("input", "没法送啊，发送"))
+    assert agent.run_tick(12, 12.0).dispatched
+    assert backend.inputs == ["没法送啊，发送"] and backend.frames[-1]
+    assert agent.verifier.evidence["native"] == {"draft_verified": True, "after_submit": "empty"}
+    assert field.value == "" and field.writes == 1
+    assert not agent.run_tick(13, 13.0).dispatched
+    assert [ev[:2] for ev in quartz.posted[2:]] == [("mouse", 5), ("mouse", 1), ("mouse", 2)]
+
+
+@pytest.mark.parametrize("case", ["other_edit", "modified_later", "other_editor", "cancel", "new_goal", "enter"])
+def test_console_follow_up_cannot_reuse_unsafe_or_unrelated_draft(field, monkeypatch, case):
+    agent, backend, quartz = _draft_after_enter(
+        field, monkeypatch,
+        edit="改过的正文\n" if case == "other_edit" else "\n",
+        next_action='key("enter")' if case == "enter" else CLICK,
+    )
+    if case == "modified_later":
+        field.value += "改过的正文"
+    elif case == "other_editor":
+        field.element += 1
+    message = {"cancel": "先不要发送", "new_goal": "换个联系人再发送"}.get(case, "没法送啊，发送")
+    agent.inbox.append(("input", message))
+    kept = field.value
+    result = agent.run_tick(12, 12.0)
+    reason = {
+        "enter": "use_send_button", "modified_later": "draft_changed", "other_editor": "draft_changed",
+    }.get(case, "draft_unverified")
+    assert not result.dispatched and result.guard_status == f"blocked: {reason}"
+    assert backend.inputs == [message] and backend.frames[-1]
+    assert field.value == kept and field.writes == 1
+    assert quartz.posted == [("key", 0x24, True), ("key", 0x24, False)]
+
+
 def test_console_holds_and_records_failure_without_ax_data(field, tmp_path):
     field.failure = True
     backend = Turns(TYPE, CLICK)

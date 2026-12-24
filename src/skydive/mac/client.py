@@ -382,7 +382,7 @@ class MacDesktopAgent:
             return False
         self._log(f"[USER t={timestamp_s:.1f}s] {line}")
         self._notify("on_user_input", line, timestamp_s)
-        self._reset_verification(line)
+        self._reset_verification(line, follow_up=True)
         self.backend.send_user_input(line, timestamp_s)
         self._pending_user_input = True
         return True
@@ -451,11 +451,14 @@ class MacDesktopAgent:
         src = raw_img if raw_img is not None else fallback_frame
         return crop_norm_bbox(src, bbox, target_size=DEFAULT_ZOOM_SIZE)
 
-    def _reset_verification(self, goal: str) -> None:
+    def _reset_verification(self, goal: str, *, follow_up: bool = False) -> None:
         self._unstable_target = None
         self.verifier.reset(goal)
         if isinstance(self._controller, MacInputController):
-            self._controller.reset_native_actions()
+            if follow_up and self._controller.native_actions is not None:
+                self._controller.native_actions.follow_up(goal)
+            else:
+                self._controller.reset_native_actions()
 
     def _dispatch(self, action: ActionStep) -> ActionExecutionResult:
         """Keep the final input check inside the controller's confirmation boundary."""

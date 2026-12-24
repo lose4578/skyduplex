@@ -369,3 +369,44 @@ def test_cancel_between_selection_and_write_or_before_fallback(ax, first):
                              can_dispatch=lambda: not ax.writes)
     assert result.error == "cancelled" and not result.verified
     assert ax.writes == [first] and not calls and ax.field["AXValue"] == original
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r", "\r\n"])
+def test_newline_edit_preserves_exact_prior_text(ax, ending):
+    ax.field["AXValue"] = "😀 第一行\n正文  "
+    before = text.read_text_snapshot()
+    ax.field["AXValue"] += ending
+    after = text.read_text_snapshot()
+    assert text.is_newline_edit(before, after)
+    ax.field["AXValue"] += "x"
+    assert not text.is_newline_edit(before, after)
+    assert not ax.writes
+
+
+@pytest.mark.parametrize("old,new", [
+    ("", "\n"), ("  ", "  \n"), ("abc", ""), ("abc", "abc"), ("abc", "abc\\n"),
+    ("abc", "abc\n\n"), ("abc ", "abc\n"), ("abc", "a\nbc"), ("abc", "def\r\n"),
+])
+def test_newline_edit_rejects_other_changes(ax, old, new):
+    ax.field["AXValue"] = old
+    before = text.read_text_snapshot()
+    ax.field["AXValue"] = new
+    assert not text.is_newline_edit(before, text.read_text_snapshot())
+
+
+def test_newline_edit_requires_same_live_control(ax):
+    from dataclasses import replace
+
+    ax.field["AXValue"] = "ok"
+    before = text.read_text_snapshot()
+    ax.field["AXValue"] += "\n"
+    after = text.read_text_snapshot()
+    assert not text.is_newline_edit(before, None)
+    for attr in ("app", "pid", "window", "element", "role", "subrole"):
+        changed = replace(before, **{attr: 0 if attr in ("pid", "window", "element") else "different"})
+        assert not text.is_newline_edit(changed, after)
+    ax.system["AXFocusedUIElement"] = "other"
+    assert not text.is_newline_edit(before, after)
+    ax.trusted = False
+    assert not text.is_newline_edit(before, after)
+    assert not ax.writes

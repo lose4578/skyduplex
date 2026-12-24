@@ -852,7 +852,8 @@ class ConsoleAgent(MacDesktopAgent):
                 continue
             self._log(f"[USER t={timestamp_s:.1f}s] {text}")
             self._notify("on_user_input", text, timestamp_s)
-            self._reset_verification(text)
+            self._reset_verification(text, follow_up=True)
+            force_keyframe = True
             self.backend.send_user_input(text, timestamp_s)
         return super().run_tick(tick_idx, timestamp_s, interactive_stdin=interactive_stdin, force_keyframe=force_keyframe)
 
@@ -860,6 +861,11 @@ class ConsoleAgent(MacDesktopAgent):
 def goal_with_hint(goal: str, hint: Optional[str]) -> str:
     """The goal the model sees: the user's goal plus the (visible, configurable) task hint."""
     hint = (hint or "").strip()
+    if hint == DEFAULT_TASK_HINT and re.search(r"钉钉|DingTalk", goal, re.IGNORECASE):
+        hint += (
+            "钉钉中直接输入中文原文，避免用拼音模拟输入法。"
+            "只有用户要求发送时，核对联系人和正文后点击发送按钮。回车可能只换行。"
+        )
     return f"{goal} {hint}" if hint else goal
 
 

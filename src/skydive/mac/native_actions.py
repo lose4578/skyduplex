@@ -6,6 +6,7 @@ A successful OS call alone never arms a message submission.
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Callable, NoReturn
 
@@ -45,6 +46,16 @@ def _composer(field: text.TextSnapshot | None) -> bool:
     return bool(field and field.app == _DING and field.role == "AXTextArea")
 
 
+def _continue_send(message: str) -> bool:
+    """A narrow continuation of an existing draft, never permission to dispatch."""
+    return bool(re.fullmatch(
+        r"(?:(?:还)?(?:没|未)(?:有|能|法)?(?:发|发送|送)(?:出|出去|成功)?(?:啊|呀|呢)?[，,。！!\s]*)?"
+        r"(?:请|帮我)?(?:继续|现在|直接)?(?:点击|点一下|点)?发送(?:按钮|出去|吧)?[。！!]*"
+        r"|(?:please )?(?:click )?send(?: it| now)?[.!]*",
+        message.strip(), re.IGNORECASE,
+    ))
+
+
 class NativeActions:
     """One instance per real Mac input controller. Reset on each new task."""
 
@@ -53,10 +64,22 @@ class NativeActions:
 
     def reset(self) -> None:
         self.draft: text.TextSnapshot | None = None
+        self.button_only = False
         self.write_failed = False
         self.submitted: text.TextSnapshot | None = None
         self.attempts: set[tuple[str, int, int, bytes]] = set()
         self.evidence: dict = {}
+
+    def follow_up(self, message: str) -> None:
+        # Keep the deduplication history for this task. A new task calls reset().
+        # Focus can temporarily belong to the Console while the user speaks or types.
+        # The actual submit must revalidate the live editor and the send button.
+        if _composer(self.draft) and not self.write_failed and _continue_send(message):
+            self.button_only = True
+        else:
+            self.draft = None
+            self.button_only = False
+        self.evidence = {}
 
     def _block(self, reason: str) -> NoReturn:
         if reason in {"draft_protected", "draft_changed", "ax_target_changed", "ax_focus_unverified"}:
@@ -66,6 +89,8 @@ class NativeActions:
 
     def _submit(self, step: ActionStep, target: controls.AXControl | None, dispatch: Callable) -> None:
         proof = self.draft
+        if self.button_only and target is None:
+            self._block("use_send_button")
         if (self.submitted or self.write_failed or not proof or proof.empty
                 or proof.subrole == "AXSearchField" or proof.role == "AXSearchField"
                 or (proof.app == _DING and not _composer(proof))):
@@ -81,6 +106,7 @@ class NativeActions:
             self._block("ax_target_changed")
         # Consume before the call. A late OS error must not trigger a second send.
         self.draft = None
+        self.button_only = False
         self.submitted = proof
         self.attempts.add(receipt)
         self.evidence["draft_verified"] = True
@@ -97,6 +123,14 @@ class NativeActions:
             "unknown" if current is None else "empty" if current.empty
             else "unchanged" if current == proof else "changed"
         )
+        if (target is None and _composer(proof) and current and current != proof
+                and text.is_newline_edit(proof, current)):
+            # Return just appended a newline in this editor. Leave the original
+            # fingerprint consumed, and allow only a separately requested click.
+            self.submitted = None
+            self.draft = current
+            self.button_only = True
+            self.evidence["after_submit"] = "newline"
 
     def _write(self, step: ActionStep, target: controls.AXControl | None,
                type_unicode: Callable[[str], None], can_dispatch: Callable[[], bool]) -> None:
@@ -118,6 +152,7 @@ class NativeActions:
                 self.evidence.update(method="unchanged", text_verified=True)
                 return
         self.draft = None
+        self.button_only = False
         result = text.write_text(value, replace=replace, fallback=lambda: type_unicode(value),
                                  expected=before, require_snapshot=True, can_dispatch=can_dispatch)
         self.evidence.update(method=result.method, text_verified=result.verified)

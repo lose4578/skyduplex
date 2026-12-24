@@ -197,6 +197,8 @@ class ActionVerifier:
     def completed(self, step: ActionStep, seq: int, dispatched: bool, error: str | None) -> None:
         """Track pointer failures across waits/zooms and request one full observation."""
         kind = step.action_type
+        if self.evidence.get("native", {}).get("after_submit") in {"newline", "unchanged", "changed", "unknown"}:
+            self.force_frame = True
         if not dispatched:
             if kind in _POINT | _COMBINED or error:
                 self.force_frame = True
