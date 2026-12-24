@@ -988,6 +988,45 @@ def test_export_qwen4_preserves_eos_zeroes_all_mtp_and_syncs_tokenizer_compat(tm
         verify_exported_checkpoint(out_q4, check_tensors=False, load_model_check=False)
 
 
+def test_save_safetensors_shard_falls_back_to_sequential_stage_on_fuse_enotsup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import safetensors.torch as st_torch
+    from skydive.export import _save_safetensors_shard
+
+    real_save = st_torch.save_file
+    target = tmp_path / "fuse_mount" / "model-00001-of-00002.safetensors"
+    target.parent.mkdir(parents=True)
+    calls: List[str] = []
+
+    def _flaky_save(tensors: Dict[str, torch.Tensor], filename: str, metadata: Any = None) -> None:
+        calls.append(filename)
+        if Path(filename).parent == target.parent:
+            Path(filename).write_bytes(b"")  # Simulate empty partial file before ENOTSUP
+            raise RuntimeError("Error while serializing: I/O error: Operation not supported (os error 95)")
+        real_save(tensors, filename, metadata=metadata)
+
+    monkeypatch.setattr(st_torch, "save_file", _flaky_save)
+
+    t = {"w": torch.arange(32, dtype=torch.bfloat16)}
+    staged = _save_safetensors_shard(t, target, metadata={"format": "pt"}, sequential_stage=False)
+    assert staged is True
+    assert len(calls) == 2 and Path(calls[0]) == target and Path(calls[1]).parent != target.parent
+    assert not Path(calls[1]).exists()  # Local temp file cleaned up
+
+    with safe_open(str(target), framework="pt", device="cpu") as f:
+        assert torch.equal(f.get_tensor("w"), t["w"])
+
+    # Subsequent shard with sequential_stage=True skips direct target attempt completely
+    target2 = target.parent / "model-00002-of-00002.safetensors"
+    calls.clear()
+    staged2 = _save_safetensors_shard(t, target2, metadata={"format": "pt"}, sequential_stage=True)
+    assert staged2 is True
+    assert len(calls) == 1 and Path(calls[0]).parent != target2.parent
+    with safe_open(str(target2), framework="pt", device="cpu") as f:
+        assert torch.equal(f.get_tensor("w"), t["w"])
+
+
 def test_batch0_eval_proactive_onset_uses_smart_resize_low_res() -> None:
     """Verify `evaluate_proactive_onset_timing(grid_hw=None)` uses `smart_resize_128x32(..., preset='low_res')`."""
     tok = _DummyTokenizer()

@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import shutil
 import struct
+import tempfile
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 import torch
@@ -427,6 +428,46 @@ def _clean_existing_weight_files(out_dir: Path) -> None:
             p.unlink()
 
 
+def _save_safetensors_shard(
+    tensors: Dict[str, torch.Tensor],
+    target_path: Path,
+    *,
+    metadata: Dict[str, str],
+    sequential_stage: bool = False,
+) -> bool:
+    """Save a safetensors shard, falling back to local staging + sequential write on FUSE mounts.
+
+    Returns ``True`` if sequential staging was used so callers can skip direct writes for
+    remaining shards targeting the same directory.
+    """
+    from safetensors.torch import save_file
+
+    def _stage_and_copy() -> None:
+        with tempfile.NamedTemporaryFile(suffix=".safetensors", delete=False) as tf:
+            tmp_path = Path(tf.name)
+        try:
+            save_file(tensors, str(tmp_path), metadata=metadata)
+            with open(tmp_path, "rb") as src, open(target_path, "wb") as dst:
+                shutil.copyfileobj(src, dst, length=16 * 1024 * 1024)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    if sequential_stage:
+        _stage_and_copy()
+        return True
+
+    try:
+        save_file(tensors, str(target_path), metadata=metadata)
+        return False
+    except Exception as exc:
+        msg = str(exc)
+        if "Operation not supported" not in msg and "os error 95" not in msg:
+            raise
+        target_path.unlink(missing_ok=True)
+        _stage_and_copy()
+        return True
+
+
 def _stream_merge_safetensors(
     sft_dir: Path,
     base_dir: Path,
@@ -435,7 +476,6 @@ def _stream_merge_safetensors(
 ) -> Tuple[Dict[str, str], int, List[str]]:
     """Stream-merge SFT LM tensors + frozen base visual tensors into sharded safetensors + index.json."""
     from safetensors import safe_open
-    from safetensors.torch import save_file
 
     sft_tensors = _list_checkpoint_tensors(sft_dir)
     base_tensors = _list_checkpoint_tensors(base_dir)
@@ -473,6 +513,7 @@ def _stream_merge_safetensors(
     weight_map: Dict[str, str] = {}
     shard_filenames: List[str] = []
     total_size = 0
+    sequential_stage = False
 
     for shard_idx, shard_entries in enumerate(shards, start=1):
         shard_name = f"model-{shard_idx:05d}-of-{n_shards:05d}.safetensors"
@@ -491,7 +532,12 @@ def _stream_merge_safetensors(
                 for key in keys:
                     shard_tensors[key] = f.get_tensor(key)
 
-        save_file(shard_tensors, str(shard_path), metadata={"format": "pt"})
+        sequential_stage = _save_safetensors_shard(
+            shard_tensors,
+            shard_path,
+            metadata={"format": "pt"},
+            sequential_stage=sequential_stage,
+        )
         del shard_tensors
         gc.collect()
 
@@ -515,7 +561,6 @@ def _merge_and_save_lora(
 ) -> Tuple[Dict[str, str], int, List[str]]:
     """Merge a LoRA adapter onto CPU base weights and write sharded safetensors + index.json."""
     from peft import PeftModel
-    from safetensors.torch import save_file
     from transformers import AutoModelForImageTextToText
 
     base_cfg_file = base_dir / "config.json"
@@ -555,6 +600,7 @@ def _merge_and_save_lora(
     weight_map: Dict[str, str] = {}
     shard_filenames: List[str] = []
     total_size = 0
+    sequential_stage = False
     for shard_idx, shard_entries in enumerate(shards, start=1):
         shard_name = f"model-{shard_idx:05d}-of-{n_shards:05d}.safetensors"
         shard_path = out_dir / shard_name
@@ -564,7 +610,12 @@ def _merge_and_save_lora(
             shard_tensors[key] = state_dict[key].detach().cpu().contiguous()
             weight_map[key] = shard_name
             total_size += nbytes
-        save_file(shard_tensors, str(shard_path), metadata={"format": "pt"})
+        sequential_stage = _save_safetensors_shard(
+            shard_tensors,
+            shard_path,
+            metadata={"format": "pt"},
+            sequential_stage=sequential_stage,
+        )
         del shard_tensors
         gc.collect()
 
