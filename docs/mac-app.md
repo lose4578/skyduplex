@@ -7,7 +7,9 @@
 ./scripts/mac/install-app.sh
 ```
 
-按 ⌘Space 搜索 SkyDuplex，或从 `~/Applications` 打开。应用依赖本地仓库和 `.venv`，移动仓库后请重新安装。重复安装会保留已有设置。
+按 ⌘Space 搜索 SkyDuplex，或从 `~/Applications` 打开。应用依赖本地仓库和 `.venv`。更新 Python 代码或配置后，退出并重新打开应用即可。重复安装会复用签名有效且兼容的启动器。
+
+移动仓库、更换签名或更新原生启动器后，请退出应用并运行 `./scripts/mac/install-app.sh --rebuild`。重建可能需要重新授权。若“辅助功能”中开关已打开但应用仍显示未授权，先退出 SkyDuplex，在“系统设置 → 隐私与安全性 → 辅助功能”中选中旧条目，点减号移除，再点加号添加 `~/Applications/SkyDuplex.app`，打开开关后重新启动应用。
 
 首次打开时按需授予屏幕录制、辅助功能和麦克风权限。默认使用中文浮层和 Dry Run。按 ⌥Space 输入任务，按住 ⌃⌥Space 说话。Dry Run 仍会把任务和画面发送给推理服务，只有切到执行模式后才会实际操作桌面。
 

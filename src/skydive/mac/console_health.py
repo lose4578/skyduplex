@@ -99,6 +99,8 @@ def permission_items(checker: Optional[Callable[..., Any]] = None, app: Optional
     for k in ("screen_recording", "accessibility", "input_monitoring"):
         val = getattr(st, k, None) if st is not None else None
         hint = "" if val else (f"Grant it to “{host}” (the app that launched SkyDuplex), then restart it" if host else "Grant it in System Settings, then restart the app that launched SkyDuplex")
+        if host == "SkyDuplex" and k == "accessibility" and val is False:
+            hint = "Enable SkyDuplex. If already enabled, remove it with −, add the installed SkyDuplex.app again, then quit and reopen it."
         out.append(HealthItem(k, LABELS[k], val, hint, PANES[k]))
     return out
 

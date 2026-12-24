@@ -106,6 +106,9 @@ def test_path_state_and_parts(tmp_path: Path) -> None:
 
 
 def test_settings_strings_have_chinese(zh: None) -> None:
+    items = health_report({"backend": "ws"}, checker=lambda prompt=False: _Perm(), app="SkyDuplex")
+    detail = next(i.detail for i in items if i.key == "accessibility")
+    assert "重新添加" in i18n.tr(detail) and "SkyDuplex.app" in i18n.tr(detail)
     whitelist = {"中文", "English"}
     missing = sorted({s for s in cs.page_strings()
                       if s not in whitelist and re.search(r"[A-Za-z]{2}", s) and i18n.tr(s) == s})
@@ -154,6 +157,11 @@ def test_window_builds_offscreen_and_keeps_values(tmp_path: Path, monkeypatch: p
             assert w.section == s.id
             assert set(w.controls) == {k for k in cs.visible_keys(s.id, w.values)
                                        if next(f for f in FIELDS if f.key == k).kind not in ("path", "dir") and k != "backend"}
+        w.select("permissions")
+        assert w._health_items[0].ok is False
+        items[0] = HealthItem("accessibility", "Accessibility", True)
+        w.target.windowDidBecomeKey_(None)
+        assert w._health_items[0].ok is True
         w.select("general")
         hint = w.controls["task_hint"]
         assert hint.stringValue() == cc.DEFAULT_TASK_HINT and hint.cell().wraps()

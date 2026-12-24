@@ -340,6 +340,7 @@ ZH: Dict[str, str] = {
     "Fix the red items before launching.": "启动前请先处理红色项目。",
     "Screen Recording": "屏幕录制",
     "Accessibility": "辅助功能",
+    "Enable SkyDuplex. If already enabled, remove it with −, add the installed SkyDuplex.app again, then quit and reopen it.": "请开启 SkyDuplex。若已开启仍无效，点减号移除旧条目，重新添加当前的 SkyDuplex.app，再退出并重新打开应用。",
     "Input Monitoring": "输入监控",
     "Not readable": "无法读取",
     "Not found": "未找到",

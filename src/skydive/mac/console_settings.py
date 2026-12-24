@@ -400,6 +400,10 @@ def _classes() -> Dict[str, Any]:
         def windowDidResize_(self, _note: Any) -> None:
             self.owner._layout()
 
+        def windowDidBecomeKey_(self, _note: Any) -> None:
+            if self.owner.section == "permissions" and self.owner.window is not None:
+                self.owner.refresh_health()
+
         def windowWillClose_(self, _note: Any) -> None:
             self.owner._on_closed()
 
@@ -1046,6 +1050,9 @@ class SettingsWindow:
             self.window.makeFirstResponder_(None)  # commit a text field being edited
         self.section = section
         if self.window is not None:
+            if section == "permissions":
+                self.refresh_health()
+                return
             self._render_sidebar()
             self._render_page()
 

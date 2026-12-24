@@ -190,4 +190,10 @@ def test_build_only_is_signed_and_repeatable(tmp_path, monkeypatch):
     assert os.access(binary, os.X_OK)
     stamp = binary.stat().st_ino
     assert installer.build(tmp_path) == app and binary.stat().st_ino == stamp
+    monkeypatch.setattr(installer, "ROOT", tmp_path / "moved")
+    with pytest.raises(SystemExit, match="--rebuild"):
+        installer.build(tmp_path)
+    assert binary.stat().st_ino == stamp
+    installer.build(tmp_path, rebuild=True)
+    assert plistlib.loads((app / "Contents/Info.plist").read_bytes())["SkyDuplexRoot"] == str(installer.ROOT)
     subprocess.run(["/usr/bin/codesign", "--verify", "--strict", app], check=True)

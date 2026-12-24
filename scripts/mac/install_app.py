@@ -29,11 +29,13 @@ def icon(path: Path) -> None:
     image.save(path, format="ICNS")
 
 
-def build(parent: Path) -> Path:
+def build(parent: Path, *, rebuild: bool = False) -> Path:
     source = HERE / "SkyDuplex.m"
     signer = os.environ.get("SKYDUPLEX_CODESIGN_IDENTITY", "-")
-    stamp = hashlib.sha256(source.read_bytes() + Path(__file__).read_bytes() +
-                           os.fsencode(ROOT) + signer.encode()).hexdigest()
+    # The first installer hashed this entire script, including unrelated profile
+    # defaults. Re-signing an ad-hoc host invalidates its macOS privacy grants.
+    native = hashlib.sha256(source.read_bytes()).hexdigest()
+    stamp = hashlib.sha256(plistlib.dumps([native, str(ROOT), signer])).hexdigest()
     parent.mkdir(parents=True, exist_ok=True)
     app = parent / "SkyDuplex.app"
     if app.is_symlink():
@@ -42,8 +44,14 @@ def build(parent: Path) -> Path:
         info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
         if info.get("CFBundleIdentifier") != BUNDLE or not info.get("SkyDuplexBuild"):
             raise SystemExit(f"Not an app managed by this installer: {app}")
-        if info["SkyDuplexBuild"] == stamp:
+        if not rebuild:
             subprocess.run(["/usr/bin/codesign", "--verify", "--strict", app], check=True)
+            legacy = ("SkyDuplexNative" not in info and info.get("CFBundleVersion") == "1"
+                      and native == "d8256ab818d80a46e35b137e789966e31c1455f104510aa72e03f2f12d592600"
+                      and signer == "-" and info.get("SkyDuplexRoot") == str(ROOT))
+            if not legacy and info["SkyDuplexBuild"] != stamp:
+                raise SystemExit("The native launcher, checkout or signer changed. Quit SkyDuplex and "
+                                 "run install-app.sh --rebuild. macOS may require new permissions.")
             return app
     with tempfile.TemporaryDirectory(dir=parent, prefix=".skyduplex-build-") as tmp:
         stage = Path(tmp) / app.name
@@ -59,7 +67,7 @@ def build(parent: Path) -> Path:
                     LSMultipleInstancesProhibited=True, NSHighResolutionCapable=True,
                     NSMicrophoneUsageDescription="按住语音快捷键时，SkyDuplex 使用麦克风识别你的指令。",
                     NSAccessibilityUsageDescription="SkyDuplex 在执行模式下使用辅助功能点击控件并核验文字输入。",
-                    SkyDuplexRoot=str(ROOT), SkyDuplexBuild=stamp)
+                    SkyDuplexRoot=str(ROOT), SkyDuplexNative=native, SkyDuplexBuild=stamp)
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
         subprocess.run(["/usr/bin/clang", "-fobjc-arc", "-fblocks", "-mmacosx-version-min=12.0",
                         "-framework", "AppKit", "-framework", "ApplicationServices", "-framework",
@@ -94,11 +102,13 @@ def initialize(directory: Path) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rebuild", action="store_true",
+                        help="Replace the signed launcher. macOS may require new permissions.")
     parser.add_argument("--build-only", type=Path, metavar="DIR",
                         help="Build a signed bundle in DIR without registration or settings changes.")
     args = parser.parse_args()
     os.umask(0o077)
-    destination = build(args.build_only or Path.home() / "Applications")
+    destination = build(args.build_only or Path.home() / "Applications", rebuild=args.rebuild)
     if not args.build_only:
         initialize(Path.home() / ".config/skyduplex/app")
         subprocess.run([REGISTER, "-f", destination], check=True)
