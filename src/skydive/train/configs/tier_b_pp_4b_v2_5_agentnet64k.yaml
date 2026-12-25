@@ -1,0 +1,121 @@
+# Tier B++ 4B-v2.5 Real-OS Complex Long-Horizon 64K Full-Parameter FSDP2 (NO LoRA)
+# Continuation run from tier_b_pp_4b_v2_4_longctx/final on 16x 80 GB GPUs RDMA FSDP2:
+#   - max_seq_len: 65,536 (16 x 65,536 = 1,048,576 tok/step -> ~285 steps, 0.296B seen tok, ~40-45 min)
+#   - 40.25% effective CE on real-OS complex 16K-64K AgentNet (`agentnet_long_complex_v1`:
+#     L1 16.38% native 15-55 step Win/Mac/Ubuntu + L2 10.18% late-stream 16K-58K Option A zoom
+#     + L3 8.60% full-duplex & commit 7a5ace7 format_action_feedback recovery + L4 5.09% C2 compaction)
+#   - 59.75% rebalanced anti-forgetting anchors:
+#       B2R = 7.54% (restores B2R >= 42%), L4+PackC c2 = 11.37% (restores LongMem-12 c2 Forced >= 58%),
+#       z0_ = 1.51% (keeps low z0_false_zoom + calc_bench 21/21 while restoring OSWorld-G >= 66%),
+#       <|sleep|> = 0.911% (gui_sleep=0.82), LC64K = 6.93%, Arm B = 9.25%, B1 Farm = 7.44%,
+#       Chat/Safety/Honest = 5.76%, Arm C = 4.72%, DeepThink/S3 = 4.28%, Narr = 2.67%, Comp = 0.46%
+#   - Full-param FSDP2 FP32 master weights + AdamW FP32, flash_attention_2 varlen, Liger SwiGLU (32/32),
+#     strict P0-2 64K boundary fwd+bwd isolation ([65280, 256], 0.0 leakage), 2-corner anchors.
+# Path placeholders (${SKY_OSS_CKPT}, ${SKY_OSS_DATA}, ${SKY_LOG_DIR}) expand via SFTConfig.from_yaml().
+stage: sft_v2
+run_name: skydive_tier_b_pp_4b_v2_5_agentnet64k
+model_path: ${SKY_OSS_CKPT}/sft_v2/tier_b_pp_4b_v2_4_longctx/final
+output_dir: ${SKY_OSS_CKPT}/sft_v2/tier_b_pp_4b_v2_5_agentnet64k
+live_log_dir: ${SKY_LOG_DIR}/live_tier_b_pp_4b_v2_5_agentnet64k
+train_mode: full
+trainer_backend: torch_fsdp2
+allow_research_only: true
+enforce_clean_base_for_v2: false
+force_corner_anchors: true
+
+training_manifest: ${SKY_OSS_DATA}/vit_cache_tier_b_pp_corners/tier_b_pp_4b_v2_5_agentnet64k_manifest.json
+expected_vit_model_id: Qwen/Qwen3.5-4B
+
+# Exact #434 calibrated 64K real-OS AgentNet + rebalanced anchor CE shares
+# (AGLC 40.25%, B2R 7.54%, L4+PackC c2 11.37%, z0_ 1.51%, <|sleep|> 0.911%, global_K=0.210158)
+bucket_loss_scales:
+  ablation_c_s4_c3: 4.2
+  zoom_foveation_pack_v1: 8.0
+  ablation_c_s4_c2: 7.0
+  full_duplex_chat_pack_v1: 16.0
+  real_os_streaming_grounding: 2.5
+  bucket1_farm: 7.5
+  real_os_streaming_agentnet: 2.5
+  tier_b_deep_think_b1: 5.5
+  b1_gui_narration_pack_v1: 1.8
+  bucket2_onestreamer: 80.0
+  b1_composite_ops_v1: 18.0
+
+scenario_loss_scales:
+  ag_l1_: 3.4
+  ag_l2_: 6.2
+  ag_l3_: 5.8
+  ag_l4_: 6.0
+  lc3z_: 14.0
+  z0_: 52.0
+  d1_: 26.0
+  d2_: 26.0
+  d3_: 26.0
+  recovery_: 8.0
+  s3_fork_neg: 7.5
+  s3_fork_pos: 9.0
+
+b2r_wait_weight_scale: 0.12
+b2r_say_open_weight_scale: 1.5
+gui_wait_weight_scale: 0.03
+gui_say_open_weight_scale: 1.0
+gui_sleep_weight_scale: 0.82
+mask_gui_t0_preroll_wait: true
+mask_gui_post_say_wait: true
+normalize_loss_weights_global_mean: true
+
+max_seq_len: 65536
+forbid_pure_s3_bins: true
+max_s3_fraction_per_bin: 0.50
+min_regular_per_batch: 1
+enforce_mixed_s3_batch: true
+pad_to_multiple_of: 8192
+
+think_drop_prob: 0.65
+think_drop_buckets: ["real_os_streaming_agentnet"]
+empty_think_token_ids: [271]
+
+# 16x 80 GB GPUs RDMA FSDP2 (global batch 16 x 65,536 = 1,048,576 tok/step -> ~285 steps)
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 1
+num_train_epochs: 1.0
+max_steps: -1
+learning_rate: 4.5e-6
+weight_decay: 0.01
+warmup_ratio: 0.06
+lr_scheduler_type: cosine
+max_grad_norm: 1.0
+bf16: true
+gradient_checkpointing: true
+gradient_checkpointing_every_n: 1
+attn_implementation: flash_attention_2
+use_liger_kernel: true
+seed: 42
+
+# FSDP2 FP32 master weights + native FP32 AdamW (0% ULP underflow, ~32.7 GB VRAM @ 64K!)
+fsdp2_fp32_master_weights: true
+fsdp2_reshard_after_forward: true
+save_full_state_dict_on_checkpoints: false
+save_final_checkpoint: true
+optimizer_mode: adamw_fp32
+promote_sensitive_fp32: true
+init_distinct_protocol_embeddings: false
+enforce_packed_isolation_check: true
+packed_isolation_sample1_len: 65280
+packed_isolation_sample_len: 256
+packed_isolation_check_backward: true
+enforce_weight_update_check: true
+weight_check_step: 10
+logging_steps: 10
+save_steps: 140
+save_total_limit: 1
+save_trainer_state: true
+dataloader_num_workers: 4
+dataloader_prefetch_factor: 2
+dataloader_persistent_workers: true
+
+drop_visual: true
+drop_mtp: true
+strict_4d_position_ids: true
+offload_ple_to_cpu_pinned: false
+monitor_router_entropy: false
