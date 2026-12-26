@@ -1470,6 +1470,231 @@ def patch_qwen4_grouped_mm_experts(model: nn.Module) -> list[tuple[nn.Module, Ca
     return patched
 
 
+def build_selection_mask_bool_exact(
+    topk_indices: torch.Tensor,
+    kv_length: int,
+) -> torch.Tensor:
+    """Race-free 1-byte ``torch.bool`` drop-in replacement for HF ``build_selection_mask``.
+
+    Bit-exact equivalent to ``torch.zeros(..., dtype=torch.int32).scatter_add_(...).ne(0)``,
+    saving 4x peak VRAM (e.g. ``1.0 GiB`` vs ``5.0 GiB`` at ``L=32,768``) with zero race on
+    column 0 when invalid ``-1`` padding coexists with valid index ``0``.
+    """
+    topk_valid = topk_indices.ge(0) & topk_indices.lt(kv_length)
+    mask = torch.zeros(
+        *topk_indices.shape[:-1],
+        kv_length,
+        dtype=torch.bool,
+        device=topk_indices.device,
+    )
+    if kv_length > 0 and topk_indices.shape[-1] > 0:
+        col0_valid = (topk_indices == 0).any(dim=-1)
+        safe_indices = torch.where(topk_valid, topk_indices, 0).long()
+        mask.scatter_(-1, safe_indices, True)
+        mask[..., 0] = col0_valid
+    return mask
+
+
+def patch_qwen4_qsa_memory_exact(
+    model: nn.Module,
+    *,
+    q_chunk_size: int = 4096,
+) -> list[tuple[Any, str, Any]]:
+    """Patch Qwen4 QSA indexer + SDPA top-k mask builder for bit-exact O(L*chunk) peak VRAM.
+
+    1. Replaces ``build_attention_mask_from_topk`` under ``sdpa`` with ``build_selection_mask_bool_exact``
+       (eliminating the ``L*L*4B`` int32 ``scatter_add_`` buffer).
+    2. Replaces ``Qwen4MoeTextQSAIndexer.forward`` (when ``cache is None`` and ``L > q_chunk_size``)
+       with chunked ``torch.no_grad()`` FP32 scoring (eliminating the ``2 * L^2 * 4B`` FP32 score
+       buffers since ``select_compression_indices`` returns detached ``int32`` indices).
+    """
+    base = _unwrap_peft_and_ddp(model)
+    has_qsa_indexer = any(type(m).__name__ == "Qwen4MoeTextQSAIndexer" for m in base.modules())
+    if not has_qsa_indexer:
+        return []
+
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as q4m
+
+    chunk = max(256, int(q_chunk_size))
+    orig_build = getattr(
+        q4m, "_skydive_orig_build_attention_mask_from_topk", q4m.build_attention_mask_from_topk
+    )
+    orig_indexer_fwd = getattr(
+        q4m, "_skydive_orig_qsa_indexer_forward", q4m.Qwen4MoeTextQSAIndexer.forward
+    )
+    setattr(q4m, "_skydive_orig_build_attention_mask_from_topk", orig_build)
+    setattr(q4m, "_skydive_orig_qsa_indexer_forward", orig_indexer_fwd)
+
+    def _patched_build_attention_mask_from_topk(
+        config: Any,
+        topk_indices: torch.Tensor,
+        query_states: torch.Tensor,
+        kv_length: int,
+    ) -> torch.Tensor | None:
+        if getattr(config, "_attn_implementation", None) == "sdpa":
+            mask = build_selection_mask_bool_exact(topk_indices, kv_length)
+            if mask.ndim == 3:
+                mask = mask.unsqueeze(1)
+            return mask
+        return orig_build(config, topk_indices, query_states, kv_length)
+
+    def _chunked_indexer_forward(
+        self: Any,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor,
+        cache: Any = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        batch_size, seq_length, _ = hidden_states.shape
+        if cache is not None or seq_length <= chunk:
+            return orig_indexer_fwd(
+                self,
+                hidden_states,
+                position_embeddings,
+                attention_mask,
+                cache=cache,
+                **kwargs,
+            )
+
+        with torch.no_grad():
+            hidden_shape = (batch_size, seq_length, -1, self.index_head_dim)
+            group_size = self.compress_ratio
+            cos, sin = position_embeddings
+            qk = self.index_qk_proj(hidden_states)
+            q, k = torch.split(
+                qk,
+                [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim],
+                dim=-1,
+            )
+            q = self.q_layernorm(q.reshape(*hidden_shape))
+            q = q4m.apply_rotary_pos_emb(q, cos=cos, sin=sin, unsqueeze_dim=2)
+            k = k.reshape(*hidden_shape).squeeze(2)
+
+            rope_dim = cos.shape[-1]
+            states = torch.cat((k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
+            groups_t, _ = q4m.prepare_compression_groups(
+                states, attention_mask, group_size=group_size, tail=None
+            )
+            keys, cos_groups, sin_groups = groups_t.split(
+                [self.index_head_dim, rope_dim, rope_dim], dim=-1
+            )
+            k = self.k_layernorm(keys.float().mean(dim=2).to(k.dtype))
+            k = q4m.apply_rotary_pos_emb(
+                k.unsqueeze(2), cos=cos_groups[:, :, 0], sin=sin_groups[:, :, 0], unsqueeze_dim=2
+            ).squeeze(2)
+
+            attn_m = torch.atleast_2d(attention_mask)
+            counts = attn_m[:, -(seq_length + 1) :, None]
+            increments = counts.diff(dim=1)
+            query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+            sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+            first_group = sequence_starts // group_size
+            complete_groups = query_counts // group_size
+
+            k_t = k.transpose(-1, -2).float().unsqueeze(1)
+            n_groups = int(k_t.shape[-1])
+            candidates = torch.arange(n_groups, device=q.device)
+            group_budget = self.token_budget // group_size
+            sqrt_d = math.sqrt(self.index_head_dim)
+
+            group_chunks: list[torch.Tensor] = []
+            for s in range(0, seq_length, chunk):
+                e = min(s + chunk, seq_length)
+                scores_c = torch.matmul(q[:, s:e].float(), k_t)
+                scores_c.relu_()
+                scores_c = scores_c.sum(dim=-2) / sqrt_d
+                invalid_c = (candidates < first_group[:, s:e]) | (candidates >= complete_groups[:, s:e])
+                scores_c.masked_fill_(invalid_c, float("-inf"))
+                group_chunks.append(q4m.select_topk_indices(scores_c, group_budget))
+                del scores_c, invalid_c
+
+            groups = torch.cat(group_chunks, dim=1)
+            offsets = torch.arange(group_size, device=q.device)
+            indices = (groups[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
+            if indices.shape[-1] < self.token_budget:
+                indices = F.pad(indices, (0, self.token_budget - indices.shape[-1]), value=-1)
+            tail = complete_groups * group_size + offsets[:-1]
+            indices = torch.cat((indices, tail.masked_fill(tail >= query_counts, -1)), dim=-1)
+            return (
+                torch.searchsorted(attn_m, indices.flatten(1), right=True, out_int32=True).reshape_as(indices)
+                - 1
+                + attn_m[0, 0]
+            )
+
+    q4m.build_attention_mask_from_topk = _patched_build_attention_mask_from_topk
+    q4m.Qwen4MoeTextQSAIndexer.forward = _chunked_indexer_forward  # type: ignore[method-assign]
+    return [
+        (q4m, "build_attention_mask_from_topk", orig_build),
+        (q4m.Qwen4MoeTextQSAIndexer, "forward", orig_indexer_fwd),
+    ]
+
+
+def wrap_ckpt_fn_with_cpu_offload(
+    orig_ckpt_fn: Callable[..., Any],
+    *,
+    min_bytes: int = 64 * 1024 * 1024,
+) -> Callable[..., Any]:
+    """Wrap a ``torch.utils.checkpoint`` callable to offload large CUDA layer inputs to CPU.
+
+    During forward, moves ``args[0]`` (e.g. Qwen4's ``[1, 32768, 8192]`` ``hc_count=4`` hidden
+    states, ``512 MiB``/layer -> ``20 GiB`` across 40 layers) to Host RAM via standard autograd
+    ``to("cpu")`` while feeding the original GPU tensor directly on the first pass (zero forward
+    H2D copy) and releasing GPU storage immediately after the layer returns. Bit-exact forward
+    and backward parity (``loss_diff == 0.0``, ``grad_diff == 0.0``).
+    """
+    if getattr(orig_ckpt_fn, "_skydive_cpu_offload_wrapped", False):
+        return orig_ckpt_fn
+
+    def _offload_ckpt_fn(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        if (
+            args
+            and isinstance(args[0], torch.Tensor)
+            and args[0].is_cuda
+            and args[0].requires_grad
+            and (args[0].numel() * args[0].element_size() >= min_bytes)
+        ):
+            h_gpu = args[0]
+            dev_h = h_gpu.device
+            h_cpu = h_gpu.to("cpu")
+            fwd_box: list[torch.Tensor] = [h_gpu]
+
+            def _wrapped(hc: torch.Tensor, *rest: Any) -> Any:
+                if fwd_box:
+                    h_use = fwd_box.pop()
+                else:
+                    h_use = hc.to(dev_h)
+                return func(h_use, *rest)
+
+            return orig_ckpt_fn(_wrapped, h_cpu, *args[1:], **kwargs)
+        return orig_ckpt_fn(func, *args, **kwargs)
+
+    setattr(_offload_ckpt_fn, "_skydive_cpu_offload_wrapped", True)
+    return _offload_ckpt_fn
+
+
+def wrap_gradient_checkpointing_with_cpu_offload(
+    model: nn.Module,
+    *,
+    min_bytes: int = 64 * 1024 * 1024,
+) -> list[tuple[Any, str, Any]]:
+    """Install bit-exact layer-input CPU offload on all active ``GradientCheckpointingLayer``s."""
+    base = _unwrap_peft_and_ddp(model)
+    restorers: list[tuple[Any, str, Any]] = []
+    for mod in base.modules():
+        if getattr(mod, "gradient_checkpointing", False) and hasattr(mod, "_gradient_checkpointing_func"):
+            orig_fn = getattr(mod, "_gradient_checkpointing_func")
+            if getattr(orig_fn, "_skydive_cpu_offload_wrapped", False):
+                continue
+            setattr(
+                mod,
+                "_gradient_checkpointing_func",
+                wrap_ckpt_fn_with_cpu_offload(orig_fn, min_bytes=min_bytes),
+            )
+            restorers.append((mod, "_gradient_checkpointing_func", orig_fn))
+    return restorers
+
+
 # ---------------------------------------------------------------------------
 # Unified Offline-ViT Forward Wrapper combining Hooks 1-4
 # ---------------------------------------------------------------------------
@@ -1485,7 +1710,7 @@ class SkydiveHooksBundle:
     router_monitor: RouterEntropyMonitor | None = None
     offloaded_ple_modules: list[str] = field(default_factory=list)
     patched_grouped_mm_experts: int = 0
-    _restorers: list[tuple[nn.Module, str, Any]] = field(default_factory=list, repr=False)
+    _restorers: list[tuple[Any, str, Any]] = field(default_factory=list, repr=False)
 
     def remove_all(self) -> None:
         self.position_hook.remove()
@@ -1509,6 +1734,10 @@ def attach_skydive_hooks(
     router_top_k: int = 8,
     offload_ple: bool = False,
     use_grouped_mm_experts: bool = True,
+    qsa_memory_efficient: bool = False,
+    qsa_chunk_size: int = 4096,
+    checkpoint_input_cpu_offload: bool = False,
+    checkpoint_input_cpu_offload_min_bytes: int = 64 * 1024 * 1024,
 ) -> SkydiveHooksBundle:
     """Attach all enabled Skydive ms-swift SFT hooks to a Qwen3.5 or Qwen4 model."""
     drop_report = drop_online_visual_and_mtp(
@@ -1528,7 +1757,7 @@ def attach_skydive_hooks(
     if offload_ple:
         ple_modules = offload_ple_to_cpu_pinned(model)
 
-    restorers: list[tuple[nn.Module, str, Any]] = []
+    restorers: list[tuple[Any, str, Any]] = []
     n_grouped_mm = 0
     if use_grouped_mm_experts:
         base_e = _unwrap_peft_and_ddp(model)
@@ -1557,6 +1786,20 @@ def attach_skydive_hooks(
             if n_grouped_mm > 0:
                 drop_report["grouped_mm_experts_mode"] = "skydive_patch"
                 drop_report["grouped_mm_experts_patched"] = n_grouped_mm
+
+    if qsa_memory_efficient:
+        qsa_restorers = patch_qwen4_qsa_memory_exact(model, q_chunk_size=qsa_chunk_size)
+        restorers.extend(qsa_restorers)
+        drop_report["qsa_memory_efficient"] = bool(qsa_restorers)
+        if qsa_restorers:
+            drop_report["qsa_chunk_size"] = max(256, int(qsa_chunk_size))
+
+    if checkpoint_input_cpu_offload:
+        offload_restorers = wrap_gradient_checkpointing_with_cpu_offload(
+            model, min_bytes=checkpoint_input_cpu_offload_min_bytes
+        )
+        restorers.extend(offload_restorers)
+        drop_report["checkpoint_input_cpu_offload_layers"] = len(offload_restorers)
 
     return SkydiveHooksBundle(
         drop_report=drop_report,

@@ -932,6 +932,10 @@ class SFTConfig:
     experts_implementation: str = "grouped_mm"
     use_liger_kernel: bool = False
     use_liger_rmsnorm: bool = False
+    qsa_memory_efficient: bool = False
+    qsa_chunk_size: int = 4096
+    checkpoint_input_cpu_offload: bool = False
+    cuda_memory_fraction: float | None = None
     use_torch_compile: bool = False
     torch_compile_scope: Literal["submodules", "layers"] = "submodules"
     force_corner_anchors: bool = False
@@ -1006,6 +1010,14 @@ class SFTConfig:
         if int(self.ep_size) > 1 and self.trainer_backend != "torch_fsdp2":
             raise ValueError(
                 f"ep_size={self.ep_size} > 1 requires trainer_backend='torch_fsdp2', got {self.trainer_backend!r}"
+            )
+        if int(self.qsa_chunk_size) < 256:
+            raise ValueError(f"qsa_chunk_size must be >= 256, got {self.qsa_chunk_size}")
+        if self.checkpoint_input_cpu_offload and not self.gradient_checkpointing:
+            raise ValueError("checkpoint_input_cpu_offload=True requires gradient_checkpointing=True")
+        if self.cuda_memory_fraction is not None and not (0.50 <= float(self.cuda_memory_fraction) <= 0.99):
+            raise ValueError(
+                f"cuda_memory_fraction must be in [0.50, 0.99], got {self.cuda_memory_fraction}"
             )
         if self.torch_compile_scope not in ("submodules", "layers"):
             raise ValueError(
@@ -1398,6 +1410,9 @@ def prepare_model_with_hooks(
         router_top_k=cfg.router_top_k,
         offload_ple=cfg.offload_ple_to_cpu_pinned,
         use_grouped_mm_experts=(cfg.experts_implementation == "grouped_mm"),
+        qsa_memory_efficient=cfg.qsa_memory_efficient,
+        qsa_chunk_size=cfg.qsa_chunk_size,
+        checkpoint_input_cpu_offload=cfg.checkpoint_input_cpu_offload,
     )
     if proto_init_report is not None:
         hooks.drop_report["protocol_embed_init"] = proto_init_report
@@ -2928,7 +2943,12 @@ def _run_sft_from_config_impl(cfg: SFTConfig) -> dict[str, Any]:
         if not coarse_padded and hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
             torch.backends.cuda.enable_cudnn_sdp(False)
         if hasattr(torch.cuda, "set_per_process_memory_fraction"):
-            torch.cuda.set_per_process_memory_fraction(0.92 if coarse_padded else 0.94)
+            mem_frac = (
+                float(cfg.cuda_memory_fraction)
+                if cfg.cuda_memory_fraction is not None
+                else (0.92 if coarse_padded else 0.94)
+            )
+            torch.cuda.set_per_process_memory_fraction(mem_frac)
 
     rank = dist.get_rank() if (dist.is_available() and dist.is_initialized()) else 0
     world_size = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1

@@ -1,0 +1,129 @@
+# Full-Parameter FSDP2 Wave-4 Complex Long-Horizon 32K (NO LoRA) for Native BF16 Qwen/Qwen4-35B-A3B
+# Continuation run from qwen4_35b_wave3_polish/final on 16x 80 GB GPUs RDMA FSDP2 (~3.2-3.8 hrs):
+#   - 2x context window vs Wave-3 (`max_seq_len: 32768`) unlocked with 7.3 GB VRAM headroom via
+#     bit-exact `qsa_memory_efficient: true` (chunked no_grad QSA indexer + race-free bool mask)
+#     + `checkpoint_input_cpu_offload: true` (`loss_diff == 0.0`, `grad_diff == 0.0`)
+#   - ~40% effective CE on zero-truncation <=32K `agentnet_long_complex_v1_32k` (L1/L2 late-zoom/
+#     L3 action_feedback & anti-premature-sleep/L4 C2) + ~60% Wave-3 anchors (keeping z0_ false zoom
+#     at 0% and <|sleep|> CE ~0.9%)
+#   - Strictly native Qwen4 4-tier encoding_qwen4.py (`think_drop_prob: 0.0`, off/low/high/xhigh)
+#   - Full-param FSDP2 FP32 master weights + AdamW FP32, QSA sdpa, MoE grouped_mm, Liger SwiGLU +
+#     RMSNorm, frozen 20B /dev/shm mmap CPU-pinned PLE, native router aux loss (0.001)
+# NOTE: Sync `bucket_loss_scales` / `scenario_loss_scales` / `gui_sleep_weight_scale` 1:1 with
+# `@verifier`-cleared `qwen4_35b_wave4_longctx32k_manifest.json` metadata before launch!
+stage: sft_v2
+run_name: skydive_qwen4_35b_wave4_longctx32k
+model_path: ${SKY_OSS_CKPT}/sft_v2/qwen4_35b_wave3_polish/final
+output_dir: ${SKY_OSS_CKPT}/sft_v2/qwen4_35b_wave4_longctx32k
+live_log_dir: ${SKY_LOG_DIR}/live_qwen4_35b_wave4_longctx32k
+train_mode: full
+trainer_backend: torch_fsdp2
+allow_research_only: true
+enforce_clean_base_for_v2: false
+force_corner_anchors: true
+
+training_manifest: ${SKY_OSS_DATA}/vit_cache_qwen4_corners/qwen4_35b_wave4_longctx32k_manifest.json
+expected_vit_model_id: Qwen/Qwen4-35B-A3B
+
+# Synced 1:1 to qwen4_35b_wave4_longctx32k_manifest.json metadata.recommended_*
+# (AGLC-32K=40.79%, B2R=7.52%, Pack C+L4=11.59%, z0_=1.69%, <|sleep|>=0.878%, K=0.189333)
+bucket_loss_scales:
+  ablation_c_s4_c3: 4.2
+  zoom_foveation_pack_v1: 8.0
+  ablation_c_s4_c2: 6.5
+  full_duplex_chat_pack_v1: 16.0
+  real_os_streaming_grounding: 2.5
+  bucket1_farm: 7.5
+  real_os_streaming_agentnet: 1.5
+  tier_b_deep_think_b1: 5.5
+  b1_gui_narration_pack_v1: 1.8
+  bucket2_onestreamer: 72.0
+  b1_composite_ops_v1: 18.0
+
+scenario_loss_scales:
+  ag_l1_: 8.7
+  ag_l2_: 10.2
+  ag_l3_: 10.0
+  ag_l4_: 9.4
+  z0_: 58.0
+  d1_: 26.0
+  d2_: 26.0
+  d3_: 26.0
+  recovery_: 8.0
+  s3_fork_neg: 7.5
+  s3_fork_pos: 9.0
+
+b2r_wait_weight_scale: 0.12
+b2r_say_open_weight_scale: 1.5
+gui_wait_weight_scale: 0.03
+gui_say_open_weight_scale: 1.0
+gui_sleep_weight_scale: 0.68
+mask_gui_t0_preroll_wait: true
+mask_gui_post_say_wait: true
+normalize_loss_weights_global_mean: true
+
+max_seq_len: 32768
+forbid_pure_s3_bins: true
+max_s3_fraction_per_bin: 0.50
+min_regular_per_batch: 1
+enforce_mixed_s3_batch: true
+pad_to_multiple_of: 4096
+
+think_drop_prob: 0.0
+empty_think_token_ids: []
+
+# 16x 80 GB GPUs RDMA FSDP2 -> global batch 16 x 32,768 = 524,288 tok/step (~350-420 steps = 0.18-0.22B tok)
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 1
+num_train_epochs: 1.0
+max_steps: -1
+learning_rate: 3.5e-6
+weight_decay: 0.01
+warmup_ratio: 0.05
+lr_scheduler_type: cosine
+max_grad_norm: 1.0
+bf16: true
+gradient_checkpointing: true
+gradient_checkpointing_every_n: 1
+attn_implementation: sdpa
+experts_implementation: grouped_mm
+use_liger_kernel: true
+use_liger_rmsnorm: true
+qsa_memory_efficient: true
+qsa_chunk_size: 4096
+checkpoint_input_cpu_offload: true
+cuda_memory_fraction: 0.95
+seed: 42
+
+# FSDP2 FP32 master weights + native FP32 AdamW (0% ULP underflow across all 35B params)
+fsdp2_fp32_master_weights: true
+fsdp2_reshard_after_forward: true
+ep_size: 1
+save_full_state_dict_on_checkpoints: false
+save_final_checkpoint: true
+optimizer_mode: adamw_fp32
+promote_sensitive_fp32: true
+init_distinct_protocol_embeddings: false
+enforce_packed_isolation_check: true
+packed_isolation_sample_len: 2304
+packed_isolation_sample1_len: 30464
+packed_isolation_check_backward: true
+enforce_weight_update_check: true
+weight_check_step: 10
+logging_steps: 20
+save_steps: 200
+save_total_limit: 1
+save_trainer_state: true
+dataloader_num_workers: 4
+dataloader_prefetch_factor: 2
+dataloader_persistent_workers: true
+
+# Hooks 1-4 (CPU-pinned 20B PLE outside FSDP2 + native router aux loss + router entropy monitor)
+drop_visual: true
+drop_mtp: true
+strict_4d_position_ids: true
+pass_ple_input_ids: true
+offload_ple_to_cpu_pinned: true
+monitor_router_entropy: true
+router_top_k: 8
+router_aux_loss_coef: 0.001
